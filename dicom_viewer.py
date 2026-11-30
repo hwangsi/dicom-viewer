@@ -34,18 +34,99 @@ try:
 except ImportError:
     PYDICOM_OK = False
 
+APP_NAME    = "HwangViewer"
+APP_VERSION = "4.2"
+
+
+# ─────────────────────────────────────────────────────────────
+#  DICOM I/O helpers
+#  Top-level and Qt-free: they run inside ProcessPoolExecutor workers
+#  (must be picklable).
+# ─────────────────────────────────────────────────────────────
+_MEDIA_STORAGE_DIRECTORY = '1.2.840.10008.1.3.10'   # DICOMDIR SOP Class
+
+
+def _is_image_header(ds):
+    """True for a real DICOM image header.
+
+    dcmread(force=True) "succeeds" on almost any file, so without this check the
+    viewer.exe / *.dll / autorun.inf / html files that PACS CDs and USB exports
+    ship with end up as a bogus 'unknown' series.  DICOMDIR is rejected too.
+    """
+    sop = str(getattr(ds, 'SOPClassUID', '') or '')
+    if not sop:
+        meta = getattr(ds, 'file_meta', None)
+        if meta is not None:
+            sop = str(getattr(meta, 'MediaStorageSOPClassUID', '') or '')
+    if sop == _MEDIA_STORAGE_DIRECTORY:
+        return False
+    if getattr(ds, 'SeriesInstanceUID', None):
+        return True
+    return 'Rows' in ds and 'Columns' in ds
+
 
 def _read_dicom_header(path_str: str):
-    """ProcessPoolExecutor ?뚯빱 ??pickle???꾪빐 諛섎뱶??top-level ?⑥닔?ъ빞 ??"""
+    """Header-only read of one file -> (path_str, ds) or None."""
     try:
         ds = pydicom.dcmread(path_str, stop_before_pixels=True, force=True)
+        if not _is_image_header(ds):
+            return None
         _ = str(getattr(ds, 'SeriesInstanceUID', None) or '')
         return (path_str, ds)
     except Exception:
         return None
 
 
-_header_cache: dict = {}  # {?대뜑 ?덈?寃쎈줈: (?뚯씪?? [(Path, ds), ...])}
+# Files that are never DICOM.  Skipping them up front matters on PACS CDs/USB
+# exports, which carry a whole Windows viewer program next to the images.
+_NON_DICOM_EXTS = frozenset({
+    '.exe', '.dll', '.ocx', '.sys', '.msi', '.cab', '.inf', '.ini', '.cfg',
+    '.config', '.manifest', '.bat', '.cmd', '.ps1', '.vbs', '.lnk', '.reg',
+    '.htm', '.html', '.xhtml', '.js', '.css', '.xml', '.xsl', '.xslt', '.json',
+    '.txt', '.log', '.rtf', '.pdf', '.doc', '.docx', '.chm', '.hlp', '.md',
+    '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.ico', '.tif', '.tiff', '.svg',
+    '.zip', '.7z', '.rar', '.gz', '.db', '.mdb', '.sqlite', '.jar', '.class',
+    '.mp4', '.avi', '.wmv', '.wav', '.mp3', '.swf', '.py', '.pyc',
+})
+# DICOMDIR is only an index (and can be several MB to parse); the rest is OS clutter.
+_NON_DICOM_NAMES = frozenset({'dicomdir', 'thumbs.db', 'desktop.ini', 'autorun.inf'})
+
+
+def _collect_dicom_candidates(p: Path):
+    """Files to header-scan under p.
+
+    *.dcm files win if there are any, otherwise every file that is not obviously
+    something else.  Extensions are compared case-insensitively in a single walk:
+    the old rglob("*.dcm") + rglob("*.DCM") matched every file twice on Windows,
+    whose glob ignores case, doubling the scan and every slice in the stack."""
+    if p.is_file():
+        return [p]
+    dcm, other = [], []
+    for root, _dirs, files in os.walk(p):
+        for name in files:
+            if name.startswith('.'):
+                continue
+            ext = os.path.splitext(name)[1].lower()
+            if ext == '.dcm':
+                dcm.append(Path(root, name))
+            elif ext not in _NON_DICOM_EXTS and name.lower() not in _NON_DICOM_NAMES:
+                other.append(Path(root, name))
+    return sorted(dcm) if dcm else sorted(other)
+
+
+# ── Per-user data folder ────────────────────────────────────
+def _app_data_dir():
+    """%APPDATA%\\HwangViewer on Windows.
+
+    The folder next to the script is not usable for settings: in the one-file
+    EXE it is a temp directory that is deleted on exit."""
+    base = os.environ.get('APPDATA')
+    if base:
+        return Path(base) / APP_NAME
+    return Path.home() / f".{APP_NAME.lower()}"
+
+
+_header_cache: dict = {}  # {resolved folder path: (n_files, [(Path, ds), ...])}
 
 try:
     from PyQt6.QtWidgets import (
@@ -69,7 +150,9 @@ except ImportError:
 # ?????????????????????????????????????????????????????????????
 #  i18n ??translations & LocaleManager
 # ?????????????????????????????????????????????????????????????
-_SETTINGS_PATH = Path(__file__).with_name('settings.json')
+_SETTINGS_PATH        = _app_data_dir() / 'settings.json'
+# Old location (next to the script); still read so an existing choice carries over.
+_LEGACY_SETTINGS_PATH = Path(__file__).with_name('settings.json')
 
 _SHORTCUTS_HTML = {
     'ko': """
@@ -624,6 +707,28 @@ _TRANSLATIONS = {
 }
 
 
+def _read_settings():
+    for path in (_SETTINGS_PATH, _LEGACY_SETTINGS_PATH):
+        try:
+            if path.exists():
+                data = json.loads(path.read_text(encoding='utf-8'))
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+    return {}
+
+
+def _write_settings(data):
+    try:
+        _SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _SETTINGS_PATH.with_suffix('.tmp')
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+        tmp.replace(_SETTINGS_PATH)
+    except Exception:
+        pass
+
+
 class LocaleManager(QObject):
     language_changed = pyqtSignal(str)
     _instance = None
@@ -631,13 +736,9 @@ class LocaleManager(QObject):
     def __init__(self):
         super().__init__()
         self._lang = 'ko'
-        try:
-            if _SETTINGS_PATH.exists():
-                data = json.loads(_SETTINGS_PATH.read_text(encoding='utf-8'))
-                if data.get('language') in _TRANSLATIONS:
-                    self._lang = data['language']
-        except Exception:
-            pass
+        data = _read_settings()
+        if data.get('language') in _TRANSLATIONS:
+            self._lang = data['language']
 
     @classmethod
     def instance(cls):
@@ -652,17 +753,9 @@ class LocaleManager(QObject):
         if lang in _TRANSLATIONS and lang != self._lang:
             self._lang = lang
             self.language_changed.emit(lang)
-            try:
-                data = {}
-                if _SETTINGS_PATH.exists():
-                    data = json.loads(_SETTINGS_PATH.read_text(encoding='utf-8'))
-                data['language'] = lang
-                _SETTINGS_PATH.write_text(
-                    json.dumps(data, ensure_ascii=False, indent=2),
-                    encoding='utf-8'
-                )
-            except Exception:
-                pass
+            data = _read_settings()
+            data['language'] = lang
+            _write_settings(data)
 
     def tr(self, key):
         d = _TRANSLATIONS.get(self._lang, _TRANSLATIONS['ko'])
@@ -4742,13 +4835,7 @@ class DicomViewer(QMainWindow):
         QApplication.processEvents()
 
         p = Path(path)
-        if p.is_file():
-            candidates = [p]
-        else:
-            candidates = sorted(p.rglob("*.dcm")) + sorted(p.rglob("*.DCM"))
-            if not candidates:
-                candidates = [f for f in sorted(p.rglob("*"))
-                              if f.is_file() and not f.name.startswith('.')]
+        candidates = _collect_dicom_candidates(p)
 
         if not candidates:
             self._loading_hide()
