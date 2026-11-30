@@ -23,6 +23,8 @@ import json
 import time
 import math
 import multiprocessing
+import threading
+import traceback
 import numpy as np
 from pathlib import Path
 from datetime import datetime
@@ -41,7 +43,7 @@ APP_VERSION = "4.2"
 # ─────────────────────────────────────────────────────────────
 #  DICOM I/O helpers
 #  Top-level and Qt-free: they run inside ProcessPoolExecutor workers
-#  (must be picklable).
+#  (must be picklable) and inside the prefetch threads.
 # ─────────────────────────────────────────────────────────────
 _MEDIA_STORAGE_DIRECTORY = '1.2.840.10008.1.3.10'   # DICOMDIR SOP Class
 
@@ -73,6 +75,73 @@ def _read_dicom_header(path_str: str):
             return None
         _ = str(getattr(ds, 'SeriesInstanceUID', None) or '')
         return (path_str, ds)
+    except Exception:
+        return None
+
+
+def _read_dicom_headers(path_strs):
+    """Batch of header reads -> (n_attempted, [(path_str, ds), ...]).
+
+    One task per batch instead of per file keeps the inter-process round trips
+    (expensive on Windows) low."""
+    out = []
+    for s in path_strs:
+        r = _read_dicom_header(s)
+        if r:
+            out.append(r)
+    return len(path_strs), out
+
+
+def _read_pixel_array(path_str: str):
+    """Decode one file -> float32 array with RescaleSlope/Intercept applied, or None."""
+    try:
+        ds  = pydicom.dcmread(path_str, force=True)
+        arr = ds.pixel_array.astype(np.float32)
+        slope     = float(getattr(ds, 'RescaleSlope',     1))
+        intercept = float(getattr(ds, 'RescaleIntercept', 0))
+        return arr * slope + intercept
+    except Exception:
+        return None
+
+
+def _thumbnail_gray8(path_str: str):
+    """Thumbnail source for one slice -> (w, h, Grayscale8 bytes) or None.
+
+    Runs in a worker process, so it stops at raw bytes; the QPixmap is built on
+    the GUI thread (_gray8_to_pixmap)."""
+    arr = _read_pixel_array(path_str)
+    if arr is None:
+        return None
+    try:
+        # multi-channel / multi-frame: same reduction as DicomPanel._render
+        if arr.ndim == 3:
+            if arr.shape[2] in (3, 4):
+                arr = (arr[..., 0] * 0.299
+                       + arr[..., 1] * 0.587
+                       + arr[..., 2] * 0.114)
+            else:
+                arr = arr[arr.shape[0] // 2]
+        elif arr.ndim == 4:
+            f0 = arr[arr.shape[0] // 2]
+            if f0.ndim == 3 and f0.shape[2] in (3, 4):
+                arr = (f0[..., 0] * 0.299
+                       + f0[..., 1] * 0.587
+                       + f0[..., 2] * 0.114)
+            else:
+                arr = f0[f0.shape[0] // 2] if f0.ndim == 3 else f0
+        elif arr.ndim != 2:
+            return None
+
+        # auto W/L (5-95 percentile)
+        p5, p95 = np.percentile(arr, [5, 95])
+        wl = (p5 + p95) / 2.0
+        ww = max(1.0, float(p95 - p5))
+        lo = wl - ww / 2.0
+        hi = wl + ww / 2.0
+        arr8 = ((np.clip(arr, lo, hi) - lo) / (hi - lo) * 255).astype(np.uint8)
+        arr8 = np.ascontiguousarray(arr8)
+        h, w = arr8.shape
+        return (w, h, arr8.tobytes())
     except Exception:
         return None
 
@@ -114,6 +183,104 @@ def _collect_dicom_candidates(p: Path):
     return sorted(dcm) if dcm else sorted(other)
 
 
+# ── Worker pool, started ahead of time ──────────────────────
+# Starting a process on Windows costs a fresh interpreter plus numpy/pydicom
+# imports (more again from a PyInstaller EXE).  The old code paid that on every
+# folder load.  Now the workers are started in the background when a load is
+# likely to follow (app launch, Open dialog, drag over the window) and are shut
+# down again after a few idle minutes, so they don't hold memory while the user
+# is just reading images.
+_POOL = None
+_POOL_LOCK = threading.Lock()
+_pool_last_used = 0.0
+_POOL_IDLE_SECONDS   = 180
+_INPROCESS_MAX_FILES = 8      # smaller loads are faster without IPC
+_COLD_POOL_MIN_FILES = 100    # with no workers running, start them only for big loads
+
+
+def _pool_worker_count():
+    # Each worker holds its own numpy/pydicom (~40-50 MB), and Windows'
+    # ProcessPoolExecutor refuses more than 61 workers outright.
+    return max(2, min(os.cpu_count() or 4, 8))
+
+
+def _pool_ping():
+    return os.getpid()
+
+
+def _get_pool():
+    global _POOL, _pool_last_used
+    with _POOL_LOCK:
+        if _POOL is None:
+            _POOL = ProcessPoolExecutor(max_workers=_pool_worker_count())
+        _pool_last_used = time.monotonic()
+        return _POOL
+
+
+def _pool_running():
+    return _POOL is not None
+
+
+def _ensure_pool_warm():
+    """Start the workers in the background unless they are already up."""
+    if _POOL is None:
+        _warm_pool_in_background()
+
+
+def _trim_idle_pool():
+    if _POOL is not None and time.monotonic() - _pool_last_used > _POOL_IDLE_SECONDS:
+        _discard_pool()
+
+
+def _warm_pool():
+    """Spawn all workers now so the first folder load doesn't wait for them."""
+    try:
+        pool = _get_pool()
+        for _ in range(_pool_worker_count()):
+            pool.submit(_pool_ping)
+    except Exception:
+        _discard_pool()
+
+
+def _warm_pool_in_background():
+    # Process creation blocks the calling thread (CreateProcess per worker on
+    # Windows), so keep it off the GUI thread.
+    threading.Thread(target=_warm_pool, name="pool-warmup", daemon=True).start()
+
+
+def _discard_pool():
+    global _POOL
+    with _POOL_LOCK:
+        pool, _POOL = _POOL, None
+    if pool is not None:
+        try:
+            pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+
+# Pixel prefetch for smooth scrolling.  Threads are enough here: the pixel
+# decoders (openjpeg, libjpeg, numpy) release the GIL while they work.
+_PREFETCH_POOL = None
+
+
+def _prefetch_pool():
+    global _PREFETCH_POOL
+    if _PREFETCH_POOL is None:
+        _PREFETCH_POOL = ThreadPoolExecutor(
+            max_workers=max(2, min(4, os.cpu_count() or 2)),
+            thread_name_prefix="prefetch")
+    return _PREFETCH_POOL
+
+
+if __name__ == '__main__':
+    # PyInstaller EXE: every pool worker re-runs this file as __main__ up to the
+    # freeze_support() call.  Calling it here, before PyQt6 is imported, keeps
+    # the Qt DLLs out of the workers (faster spawn, less memory per worker).
+    # No-op when running from source or in the main GUI process.
+    multiprocessing.freeze_support()
+
+
 # ── Per-user data folder ────────────────────────────────────
 def _app_data_dir():
     """%APPDATA%\\HwangViewer on Windows.
@@ -137,7 +304,7 @@ try:
         QListWidgetItem, QPushButton,
         QDialog, QTextBrowser, QDialogButtonBox
     )
-    from PyQt6.QtCore import Qt, QObject, pyqtSignal, QSize, QEvent, QRect, QPoint
+    from PyQt6.QtCore import Qt, QObject, pyqtSignal, QSize, QEvent, QRect, QPoint, QTimer
     from PyQt6.QtGui import (
         QImage, QPixmap, QPainter, QPen, QColor,
         QFont, QFontMetrics, QPalette, QAction, QKeySequence, QCursor, QIcon
@@ -1241,6 +1408,9 @@ class DicomPanel(QWidget):
         self._drag_moved  = False      # ?쒕옒洹?vs ?대┃ 援щ텇
         self._active      = False
         self._pixel_cache = {}
+        self._prefetch    = {}         # idx -> Future from _prefetch_pool()
+        self._prefetch_queued = False
+        self._last_render_idx = None   # scroll direction for prefetch
         self.show_tags    = True
         self.show_annotations = True
         self.cross_link   = False      # cross-reference ?쒖꽦 ?щ?
@@ -1289,7 +1459,7 @@ class DicomPanel(QWidget):
         header_ds ??stop_before_pixels=True 濡??쎌? ?ㅻ뜑 ?꾩슜 ds.
         """
         self.series        = file_header_pairs
-        self._pixel_cache  = {}        # 罹먯떆 珥덇린??
+        self._reset_pixel_cache()
         if start_idx is not None:
             self.idx = max(0, min(len(file_header_pairs) - 1, start_idx))
         else:
@@ -1310,7 +1480,7 @@ class DicomPanel(QWidget):
 
     def clear(self):
         self.series        = []
-        self._pixel_cache  = {}
+        self._reset_pixel_cache()
         self._raw_pix = self._disp_pix = None
         self.initial_wl          = None
         self.initial_ww          = None
@@ -1332,27 +1502,108 @@ class DicomPanel(QWidget):
             return None
         return self.series[self.idx][1]
 
+    # Pixel cache: at most this many slices / bytes per panel.  The byte cap
+    # keeps large images (mammography, CR) from eating GBs at 40 slices each.
+    _CACHE_MAX_SLICES = 40
+    _CACHE_MAX_BYTES  = 192 * 1024 * 1024
+    _PREFETCH_AHEAD   = 4
+    _PREFETCH_BEHIND  = 2
+
+    def _reset_pixel_cache(self):
+        """Drop cached pixels and pending prefetches (call when self.series changes)."""
+        for fut in self._prefetch.values():
+            fut.cancel()
+        self._prefetch = {}
+        self._pixel_cache = {}
+        self._last_render_idx = None
+
     def _get_pixel(self, idx):
-        """idx ?щ씪?댁뒪???쎌? 諛곗뿴 諛섑솚 (罹먯떆 ?쒖슜, 理쒕? 40??蹂닿?)."""
+        """Pixel array for slice idx: cache -> finished/running prefetch -> disk."""
         if idx in self._pixel_cache:
             return self._pixel_cache[idx]
         if idx < 0 or idx >= len(self.series):
             return None
-        fpath, hdr = self.series[idx]
-        try:
-            ds  = pydicom.dcmread(str(fpath), force=True)
-            arr = ds.pixel_array.astype(np.float32)
-            slope     = float(getattr(ds, 'RescaleSlope',     1))
-            intercept = float(getattr(ds, 'RescaleIntercept', 0))
-            arr = arr * slope + intercept
-        except Exception:
+        arr = None
+        fut = self._prefetch.pop(idx, None)
+        if fut is not None and not fut.cancel():   # already running or done
+            try:
+                arr = fut.result()
+            except Exception:
+                arr = None
+        if arr is None:
+            arr = _read_pixel_array(str(self.series[idx][0]))
+        if arr is None:
             return None
-        # 罹먯떆 ?ш린 ?쒗븳 (40??
-        if len(self._pixel_cache) >= 40:
-            oldest = next(iter(self._pixel_cache))
-            del self._pixel_cache[oldest]
-        self._pixel_cache[idx] = arr
+        self._cache_put(idx, arr)
         return arr
+
+    def _cache_put(self, idx, arr):
+        """Insert, then evict the slices farthest from the current one."""
+        cache = self._pixel_cache
+        cache[idx] = arr
+        total = sum(a.nbytes for a in cache.values())
+        while len(cache) > 1 and (len(cache) > self._CACHE_MAX_SLICES
+                                  or total > self._CACHE_MAX_BYTES):
+            far = max((k for k in cache if k != idx),
+                      key=lambda k: abs(k - self.idx))
+            total -= cache.pop(far).nbytes
+
+    def _prefetch_targets(self):
+        """Slice indices to read ahead, in navigation order (honours the b-value filter)."""
+        last = self._last_render_idx
+        direction = -1 if (last is not None and self.idx < last) else 1
+        seq = None
+        if self._active_bval_filter is not None and self.dwi_info:
+            seq = self.dwi_info['b_value_slices'].get(self._active_bval_filter) or None
+        if seq is not None:
+            try:
+                pos = seq.index(self.idx)
+            except ValueError:
+                return []
+            at = lambda k: seq[pos + k] if 0 <= pos + k < len(seq) else None
+        else:
+            n = len(self.series)
+            at = lambda k: self.idx + k if 0 <= self.idx + k < n else None
+        # Right after a load nobody has scrolled yet: one slice each way is
+        # enough (a 3x3 layout would otherwise queue 54 speculative decodes).
+        ahead, behind = ((1, 1) if last is None
+                         else (self._PREFETCH_AHEAD, self._PREFETCH_BEHIND))
+        steps = ([direction * k for k in range(1, ahead + 1)]
+                 + [-direction * k for k in range(1, behind + 1)])
+        return [i for i in (at(k) for k in steps) if i is not None]
+
+    def _request_prefetch(self):
+        """Queue a prefetch for when the event loop is idle again.
+
+        While scrolling that is right after this render; during a folder load
+        it waits until all panels are filled, so background decoding doesn't
+        compete with the panels still being loaded."""
+        if not self._prefetch_queued:
+            self._prefetch_queued = True
+            QTimer.singleShot(0, self._run_queued_prefetch)
+
+    def _run_queued_prefetch(self):
+        self._prefetch_queued = False
+        self._schedule_prefetch()
+
+    def _schedule_prefetch(self):
+        """Read neighbouring slices in background threads so the next scroll
+        step comes from memory instead of disk + decoder."""
+        if not self.series:
+            return
+        wanted = self._prefetch_targets()
+        self._last_render_idx = self.idx
+        keep = set(wanted)
+        for i in [i for i in self._prefetch if i not in keep]:
+            self._prefetch.pop(i).cancel()   # a running read just finishes unused
+        try:
+            pool = _prefetch_pool()
+            for i in wanted:
+                if i in self._pixel_cache or i in self._prefetch:
+                    continue
+                self._prefetch[i] = pool.submit(_read_pixel_array, str(self.series[i][0]))
+        except RuntimeError:   # pool already shut down (app is quitting)
+            pass
 
     def _auto_wl(self):
         if not self.series:
@@ -1429,6 +1680,7 @@ class DicomPanel(QWidget):
             qimg  = QImage(arr8.tobytes(), w, h, w, QImage.Format.Format_Grayscale8)
             self._raw_pix = QPixmap.fromImage(qimg)
             self._make_display()
+            self._request_prefetch()
         except Exception as e:
             # ???⑤꼸???뚮뜑 ?ㅽ뙣媛 ?꾩껜 ?섏씠吏 濡쒕뱶瑜?源⑦듃由ъ? ?딅룄濡?
             import traceback; traceback.print_exc()
@@ -2890,7 +3142,11 @@ class DicomPanel(QWidget):
 
     # ?? ?쒕옒洹??쒕∼ ??????????????????????????????????????????
     def dragEnterEvent(self, event):
-        event.accept() if event.mimeData().hasUrls() else event.ignore()
+        if event.mimeData().hasUrls():
+            _ensure_pool_warm()      # workers start before the drop lands
+            event.accept()
+        else:
+            event.ignore()
 
     def dropEvent(self, event):
         urls = event.mimeData().urls()
@@ -3413,7 +3669,7 @@ class ViewerGrid(QWidget):
                 p._annotations         = annotations[:]
                 p.show_tags            = show_tags
                 p.show_annotations     = show_annotations
-                p._pixel_cache         = {}
+                p._reset_pixel_cache()
                 p._active_bval_filter  = None
                 p._build_dwi_info()
                 p._setup_bvalue_overlay()
@@ -4080,6 +4336,9 @@ class DicomViewer(QMainWindow):
         self._build_toolbar()
         self._loading_show("Applying display settings", 75, 100)
         LocaleManager.instance().language_changed.connect(self.retranslate)
+        self._pool_idle_timer = QTimer(self)
+        self._pool_idle_timer.timeout.connect(_trim_idle_pool)
+        self._pool_idle_timer.start(30_000)
         self.showMaximized()       # ???쒖옉遺???꾩껜?붾㈃
         self._loading_show("Ready", 100, 100)
         self._loading_hide()
@@ -4385,59 +4644,83 @@ class DicomViewer(QMainWindow):
         QApplication.processEvents()
 
     # ?? ?쒕━利?媛?대뜲 ?щ씪?댁뒪濡??몃꽕??QPixmap) ?앹꽦 ??????
-    def _make_thumbnail(self, pairs, size=144):
-        """
-        pairs: [(Path, hdr_ds), ...] (?대? InstanceNumber ?뺣젹??
-        媛?대뜲 ?щ씪?댁뒪???쎌????붿퐫?⑺빐??size횞size QPixmap 諛섑솚.
-        ?ㅽ뙣?섎㈃ None.
-        """
-        if not pairs:
-            return None
-        fpath, _ = pairs[len(pairs) // 2]
-        try:
-            ds  = pydicom.dcmread(str(fpath), force=True)
-            arr = ds.pixel_array
-            slope     = float(getattr(ds, 'RescaleSlope',     1))
-            intercept = float(getattr(ds, 'RescaleIntercept', 0))
-            arr = arr.astype(np.float32) * slope + intercept
+    def _scan_headers(self, candidates):
+        """Stage 1: header-only read of every candidate -> [(Path, ds), ...].
 
-            # multi-channel / multi-frame 泥섎━ ??_render? ?숈씪 濡쒖쭅
-            if arr.ndim == 3:
-                if arr.shape[2] in (3, 4):
-                    arr = (arr[..., 0] * 0.299
-                           + arr[..., 1] * 0.587
-                           + arr[..., 2] * 0.114)
-                else:
-                    arr = arr[arr.shape[0] // 2]
-            elif arr.ndim == 4:
-                f0 = arr[arr.shape[0] // 2]
-                if f0.ndim == 3 and f0.shape[2] in (3, 4):
-                    arr = (f0[..., 0] * 0.299
-                           + f0[..., 1] * 0.587
-                           + f0[..., 2] * 0.114)
-                else:
-                    arr = f0[f0.shape[0] // 2] if f0.ndim == 3 else f0
-            elif arr.ndim != 2:
-                return None
+        Uses the worker pool in batches; results keep the input (sorted path)
+        order.  Tiny loads, small loads while no workers are running (starting
+        them would cost more than it saves), or a broken pool are read in this
+        process instead."""
+        total = len(candidates)
+        paths = [str(f) for f in candidates]
+        if total > _INPROCESS_MAX_FILES and (_pool_running()
+                                             or total >= _COLD_POOL_MIN_FILES):
+            batch = max(4, min(64, total // (_pool_worker_count() * 4)))
+            chunks = [paths[i:i + batch] for i in range(0, total, batch)]
+            try:
+                pool = _get_pool()
+                futures = {pool.submit(_read_dicom_headers, c): k
+                           for k, c in enumerate(chunks)}
+                parts, done = [None] * len(chunks), 0
+                for fut in as_completed(futures):
+                    n, part = fut.result()
+                    parts[futures[fut]] = part
+                    done += n
+                    self._progress_show("Header scan", done, total)
+                return [(Path(s), ds) for part in parts for s, ds in part]
+            except Exception:
+                traceback.print_exc()
+                _discard_pool()          # recreated on next use
+        out = []
+        for i, s in enumerate(paths, 1):
+            r = _read_dicom_header(s)
+            if r:
+                out.append((Path(r[0]), r[1]))
+            if i % 10 == 0 or i == total:
+                self._progress_show("Header scan", i, total)
+        return out
 
-            # auto W/L (5??5 percentile)
-            p5, p95 = np.percentile(arr, [5, 95])
-            wl = (p5 + p95) / 2.0
-            ww = max(1.0, float(p95 - p5))
-            lo = wl - ww / 2.0
-            hi = wl + ww / 2.0
-            arr8 = ((np.clip(arr, lo, hi) - lo) / (hi - lo) * 255).astype(np.uint8)
-            arr8 = np.ascontiguousarray(arr8)
-            h, w = arr8.shape
-            qimg = QImage(arr8.tobytes(), w, h, w, QImage.Format.Format_Grayscale8)
-            pix  = QPixmap.fromImage(qimg.copy())  # bytes ?쇱씠?꾪???遺꾨━
-            return pix.scaled(
-                size, size,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation
-            )
-        except Exception:
+    def _make_thumbnails(self, series_list, size=144):
+        """Stage 3: middle-slice thumbnail per series -> [QPixmap or None, ...].
+
+        Decoding runs in the worker pool (in parallel); only the cheap QPixmap
+        conversion happens here on the GUI thread."""
+        mids = [str(pairs[len(pairs) // 2][0]) if pairs else None
+                for _label, pairs in series_list]
+        n = len(mids)
+        raw = [None] * n
+        if n > 1 and _pool_running():
+            try:
+                pool = _get_pool()
+                futures = {pool.submit(_thumbnail_gray8, m): i
+                           for i, m in enumerate(mids) if m}
+                for done, fut in enumerate(as_completed(futures), 1):
+                    raw[futures[fut]] = fut.result()
+                    self._progress_show("Thumbnails", done, n)
+                return [self._gray8_to_pixmap(r, size) for r in raw]
+            except Exception:
+                traceback.print_exc()
+                _discard_pool()
+                raw = [None] * n
+        for i, m in enumerate(mids):
+            if m:
+                raw[i] = _thumbnail_gray8(m)
+            self._progress_show("Thumbnails", i + 1, n)
+        return [self._gray8_to_pixmap(r, size) for r in raw]
+
+    @staticmethod
+    def _gray8_to_pixmap(raw, size=144):
+        """(w, h, Grayscale8 bytes) -> size x size QPixmap (aspect kept), or None."""
+        if raw is None:
             return None
+        w, h, data = raw
+        qimg = QImage(data, w, h, w, QImage.Format.Format_Grayscale8)
+        pix  = QPixmap.fromImage(qimg.copy())   # copy: detach from the bytes buffer
+        return pix.scaled(
+            size, size,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation
+        )
 
     def _build_toolbar(self):
         p = self._toolbar_params()
@@ -4817,6 +5100,7 @@ class DicomViewer(QMainWindow):
 
     # ?? ?뚯씪 濡쒕뱶 ?????????????????????????????????????????????
     def open_file(self):
+        _ensure_pool_warm()          # workers start while the dialog is open
         path, _ = QFileDialog.getOpenFileName(
             self, "Open DICOM File", "",
             "DICOM files (*.dcm *.DCM);;All files (*.*)"
@@ -4825,6 +5109,7 @@ class DicomViewer(QMainWindow):
             self._load_path(path)
 
     def open_folder(self):
+        _ensure_pool_warm()          # workers start while the dialog is open
         path = QFileDialog.getExistingDirectory(self, "Open DICOM Folder")
         if path:
             self._load_path(path)
@@ -4864,22 +5149,7 @@ class DicomViewer(QMainWindow):
                 del _header_cache[cache_key]   # ?뚯씪 ??蹂寃???罹먯떆 臾댄슚??
 
         if not file_headers:
-            done      = 0
-            n_workers = max(2, os.cpu_count() or 4)
-            with ProcessPoolExecutor(max_workers=n_workers) as ex:
-                futures = {ex.submit(_read_dicom_header, str(f)): f
-                           for f in candidates}
-                for fut in as_completed(futures):
-                    try:
-                        result = fut.result()
-                        if result:
-                            path_str, ds = result
-                            file_headers.append((Path(path_str), ds))
-                    except Exception:
-                        pass
-                    done += 1
-                    if done % 10 == 0 or done == total:
-                        self._progress_show("Header scan", done, total)
+            file_headers = self._scan_headers(candidates)
             if cache_key and file_headers:
                 _header_cache[cache_key] = (total, list(file_headers))
 
@@ -4927,10 +5197,7 @@ class DicomViewer(QMainWindow):
         n_series = len(self._series_list)
         self._progress_show("Thumbnails", 0, n_series)
         self.statusBar().showMessage(tr('status_thumbnails').format(n=n_series))
-        thumbs = []
-        for i, (label, pairs) in enumerate(self._series_list):
-            thumbs.append(self._make_thumbnail(pairs))
-            self._progress_show("Thumbnails", i + 1, n_series)
+        thumbs = self._make_thumbnails(self._series_list)
         _t1 = time.perf_counter()  # ??TIMER: ?몃꽕??醫낅즺
         print(f"[TIMER] 3단계 썸네일 생성:   {_t1-_t0:.3f}s  "
               f"({n_series}개 시리즈, 평균 {((_t1-_t0)/max(1,n_series)):.3f}s/시리즈)")
@@ -5152,7 +5419,7 @@ class DicomViewer(QMainWindow):
                 p.ww                  = saved_ww
                 p.zoom                = saved_zoom
                 p._annotations        = saved_ann
-                p._pixel_cache        = {}
+                p._reset_pixel_cache()
                 p._active_bval_filter = None
                 p._build_dwi_info()
                 p._setup_bvalue_overlay()
@@ -5376,7 +5643,11 @@ class DicomViewer(QMainWindow):
 
     # ?? ?쒕옒洹??쒕∼ ??????????????????????????????????????????
     def dragEnterEvent(self, event):
-        event.accept() if event.mimeData().hasUrls() else event.ignore()
+        if event.mimeData().hasUrls():
+            _ensure_pool_warm()      # workers start before the drop lands
+            event.accept()
+        else:
+            event.ignore()
 
     def dropEvent(self, event):
         urls = event.mimeData().urls()
@@ -5415,10 +5686,20 @@ def main():
 
     win = DicomViewer()
     win.show()
+
+    # Start the header/thumbnail workers once the window is up.
+    QTimer.singleShot(500, _ensure_pool_warm)
+    app.aboutToQuit.connect(_shutdown_pools)
     sys.exit(app.exec())
 
 
+def _shutdown_pools():
+    _discard_pool()
+    if _PREFETCH_POOL is not None:
+        _PREFETCH_POOL.shutdown(wait=False, cancel_futures=True)
+
+
 if __name__ == "__main__":
-    multiprocessing.freeze_support()  # PyInstaller EXE?먯꽌 ?쒕툕?꾨줈?몄뒪 spawn ?덉슜
+    multiprocessing.freeze_support()  # also called near the top, before PyQt6 is imported
     main()
 
