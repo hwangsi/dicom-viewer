@@ -24,19 +24,40 @@ pip install pydicom pyqt6 numpy pylibjpeg pylibjpeg-libjpeg pylibjpeg-openjpeg
 
 ```bash
 python dicom_viewer.py
+python dicom_viewer.py "D:\PACS\CT_20260101"     # 폴더/파일을 바로 열기
 ```
+
+탐색기에서 폴더를 `HwangViewer.exe` 아이콘 위에 끌어다 놓거나 '보내기' 메뉴로 보내도 바로 열립니다.
 
 ## EXE 빌드 (배포용)
 
 ```
 방법 1: build.bat 더블클릭 (Windows)
-방법 2: .venv\Scripts\python.exe -m PyInstaller HwangViewer.spec
         → dist\HwangViewer.exe 생성 (~60–80 MB, Python 설치 불필요)
+방법 2: build.bat onedir
+        → dist\HwangViewer\ 폴더 + dist\HwangViewer-win64.zip
+방법 3: .venv\Scripts\python.exe -m PyInstaller HwangViewer.spec
+        (set HWANG_BUILD_MODE=onedir 이면 폴더형)
 ```
 
 `build.bat`는 현재 폴더의 `.venv`를 자동으로 사용합니다. `.venv`가 없으면 새로 만들고, `requirements.txt`와 `pyinstaller`를 설치한 뒤 빌드합니다.
 
-생성된 `HwangViewer.exe` 단일 파일을 다른 PC에 복사하면 Python 없이도 실행 가능합니다 (Windows 10/11 64-bit).
+| 빌드 | 배포 | 특징 |
+|------|------|------|
+| 단일 파일 (기본) | `HwangViewer.exe` 하나 복사 | 실행할 때마다 %TEMP%에 압축을 풀어서 시작이 느림 |
+| 폴더형 (`onedir`) | zip을 풀어서 폴더째 사용 | 압축 해제가 없어 시작이 빠름, 백신 검사도 한 번만 |
+
+둘 다 Python 없이 실행됩니다 (Windows 10/11 64-bit). UPX 압축은 백신 오탐과 시작 지연 때문에 끄고 빌드하며, EXE에는 파일 버전 정보(속성 → 자세히)가 들어갑니다.
+
+### 설정·로그 위치
+
+| 파일 | 위치 | 내용 |
+|------|------|------|
+| `settings.json` | `%APPDATA%\HwangViewer\` | 언어 설정 |
+| `viewer.log` | `%APPDATA%\HwangViewer\` | 로딩 단계별 시간(`[TIMER]`) — 창 모드 EXE는 콘솔이 없으므로 여기서 확인 |
+| `crash_log.txt` | `%APPDATA%\HwangViewer\` | 처리되지 않은 오류와 비정상 종료 기록 |
+
+탐색기 주소창에 `%APPDATA%\HwangViewer`를 입력하면 열립니다.
 
 ---
 
@@ -106,7 +127,7 @@ Apache License 2.0으로 배포됩니다. 사용, 수정, 배포가 가능하며
 
 ### 다국어 지원
 
-메뉴 `Language`에서 실시간 언어 전환. 선택 언어는 `settings.json`에 자동 저장.
+메뉴 `Language`에서 실시간 언어 전환. 선택 언어는 `%APPDATA%\HwangViewer\settings.json`에 자동 저장 (EXE에서도 유지).
 
 | 코드 | 언어 |
 |------|------|
@@ -216,9 +237,10 @@ HiDPI(125%/150%/200% 스케일) 환경에서도 영역 정확히 캡처.
 
 ```
 dicom_viewer.py    — 메인 소스 (단일 파일, ~3950줄)
-settings.json      — 언어 설정 저장 (자동 생성)
+settings.json      — 예전 언어 설정 위치 (지금은 %APPDATA%\HwangViewer\, 처음 한 번 읽어서 이어받음)
 HwangViewer.spec   — PyInstaller 빌드 설정
-build.bat          — Windows EXE 빌드 스크립트
+build.bat          — Windows EXE 빌드 스크립트 (build.bat onedir: 폴더형)
+.gitattributes     — .bat 파일을 항상 CRLF로 체크아웃
 requirements.txt   — 의존 패키지
 README.md          — 본 문서
 ```
@@ -243,6 +265,30 @@ README.md          — 본 문서
 - Radiomics module 개발
 - 본격적 연구 이전 testing
 - 통계적 지원 
+
+## Windows 최적화 (v4.2 이후, `windows-optimization` 브랜치)
+
+### 버그 수정
+
+- **`.dcm` 파일이 두 번씩 읽히던 문제** — Windows는 파일명 대소문자를 구분하지 않아 `*.dcm`과 `*.DCM` 검색이 같은 파일을 모두 찾았습니다. 헤더 스캔이 두 배로 걸리고 슬라이스가 두 장씩 보였습니다. 이제 폴더를 한 번만 훑고 확장자를 대소문자 구분 없이 비교합니다.
+- **PACS CD/USB의 프로그램 파일이 `unknown` 시리즈로 뜨던 문제** — 뷰어 프로그램(`.exe`, `.dll`), `autorun.inf`, `DICOMDIR`, html 등을 건너뛰고, 영상 헤더가 아닌 파일은 버립니다.
+- **EXE에서 언어 설정이 저장되지 않던 문제** — 설정을 `%APPDATA%\HwangViewer\settings.json`에 저장합니다.
+
+### 속도
+
+- **워커 프로세스를 미리 띄워 재사용** — Windows는 프로세스 생성 비용이 커서, 폴더를 열 때마다 워커를 새로 만들던 시간이 길었습니다. 앱 시작, Open 대화상자, 드래그 진입 시점에 백그라운드로 미리 띄우고 3분간 안 쓰면 정리합니다. 헤더는 묶음 단위로 보내 프로세스 간 통신을 줄였습니다. 워커는 최대 8개입니다.
+- **EXE 워커가 Qt를 로드하지 않음** — 워커 시작이 빨라지고 워커당 메모리가 줄었습니다.
+- **썸네일 병렬 생성** — 시리즈별 중간 슬라이스 디코딩을 워커에서 동시에 처리합니다.
+- **스크롤 미리읽기** — 스크롤 방향으로 앞 4장, 뒤 2장을 백그라운드에서 미리 디코딩합니다. 압축 DICOM이나 네트워크 드라이브에서도 끊김이 줄었습니다. 픽셀 캐시는 패널당 40장 또는 192 MB로 제한하고, 현재 위치에서 먼 슬라이스부터 비웁니다.
+
+### 안정성 / 배포
+
+- 처리되지 않은 오류를 `crash_log.txt`에 남기고 앱을 종료하지 않습니다 (상태바에 안내).
+- `[TIMER]` 로그를 `viewer.log`에도 기록합니다.
+- `build.bat onedir` 폴더형 빌드, UPX 끔, EXE 파일 버전 정보.
+- 명령줄 인자(또는 exe 아이콘에 폴더 드롭)로 바로 열기.
+
+---
 
 ## v4.2 변경 사항 (v4.1 대비)
 
