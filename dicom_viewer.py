@@ -4293,7 +4293,7 @@ class LoadingWindow(QWidget):
         root.setContentsMargins(28, 24, 28, 22)
         root.setSpacing(10)
 
-        title = QLabel("HwangViewer 4.2")
+        title = QLabel(f"HwangViewer {APP_VERSION}")
         title.setObjectName("loadingTitle")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         root.addWidget(title)
@@ -4390,7 +4390,7 @@ class DicomViewer(QMainWindow):
         super().__init__()
         self._loading_window = loading_window or LoadingWindow()
         self._loading_show("Starting Hwang Viewer", 5, 100)
-        self.setWindowTitle("Hwang Viewer for Radiologic Presentation v4.2")
+        self.setWindowTitle(f"Hwang Viewer for Radiologic Presentation v{APP_VERSION}")
         self.setAcceptDrops(True)
         self._series_list = []
         self._series_page = 0      # ?꾩옱 ?섏씠吏 (0-based)
@@ -5449,7 +5449,7 @@ class DicomViewer(QMainWindow):
             self,
             "About",
             "<h2>Hwang Viewer for Radiologic Presentation</h2>"
-            "<p><b>v4.2</b></p>"
+            f"<p><b>v{APP_VERSION}</b></p>"
             f"<p>{tr('about_desc')}</p>"
             "<p>© 2026 Sungil Hwang<br>"
             "Department of Radiology<br>"
