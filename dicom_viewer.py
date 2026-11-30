@@ -281,7 +281,7 @@ if __name__ == '__main__':
     multiprocessing.freeze_support()
 
 
-# ── Per-user data folder ────────────────────────────────────
+# ── Per-user data folder, logs, crash reports ───────────────
 def _app_data_dir():
     """%APPDATA%\\HwangViewer on Windows.
 
@@ -291,6 +291,71 @@ def _app_data_dir():
     if base:
         return Path(base) / APP_NAME
     return Path.home() / f".{APP_NAME.lower()}"
+
+
+_LOG_MAX_BYTES = 1_000_000
+
+
+def _log(msg):
+    """print() plus an append to %APPDATA%\\HwangViewer\\viewer.log.
+
+    The windowed EXE has no console, so this file is the only place the
+    [TIMER] lines can be read on a user's PC."""
+    print(msg)
+    try:
+        d = _app_data_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        path = d / 'viewer.log'
+        if path.exists() and path.stat().st_size > _LOG_MAX_BYTES:
+            path.replace(d / 'viewer.log.1')
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S}  {msg}\n")
+    except Exception:
+        pass
+
+
+_crash_file = None          # kept open for faulthandler
+_on_error_logged = None     # set by DicomViewer to show a status-bar notice
+
+
+def _install_crash_logging():
+    """Write uncaught exceptions and hard crashes to crash_log.txt.
+
+    In the windowed EXE stderr is None, so tracebacks were simply lost.  With a
+    custom sys.excepthook PyQt6 also stops aborting the whole app on an
+    exception raised inside a slot; the error is logged and the viewer keeps
+    running."""
+    global _crash_file
+    try:
+        d = _app_data_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        crash_path = d / 'crash_log.txt'
+    except Exception:
+        return
+
+    def hook(etype, value, tb):
+        text = ''.join(traceback.format_exception(etype, value, tb))
+        try:
+            with open(crash_path, 'a', encoding='utf-8') as f:
+                f.write(f"\n=== {datetime.now():%Y-%m-%d %H:%M:%S}  "
+                        f"{APP_NAME} v{APP_VERSION} ===\n{text}")
+        except Exception:
+            pass
+        if sys.__stderr__ is not None:
+            sys.__excepthook__(etype, value, tb)
+        if _on_error_logged is not None:
+            try:
+                _on_error_logged(str(crash_path))
+            except Exception:
+                pass
+
+    sys.excepthook = hook
+    try:
+        import faulthandler
+        _crash_file = open(crash_path, 'a', encoding='utf-8')
+        faulthandler.enable(file=_crash_file)
+    except Exception:
+        pass
 
 
 _header_cache: dict = {}  # {resolved folder path: (n_files, [(Path, ds), ...])}
@@ -694,6 +759,7 @@ _TRANSLATIONS = {
         'dlg_offset_y_title':   "이미지 이동 Y",
         'dlg_offset_y_label':   "세로 이동량 (픽셀)\n\n양수 = 패널이 바깥쪽으로 (갭 증가)\n음수 = 패널이 안쪽으로 (오버랩)\n0    = 격자 정렬\n\n범위: -2000 ~ 2000",
         'about_desc':           "강의 자료(PPT) 제작을 위한 가볍고 빠른 DICOM 뷰어",
+        'status_error_logged':  "⚠  오류가 발생해 기록했습니다: {path}",
     },
     'en': {
         'panel_placeholder':    "Double-click in series list\nor drop file / folder here",
@@ -738,6 +804,7 @@ _TRANSLATIONS = {
         'dlg_offset_y_title':   "Image Offset Y",
         'dlg_offset_y_label':   "Vertical offset (pixels)\n\nPositive = panels outward (gap increase)\nNegative = panels inward (overlap)\n0        = grid alignment\n\nRange: -2000 ~ 2000",
         'about_desc':           "A lightweight, fast DICOM viewer for creating lecture slides",
+        'status_error_logged':  "⚠  An error occurred and was logged: {path}",
     },
     'es': {
         'panel_placeholder':    "Doble clic en la lista de series\no arrastre archivo/carpeta aquí",
@@ -782,6 +849,7 @@ _TRANSLATIONS = {
         'dlg_offset_y_title':   "Desplazamiento Y",
         'dlg_offset_y_label':   "Desplazamiento vertical (píxeles)\n\nPositivo = paneles hacia afuera (aumenta espacio)\nNegativo = paneles hacia adentro (superposición)\n0        = alineación de cuadrícula\n\nRango: -2000 ~ 2000",
         'about_desc':           "Visor DICOM ligero y rápido para crear materiales de clase",
+        'status_error_logged':  "⚠  Se produjo un error y se registró en: {path}",
     },
     'ja': {
         'panel_placeholder':    "シリーズ一覧でダブルクリック\nまたはファイル/フォルダをドロップ",
@@ -826,6 +894,7 @@ _TRANSLATIONS = {
         'dlg_offset_y_title':   "画像オフセット Y",
         'dlg_offset_y_label':   "垂直移動量 (ピクセル)\n\n正の値 = パネルを外側に (ギャップ増加)\n負の値 = パネルを内側に (オーバーラップ)\n0      = グリッド整列\n\n範囲: -2000 ~ 2000",
         'about_desc':           "講義スライド作成のための軽量・高速DICOMビューア",
+        'status_error_logged':  "⚠  エラーが発生し、記録しました: {path}",
     },
     'zh': {
         'panel_placeholder':    "双击系列列表\n或将文件/文件夹拖放至此",
@@ -870,6 +939,7 @@ _TRANSLATIONS = {
         'dlg_offset_y_title':   "图像偏移 Y",
         'dlg_offset_y_label':   "垂直偏移量（像素）\n\n正值 = 面板向外（增大间距）\n负值 = 面板向内（重叠）\n0    = 网格对齐\n\n范围: -2000 ~ 2000",
         'about_desc':           "用于制作讲义幻灯片的轻量级快速DICOM查看器",
+        'status_error_logged':  "⚠  发生错误，已记录到: {path}",
     },
 }
 
@@ -5154,7 +5224,7 @@ class DicomViewer(QMainWindow):
                 _header_cache[cache_key] = (total, list(file_headers))
 
         _t1 = time.perf_counter()  # ??TIMER: ?ㅻ뜑 ?ㅼ틪 醫낅즺
-        print(f"[TIMER] 1단계 헤더 스캔:     {_t1-_t0:.3f}s  "
+        _log(f"[TIMER] 1단계 헤더 스캔:     {_t1-_t0:.3f}s  "
               f"({total}개 파일, {len(file_headers)}개 성공)"
               + (" [캐시 히트]" if cache_hit else ""))
 
@@ -5190,7 +5260,7 @@ class DicomViewer(QMainWindow):
             key=lambda x: _tag(x[1][0][1], 'SeriesNumber', '9999').zfill(6)
         )
         _t1 = time.perf_counter()  # ??TIMER: 洹몃９??醫낅즺
-        print(f"[TIMER] 2단계 시리즈 그룹:   {_t1-_t0:.3f}s  ({len(self._series_list)}개 시리즈)")
+        _log(f"[TIMER] 2단계 시리즈 그룹:   {_t1-_t0:.3f}s  ({len(self._series_list)}개 시리즈)")
 
         # ?? 3?④퀎: ?쒕━利덈퀎 ?몃꽕???앹꽦 (媛?대뜲 ?щ씪?댁뒪) ??????
         _t0 = time.perf_counter()  # ??TIMER: ?몃꽕???쒖옉
@@ -5199,7 +5269,7 @@ class DicomViewer(QMainWindow):
         self.statusBar().showMessage(tr('status_thumbnails').format(n=n_series))
         thumbs = self._make_thumbnails(self._series_list)
         _t1 = time.perf_counter()  # ??TIMER: ?몃꽕??醫낅즺
-        print(f"[TIMER] 3단계 썸네일 생성:   {_t1-_t0:.3f}s  "
+        _log(f"[TIMER] 3단계 썸네일 생성:   {_t1-_t0:.3f}s  "
               f"({n_series}개 시리즈, 평균 {((_t1-_t0)/max(1,n_series)):.3f}s/시리즈)")
 
         # ?ъ씠?쒕컮
@@ -5225,10 +5295,10 @@ class DicomViewer(QMainWindow):
             msg = tr('status_multi_series').format(
                 n=len(file_headers), s=n, p=placed, mode=self.viewer_grid._mode)
         _t1 = time.perf_counter()  # ??TIMER: ?대?吏 濡쒕뱶 醫낅즺
-        print(f"[TIMER] 4단계 패널 로드:     {_t1-_t0:.3f}s")
+        _log(f"[TIMER] 4단계 패널 로드:     {_t1-_t0:.3f}s")
 
-        print("[TIMER] ----------------------------------------")
-        print(f"[TIMER] 전체 로딩:           {_t1-_t_start:.3f}s  "
+        _log("[TIMER] ----------------------------------------")
+        _log(f"[TIMER] 전체 로딩:           {_t1-_t_start:.3f}s  "
               f"(총 {total}개 파일, {len(self._series_list)}개 시리즈)")
 
         self._update_page_label()
@@ -5668,6 +5738,8 @@ def main():
         print(f"ERROR: pip install {' '.join(missing)} numpy pylibjpeg")
         sys.exit(1)
 
+    _install_crash_logging()
+
     app = QApplication(sys.argv)
     app.setApplicationName("Hwang Viewer for Radiologic Presentation")
     app.setStyle("Fusion")
@@ -5687,8 +5759,18 @@ def main():
     win = DicomViewer()
     win.show()
 
+    global _on_error_logged
+    _on_error_logged = lambda path: win.statusBar().showMessage(
+        tr('status_error_logged').format(path=path), 15000)
+
     # Start the header/thumbnail workers once the window is up.
     QTimer.singleShot(500, _ensure_pool_warm)
+
+    # A folder/file given on the command line: dropped onto HwangViewer.exe in
+    # Explorer, "Send to", or a shortcut with an argument.
+    start_path = next((a for a in sys.argv[1:] if os.path.exists(a)), None)
+    if start_path:
+        QTimer.singleShot(0, lambda: win._load_path(start_path))
     app.aboutToQuit.connect(_shutdown_pools)
     sys.exit(app.exec())
 
