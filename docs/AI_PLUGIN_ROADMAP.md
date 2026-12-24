@@ -1,6 +1,6 @@
 # HwangViewer AI 플러그인 개발계획
 
-**제안 단계** · 2026-12-16 · 기준 버전 [v4.2](https://github.com/hwangsi/dicom-viewer/tree/7ca870a23faecc1267dee26723f3b9d7c8a16f9f) · [뷰어 사용법](../README.md)
+**v4.3 개발 중** · 계획 2026-12-16, 진행 상황 2026-12-24 · 기준 버전 [v4.2](https://github.com/hwangsi/dicom-viewer/tree/7ca870a23faecc1267dee26723f3b9d7c8a16f9f) · [뷰어 사용법](../README.md)
 
 영상의학과 의사가 HwangViewer에서 분석 범위를 지정하고, AI가 제안한 소견을 클릭해 해당 원본 슬라이스와 병변 위치를 확인하는 연구용 기능을 개발한다. 판독문은 초안으로, 병변 위치는 검토 전 후보로 표시한다. 이 문서의 버전과 비용은 개발 계획을 위한 가정이다.
 
@@ -52,7 +52,7 @@ flowchart TD
 | --- | --- |
 | `ai_panel.py` | `DicomViewer`에 PyQt6 패널을 추가한다. 소견 목록, 진행 상태, 취소, 승인 및 비용을 표시한다. |
 | `ai_export.py` | `DicomPanel._get_pixel()`의 rescale 처리와 `_apply_wl()`을 참고해 PNG를 만든다. NIfTI에는 윈도 적용 전의 값을 보존한다. |
-| `ai_provider.py` | OpenAI Responses API와 로컬 추론을 공통 인터페이스로 연결한다. 추후 다른 제공자로 확장한다. |
+| `ai_provider.py` | OpenAI Responses API, Claude Messages API, 로컬 MedGemma 2(LM Studio·Unsloth)를 공통 인터페이스로 연결한다. 처리 방식은 패널에서 고른다. |
 | `ai_worker.py` | 요청별 작업 ID를 발급한다. 작업 스레드에서 변환·통신을 담당하고 Qt 신호로 메인 스레드에 결과를 전달한다. |
 | `ai_schema.py` | JSON 스키마, 요청 일치 여부, 소견 ID, 프레임, 좌표와 유효 범위를 검증한다. |
 | `ai_roi.py` | `_paint_one_annotation()`에 사각형 후보 표시를 추가한다. `_image_to_screen()`으로 확대·이동을 반영하고, 승인한 타원은 `_roi_stats()`로 측정한다. |
@@ -109,6 +109,8 @@ flowchart TD
 
 ### 전체 볼륨 · GPT-6.3 Astra + Code Interpreter
 
+> OpenAI 경로의 추정이다. v4.4를 시작할 때 Claude 코드 실행 도구의 지원 형식, 용량, 요금도 확인해 나란히 비교한다.
+
 512 × 512 × 499 CT를 NIfTI로 전송하는 경우 파일 크기만으로 토큰을 계산할 수 없다. 실행 중 모델이 검토하는 표본, 확대 영상, MPR, 도구 결과와 추론량에 따라 비용이 달라진다. 입력 100만 토큰당 $8, 출력 100만 토큰당 $40, 4GB 컨테이너 20분 1회 $0.12를 적용했다.
 
 | 가정 | 총입력 토큰 | 추론 포함 출력 토큰 | 비용(USD) | 약 원화 |
@@ -118,18 +120,33 @@ flowchart TD
 | 상세 | 100,000 | 10,000 | $1.32 | 1,848원 |
 | 광범위 | 200,000 | 20,000 | $2.52 | 3,528원 |
 
-### 선택 영상 · GPT-5.4 mini
+### 선택 영상 · Claude Opus 5.6
 
-512 × 512 PNG 한 장의 이미지 토큰을 `ceil(16 × 16 × 1.2) = 308`로 추정했다. 매 요청에 텍스트 입력 1,000토큰과 총출력 1,000토큰을 가정했다. 입력 100만 토큰당 $0.75, 출력 100만 토큰당 $4.50을 적용했다.
+2026-12-24 단가 기준이다. 512 × 512 PNG 한 장은 `ceil(512 / 28) × ceil(512 / 28) = 361`토큰이다. 매 요청에 텍스트 입력 1,500토큰과 추론을 포함한 출력 3,000토큰을 가정했다. 입력 100만 토큰당 $4, 출력 100만 토큰당 $20을 적용했다. 최대 비용은 출력 상한 32,000토큰을 모두 쓴 경우다.
 
-| 이미지 수 | 이미지 토큰 | 텍스트 포함 총입력 토큰 | 예상 비용 |
-| ---: | ---: | ---: | ---: |
-| 1 | 308 | 1,308 | 8원 |
-| 10 | 3,080 | 4,080 | 11원 |
-| 30 | 9,240 | 10,240 | 17원 |
-| 100 | 30,800 | 31,800 | 40원 |
-| 300 | 92,400 | 93,400 | 104원 |
-| 499 | 153,692 | 154,692 | 169원 |
+| 이미지 수 | 이미지 토큰 | 텍스트 포함 총입력 토큰 | 예상 비용(USD) | 약 원화 | 최대 비용 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 361 | 1,861 | $0.067 | 94원 | 906원 |
+| 7 | 2,527 | 4,027 | $0.076 | 107원 | 919원 |
+| 10 | 3,610 | 5,110 | $0.080 | 113원 | 925원 |
+| 30 | 10,830 | 12,330 | $0.109 | 153원 | 965원 |
+| 100 | 36,100 | 37,600 | $0.210 | 295원 | 1,107원 |
+
+### 선택 영상 · GPT-6.3 Astra
+
+같은 가정이다. 이미지 한 장은 `ceil(16 × 16 × 1.2) = 308`토큰, 입력 100만 토큰당 $8, 출력 100만 토큰당 $40을 적용했다. 1.2배 계수는 문서에 `gpt-6.3-astra`가 따로 없어 같은 계열의 값을 썼다.
+
+| 이미지 수 | 이미지 토큰 | 텍스트 포함 총입력 토큰 | 예상 비용(USD) | 약 원화 | 최대 비용 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 308 | 1,808 | $0.134 | 188원 | 1,812원 |
+| 7 | 2,156 | 3,656 | $0.149 | 209원 | 1,833원 |
+| 10 | 3,080 | 4,580 | $0.157 | 219원 | 1,843원 |
+| 30 | 9,240 | 10,740 | $0.206 | 288원 | 1,912원 |
+| 100 | 30,800 | 32,300 | $0.378 | 530원 | 2,154원 |
+
+### 선택 영상 · MedGemma 2 (로컬)
+
+API 비용은 없다. 합성 CT 7장으로 잰 시간은 M3 Ultra에서 26B BF16이 2~5초(llama-server, 추론 끔), E4B 4비트가 LM Studio에서 11~18초(추론 켜짐)였다. 연결과 형식은 확인했지만 약 6 mm 합성 결석의 위치는 맞히지 못했다. 실제 자료의 성능은 별도로 평가한다.
 
 전송 직전에는 예상 비용을, 완료 후에는 API의 `usage`와 실제 도구 요금을 이용한 비용을 표시한다. 추론 토큰은 출력에 포함되므로 중복 합산하지 않는다. 검사가 여러 요청으로 나뉘면 재시도까지 포함해 검사 단위로 합산한다.
 
@@ -143,16 +160,18 @@ flowchart TD
 
 ## 7. 첫 개발 작업 목록
 
-- [ ] 합성 CT, 검증용 JSON, 정순·역순 프레임 매핑 테스트를 작성한다.
-- [ ] API 없이 모의 응답으로 목록 선택, 원본 이동, 점선 상자 표시, 수정·승인·제외를 구현한다.
-- [ ] 빈 소견, 범위 밖 좌표, 요청 취소, 검사 전환 후 늦게 도착한 응답을 시험한다.
-- [ ] 비식별화 미리보기와 선택 영상 전송을 연결하고 소요 시간과 실제 사용량을 기록한다.
+- [x] 합성 CT, 검증용 JSON, 정순·역순 프레임 매핑 테스트를 작성한다.
+- [x] API 없이 모의 응답으로 목록 선택, 원본 이동, 점선 상자 표시, 수정·승인·제외를 구현한다.
+- [x] 빈 소견, 범위 밖 좌표, 요청 취소, 검사 전환 후 늦게 도착한 응답을 시험한다.
+- [ ] 비식별화 미리보기와 선택 영상 전송을 연결하고 소요 시간과 실제 사용량을 기록한다. (구현과 로컬 모의 서버 시험까지 완료. 로컬 MedGemma 2는 합성 CT로 실제 모델을 시험함. OpenAI와 Claude의 실제 API 시험이 남음)
 - [ ] 기존 수동 ROI, 동기화, 이미지 복사·저장과 Windows EXE 실행에 회귀가 없는지 확인한다.
 - [ ] 전체 볼륨 경로를 추가한 뒤 같은 증례에서 두 경로의 결과를 비교한다.
 
 ## 참고 자료
 
 - [DICOM 영상 평면과 좌표계](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.7.6.2.html) · [DICOM 비식별화와 픽셀 정보 제거](https://dicom.nema.org/medical/dicom/current/output/chtml/part15/sect_E.3.html)
-- [OpenAI 이미지 입력, 토큰 계산 및 한계](https://developers.openai.com/api/docs/guides/images-vision/) · [구조화된 응답](https://developers.openai.com/api/docs/guides/structured-outputs/) · [Code Interpreter](https://developers.openai.com/api/docs/guides/tools-code-interpreter/)
+- Claude: [이미지 입력과 한계](https://platform.claude.com/docs/en/build-with-claude/vision) · [좌표](https://platform.claude.com/docs/en/build-with-claude/vision-coordinates) · [구조화된 응답](https://platform.claude.com/docs/en/build-with-claude/structured-outputs) · [요금](https://platform.claude.com/docs/en/about-claude/pricing) · [데이터 보관](https://platform.claude.com/docs/en/manage-claude/api-and-data-retention)
+- MedGemma 2: [Google 문서](https://developers.google.com/health-ai-developer-foundations/medgemma) · [Unsloth 실행 안내](https://unsloth.ai/docs/models/medgemma-2) · [LM Studio 서버](https://lmstudio.ai/docs/developer/openai-compat) · [CT 입력 예제(1.5)](https://github.com/google-health/medgemma/blob/main/notebooks/1.5/high_dimensional_ct_hugging_face.ipynb)
+- OpenAI: [이미지 입력, 토큰 계산 및 한계](https://developers.openai.com/api/docs/guides/images-vision/) · [구조화된 응답](https://developers.openai.com/api/docs/guides/structured-outputs/) · [Code Interpreter](https://developers.openai.com/api/docs/guides/tools-code-interpreter/)
 - [모델 및 도구 요금](https://developers.openai.com/api/docs/pricing/) · [GPT-5.4 mini 단가](https://developers.openai.com/api/docs/models/gpt-5.4-mini) · [API 데이터 보관 정책](https://developers.openai.com/api/docs/guides/your-data/)
 - [OsiriXGPT 플러그인 연구](https://doi.org/10.1007/s10278-025-01712-2) · [MedSAM 연구](https://doi.org/10.1038/s41467-024-44824-z)

@@ -6,7 +6,7 @@
 
 > **개발 예정** · [AI 플러그인 개발계획](docs/AI_PLUGIN_ROADMAP.md)
 >
-> 선택 영상 또는 전체 시리즈를 분석하고, 소견을 선택하면 원본 슬라이스에 병변 후보를 표시하는 연구용 기능입니다. 현재 v4.2.1에는 포함되어 있지 않습니다.
+> 선택 영상 또는 전체 시리즈를 분석하고, 소견을 선택하면 원본 슬라이스에 병변 후보를 표시하는 연구용 기능입니다. v4.3에서 공개할 예정이며, `AI_plugin` 브랜치에서 개발 중입니다 ([사용법](#ai-검토-패널-v43-개발-중)).
 
 ![demo1](assets/pic1.gif)
 
@@ -37,7 +37,7 @@ python dicom_viewer.py "D:\PACS\CT_20260101"     # 폴더/파일을 바로 열�
 
 ```
 방법 1: build.bat 더블클릭 (Windows)
-        → dist\HwangViewer.exe 생성 (약 46 MB, Python 설치 불필요)
+        → dist\HwangViewer.exe 생성 (약 56 MB, Python 설치 불필요)
 방법 2: build.bat onedir
         → dist\HwangViewer\ 폴더 + dist\HwangViewer-win64.zip
 방법 3: .venv\Scripts\python.exe -m PyInstaller HwangViewer.spec
@@ -200,6 +200,47 @@ Multi-b-value DWI 시리즈를 열면 패널 좌상단에 **b-value 배지**가 
 | 하단 우 | TR / TE / FA (MRI), kV / mA (CT) |
 | 항상 | WL / WW / Zoom 배율 |
 
+### AI 검토 패널 (v4.3 개발 중)
+
+연구용 기능입니다. 도구막대의 **🤖 AI**를 누르면 오른쪽에 패널이 열립니다. 지금은 축상 CT만 지원합니다.
+
+1. 범위(현재 영상, 인접 ±N장, 선택 범위)와 윈도를 고르고 **분석**을 누릅니다.
+2. 소견을 클릭하면 해당 원본 슬라이스로 이동하고 후보 위치가 분홍색 점선 상자로 표시됩니다.
+3. 상자의 테두리를 끌면 이동하고, 모서리를 끌면 크기가 바뀝니다. 상자 안쪽에서는 W/L 조절이 그대로 됩니다.
+4. **승인**하면 일반 ROI가 되어 원본 픽셀로 통계를 계산합니다. 제외하거나 보류하면 그 ROI는 사라집니다.
+
+| 처리 방식 | 영상이 가는 곳 | 필요한 것 | 비용 |
+|------|------|------|------|
+| 모의 응답 (기본값) | 어디로도 보내지 않음. 화면을 익히기 위한 고정 응답 | 없음 | 없음 |
+| OpenAI | OpenAI API (`gpt-6.3-astra` 외 3종) | API 키 (`OPENAI_API_KEY`) | 사용량 과금 |
+| Claude | Anthropic API (`claude-opus-5-6`) | API 키 (`ANTHROPIC_API_KEY`) | 사용량 과금 |
+| MedGemma 2 | 직접 실행한 LM Studio 또는 Unsloth 서버 | 서버 주소 (Unsloth는 키도 필요) | API 비용 없음 |
+
+**MedGemma 2 연결**
+
+1. LM Studio(Developer → Start server)나 Unsloth Studio에서 MedGemma 2를 불러옵니다.
+2. 패널에서 **MedGemma 2**를 고르고 서버 주소를 선택합니다. LM Studio는 `http://127.0.0.1:1234/v1`, Unsloth Studio는 `http://127.0.0.1:8888/v1`, Unsloth 안내대로 띄운 llama-server는 `http://127.0.0.1:8001/v1`입니다. 다른 컴퓨터의 서버는 주소를 직접 입력합니다.
+3. Unsloth Studio는 Settings → API에서 만든 키를 **API 키…** 에 넣습니다.
+4. **모델 찾기**를 누르면 MedGemma 2를 찾아 선택합니다. 없으면 다른 모델을 대신 고르지 않습니다.
+
+- 이 컴퓨터의 서버(`127.0.0.1`, `localhost`)를 쓰면 전송 확인 창 없이 바로 분석합니다. 다른 컴퓨터의 서버로 보낼 때는 외부 전송과 똑같이 확인합니다.
+- LM Studio에서 "영상 입력을 지원하지 않는다"고 나오면 모델 파일과 `mmproj` 파일이 같은 폴더에 있는지 확인하세요.
+- LM Studio는 추론을 끄라는 요청을 무시하므로 llama-server보다 오래 걸릴 수 있습니다.
+- 윈도의 **MedGemma RGB**는 Google의 CT 예제처럼 세 윈도(-1024~1024, -135~215, 0~80 HU)를 R, G, B에 넣어 보냅니다.
+- MedGemma 2는 작은 병변의 위치를 크게 틀릴 수 있습니다. 합성 CT의 약 6 mm 결석은 위치를 맞히지 못했습니다.
+
+**공통**
+
+- OpenAI와 Claude는 아직 실제 API로 시험하지 않았습니다. MedGemma 2는 합성 CT로 LM Studio와 llama-server에서 시험했습니다.
+- 외부로 보내기 전에 전송할 영상 전부와 문구, 예상 비용을 보여 줍니다. 모든 영상을 넘겨 보고 두 가지 확인란을 체크해야 전송됩니다.
+- 환자 태그, UID, 파일명은 보내지 않습니다. 픽셀에 새겨진 글자는 자동으로 지우지 않으므로 직접 확인해야 합니다.
+- OpenAI는 기본적으로 최대 30일, Claude Opus 5.6은 필수로 30일간 보낸 내용을 보관합니다. 합성 자료나 외부 전송이 승인된 비식별 자료만 사용하세요.
+- [OpenAI](https://developers.openai.com/api/docs/guides/images-vision/)와 [Anthropic](https://platform.claude.com/docs/en/build-with-claude/vision#limitations)은 모델이 CT 같은 진단 영상 해석용이 아니라고 밝히고 있습니다. MedGemma 2도 임상 진단용이 아닙니다.
+- API 키는 방식별로 따로 받으며, 입력창에 넣은 키는 파일에 저장하지 않습니다. MedGemma의 서버 주소와 모델은 `settings.json`에 저장합니다.
+- 소스로 실행할 때 Claude를 쓰려면 `pip install anthropic`이 필요합니다 (`requirements.txt`에 포함). 없어도 나머지는 동작합니다.
+- 사용량은 `%APPDATA%\HwangViewer\ai_usage.jsonl`에 환자 정보 없이 기록합니다. 단가와 환율은 `settings.json`의 `ai_pricing`으로 바꿀 수 있습니다.
+- 후보가 없다는 결과는 정상이라는 뜻이 아닙니다. 모든 후보는 원본에서 확인해야 합니다.
+
 ### 캡처 / 클립보드
 
 | 단축키 | 기능 |
@@ -240,7 +281,9 @@ HiDPI(125%/150%/200% 스케일) 환경에서도 영역 정확히 캡처.
 ## 파일 구성
 
 ```
-dicom_viewer.py    — 메인 소스 (단일 파일, ~5800줄)
+dicom_viewer.py    — 메인 소스 (뷰어 전체, 이 파일만으로 실행 가능)
+ai_*.py            — AI 검토 패널 (🤖 AI를 누를 때만 불러옴)
+tests/             — AI 패널 시험: python -m unittest discover -s tests
 settings.json      — 예전 언어 설정 위치 (지금은 %APPDATA%\HwangViewer\, 처음 한 번 읽어서 이어받음)
 HwangViewer.spec   — PyInstaller 빌드 설정
 build.bat          — Windows EXE 빌드 스크립트 (build.bat onedir: 폴더형)

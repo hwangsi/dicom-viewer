@@ -4,10 +4,24 @@
 v4.2.1 (2026-12-24)
 
 ## 파일
-- `dicom_viewer.py` : 메인 단일 파일 (5787 lines)
+- `dicom_viewer.py` : 뷰어 전체 (5832 lines)
+- `ai_*.py` : AI 검토 패널 (v4.3 개발 중, 아래 절 참고)
+- `tests/` : AI 패널 시험 (`python -m unittest discover -s tests`)
 - `HwangViewer.spec` : PyInstaller 빌드 스펙 (`HWANG_BUILD_MODE=onedir`이면 폴더형 빌드)
 - `build.bat` : 가상환경 생성 + 의존성 설치 + PyInstaller 빌드 자동화 (`build.bat onedir` 지원)
 - `.gitattributes` : `*.bat`를 항상 CRLF로 체크아웃 (cmd의 LF 라벨 파싱 문제 방지)
+
+## 이어서 작업하기 (2026-12-24, 브랜치 `AI_plugin`)
+새 PC 준비: `git clone -b AI_plugin <저장소>` → `python -m venv .venv` → `.venv\Scripts\pip install -r requirements.txt` → 위 시험 실행 (71개 통과가 기준)
+
+끝난 것: v4.3 선택 영상 분석. 처리 방식 4개(모의, OpenAI, Claude, MedGemma 2). Mac·Windows 시험과 단일 EXE 실행 확인. MedGemma 2는 합성 CT로 LM Studio(E4B)와 llama-server(E4B, 26B)에서 실제 모델까지 확인
+
+남은 것:
+1. OpenAI와 Claude 실제 API 시험: `python tests/synth.py <폴더>`의 합성 CT를 열고 본인 키로 분석. 성공하면 `APP_VERSION`을 4.3으로 올림
+2. Unsloth Studio(키 필요)와 다른 PC의 서버 연결 시험
+3. MedGemma 2 위치 정확도: 약 6 mm 합성 결석을 못 맞힘. 실제 비식별 CT로 평가 필요. 영상당 토큰(`--image-min-tokens`)과 RGB 윈도의 효과 비교
+4. 수동 ROI·동기화·영상 복사/저장 회귀 확인 (로드맵 7절)
+5. 배포(Release)는 v5.0까지 버전을 다 올린 뒤 한 번에 진행
 
 ## 타이머 출력 예시
 ```
@@ -19,7 +33,7 @@ v4.2.1 (2026-12-24)
 [TIMER] 전체 로딩:           2.953s  (총 320개 파일, 8시리즈)
 ```
 
-## 로딩 파이프라인 (`_load_path` 함수, ~line 5187)
+## 로딩 파이프라인 (`_load_path` 함수, ~line 5209)
 
 ### 0단계 — 후보 파일 수집 (`_collect_dicom_candidates`, line 164)
 - `os.walk` 한 번으로 수집, 확장자는 대소문자 무시 비교
@@ -27,7 +41,7 @@ v4.2.1 (2026-12-24)
 - `.dcm`이 있으면 `.dcm`만, 없으면 `_NON_DICOM_EXTS`/`_NON_DICOM_NAMES`(exe, dll, inf, html, DICOMDIR 등)를 뺀 전체
 - 점(.)으로 시작하는 파일 제외
 
-### 1단계 — 헤더 스캔 (`_scan_headers`, line 4717)
+### 1단계 — 헤더 스캔 (`_scan_headers`, line 4737)
 - 워커 풀(`_get_pool`, line 211)에 배치 단위(4~64개)로 제출, 결과는 입력(경로 정렬) 순서 유지
 - `_read_dicom_header()`가 `_is_image_header()`로 비DICOM/DICOMDIR 거부 (force=True가 아무 파일이나 읽어버리는 문제)
 - 8개 이하 파일, 또는 워커가 안 떠 있는데 100개 미만이면 메인 프로세스에서 직접 읽음
@@ -37,7 +51,7 @@ v4.2.1 (2026-12-24)
 ### 2단계 — 시리즈 그룹핑 ✅ 빠름
 - SeriesInstanceUID 기준 그룹핑 + InstanceNumber 정렬
 
-### 3단계 — 썸네일 생성 (`_make_thumbnails`, line 4753) ✅ 병렬
+### 3단계 — 썸네일 생성 (`_make_thumbnails`, line 4773) ✅ 병렬
 - 워커 풀에서 `_thumbnail_gray8()`(line 107)이 중간 슬라이스를 디코딩해 Grayscale8 bytes 반환
 - QPixmap 변환(`_gray8_to_pixmap`)만 메인 스레드
 
@@ -83,14 +97,14 @@ v4.2.1 (2026-12-24)
 | `GroupSyncManager` | 1234 | 멀티패널 슬라이스 동기화 관리 |
 | `AutoSizeLabel` | 1413 | 동적 폰트 크기 자동 조정 라벨 |
 | `DicomPanel` | 1460 | 단일 슬라이스 뷰어 (W/L, 줌, 팬, 어노테이션) |
-| `BValueOverlay` | 3232 | DWI b-value 필터 오버레이 |
-| `SyncBadge` | 3326 | 패널별 그룹 동기화 뱃지 (클릭으로 토글) |
-| `ViewerGrid` | 3376 | 멀티패널 레이아웃 그리드 |
-| `_AreaSelector` | 3924 | ROI 영역 선택 위젯 (Ctrl+Alt+C) |
-| `_LayoutPicker` | 4016 | 레이아웃 선택 다이얼로그 |
-| `SeriesSidebar` | 4116 | 왼쪽 사이드바 (시리즈 목록 + 썸네일) |
-| `LoadingWindow` | 4281 | 4단계 진행 상황 표시 스플래시 화면 |
-| `DicomViewer` | 4388 | 메인 윈도우 (QMainWindow) |
+| `BValueOverlay` | 3248 | DWI b-value 필터 오버레이 |
+| `SyncBadge` | 3342 | 패널별 그룹 동기화 뱃지 (클릭으로 토글) |
+| `ViewerGrid` | 3392 | 멀티패널 레이아웃 그리드 |
+| `_AreaSelector` | 3940 | ROI 영역 선택 위젯 (Ctrl+Alt+C) |
+| `_LayoutPicker` | 4032 | 레이아웃 선택 다이얼로그 |
+| `SeriesSidebar` | 4132 | 왼쪽 사이드바 (시리즈 목록 + 썸네일) |
+| `LoadingWindow` | 4297 | 4단계 진행 상황 표시 스플래시 화면 |
+| `DicomViewer` | 4404 | 메인 윈도우 (QMainWindow) |
 
 ## 주요 함수 위치
 
@@ -106,10 +120,10 @@ v4.2.1 (2026-12-24)
 | `DicomPanel._get_pixel()` | 1590 | 캐시 → prefetch 결과 → 디스크 순으로 픽셀 확보 |
 | `DicomPanel._schedule_prefetch()` | 1659 | 주변 슬라이스 미리읽기 |
 | `DicomPanel._render()` | 1709 | 현재 슬라이스 QPixmap 렌더 |
-| `ViewerGrid.load_multi_series()` | 3667 | 여러 패널에 시리즈 분배 |
-| `DicomViewer._scan_headers()` | 4717 | 1단계 헤더 스캔 |
-| `DicomViewer._make_thumbnails()` | 4753 | 3단계 144×144 썸네일 (병렬) |
-| `DicomViewer._load_path()` | 5187 | 4단계 로딩 파이프라인 오케스트레이터 |
+| `ViewerGrid.load_multi_series()` | 3683 | 여러 패널에 시리즈 분배 |
+| `DicomViewer._scan_headers()` | 4737 | 1단계 헤더 스캔 |
+| `DicomViewer._make_thumbnails()` | 4773 | 3단계 144×144 썸네일 (병렬) |
+| `DicomViewer._load_path()` | 5209 | 4단계 로딩 파이프라인 오케스트레이터 |
 
 ## v4.1 주요 신기능 (v3.1 대비)
 
@@ -125,6 +139,27 @@ v4.2.1 (2026-12-24)
 - **패닝 모드(P)** — Shift+드래그로 패널 위치 조정 (간격/오버랩)
 - **레이아웃 상태 유지** — 레이아웃 변경 시 W/L·줌·어노테이션 상태 복원
 
+## AI 검토 패널 (v4.3 개발 중, `docs/AI_PLUGIN_ROADMAP.md`)
+- `DicomViewer._toggle_ai_panel()`이 처음 눌릴 때만 `ai_panel`을 import. ai_* 가 없거나 깨져도 뷰어는 동작해야 함
+- 의존 방향: ai_panel → (ai_roi, ai_worker, ai_provider) → (ai_export, ai_schema, ai_usage). ai_* 는 `dicom_viewer`를 import하지 않음 (`__main__`으로 실행되어 중복 로드됨)
+- `ai_schema`/`ai_export`/`ai_provider`/`ai_usage`는 Qt 없이 유지
+- 후보 상자는 `win._ai_overlay`(CandidateOverlay)에만 있고 `panel._annotations`에 넣지 않음 → 그룹 동기화·DWI 전파·CLR 대상이 아님. 승인할 때만 일반 ROI로 추가
+- DicomPanel 연결 지점: `_paint_annotations`, `_annotation_move`, `_annotation_release`, `mousePressEvent`
+- 좌표: bbox는 전송 영상의 픽셀 경계 [x, y, w, h]. 리사이즈·크롭·반전 없이 보내므로 원본 좌표와 같음. 잘못된 좌표는 잘라 맞추지 않고 오류로 표시
+- 프레임은 공간 순서로 보내고 `Selection.frames` 표로 원본에 되돌림 (번호 계산 금지)
+- 결과 적용 전 `selection_is_current()`로 같은 검사인지 확인 (경로 + SOPInstanceUID)
+- 제공자 4개 (`ai_provider.PROVIDERS`): `mock`, `openai`, `claude`, `medgemma`. 어떤 제공자든 `ProviderResult.text`는 `ai_schema` 형식이어야 함
+- `openai`: Responses API, 표준 라이브러리만 사용, `store: false`. 취소해도 요청은 끝까지 두고 실제 사용량을 기록
+- `claude`: Messages API, `claude-opus-5-6`, 공식 `anthropic` SDK (`ClaudeProvider` 안에서만 import). 재시도는 SDK가 하므로 루프를 만들지 않음
+- `medgemma` (`LocalProvider`): LM Studio·Unsloth·llama-server의 `/v1/chat/completions`. 좌표를 0-1000 `[y0, x0, y1, x1]`로 받아 `to_contract()`에서 픽셀로 변환. 취소하면 소켓을 닫아 서버도 멈춤. 프록시·리다이렉트 없음
+  - LM Studio의 `/v1/models`는 이름이 해시로 나올 수 있어 `/api/v1/models`를 먼저 읽음. MedGemma 2가 없으면 다른 모델을 자동 선택하지 않음
+  - `external`은 주소가 루프백이 아닐 때 True → 그때만 `PreviewDialog`
+- Claude는 `stop_reason`이 `end_turn`일 때만 결과로 사용. `refusal`, `max_tokens`, `schema_enforcement_failed`는 오류로 표시
+- 다른 모델로 넘기는 `fallbacks`는 쓰지 않음: 연구 비교에서 어느 모델의 답인지 섞이지 않게 하기 위함
+- `base_url` 고정, 리다이렉트 금지: 미리보기에 표시한 곳 외에는 영상을 보내지 않음
+- 외부 전송은 `PreviewDialog` 확인을 거친 뒤에만. API 키는 메모리에만 두고 로그·설정에 쓰지 않음
+- 시험: `python -m unittest discover -s tests` (합성 CT, 네트워크 불필요). 손으로 열어 볼 자료: `python tests/synth.py <폴더>`
+
 ## 실행 환경
 - Windows (개발/배포 대상)
 - Python 3.10+
@@ -132,7 +167,7 @@ v4.2.1 (2026-12-24)
 
 ## 배포
 - `build.bat` 실행: 가상환경 생성 → 의존성 설치 → PyInstaller 빌드
-- `HwangViewer.spec` 기준 단독 EXE 생성 (~46 MB)
+- `HwangViewer.spec` 기준 단독 EXE 생성 (~56 MB, 그중 약 10 MB는 `anthropic` SDK)
 - `build.bat onedir`: `dist\HwangViewer\` 폴더 + `dist\HwangViewer-win64.zip` (실행 시 %TEMP% 압축 해제가 없어 시작이 빠름)
 - UPX 끔 (Qt DLL UPX 압축은 백신 오탐·시작 지연의 흔한 원인)
 - Windows 파일 버전 정보: spec이 `APP_VERSION`을 읽어 생성
