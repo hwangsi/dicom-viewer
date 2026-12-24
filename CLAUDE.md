@@ -1,7 +1,7 @@
 # Hwang Viewer — Claude Code Context
 
 ## 현재 버전
-v4.2 (2026-05-21)
+v4.2.1 (2026-12-24)
 
 ## 파일
 - `dicom_viewer.py` : 메인 단일 파일 (5787 lines)
@@ -132,7 +132,7 @@ v4.2 (2026-05-21)
 
 ## 배포
 - `build.bat` 실행: 가상환경 생성 → 의존성 설치 → PyInstaller 빌드
-- `HwangViewer.spec` 기준 단독 EXE 생성 (~60-80 MB)
+- `HwangViewer.spec` 기준 단독 EXE 생성 (~46 MB)
 - `build.bat onedir`: `dist\HwangViewer\` 폴더 + `dist\HwangViewer-win64.zip` (실행 시 %TEMP% 압축 해제가 없어 시작이 빠름)
 - UPX 끔 (Qt DLL UPX 압축은 백신 오탐·시작 지연의 흔한 원인)
 - Windows 파일 버전 정보: spec이 `APP_VERSION`을 읽어 생성

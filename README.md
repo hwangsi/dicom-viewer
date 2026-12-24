@@ -1,4 +1,4 @@
-# HwangViewer for Radiologic Presentation — v4.2
+# HwangViewer for Radiologic Presentation — v4.2.1
 
 강의 자료(PPT) 제작에 최적화된 가볍고 빠른 Windows DICOM 뷰어.
 레이아웃 자유, 갭줄이기, 확대, 축소, cross-link 가능하고, 전체화면 캡쳐, 선택화면 캡쳐 모두 가능하고 클립보드에 붙습니다.
@@ -6,7 +6,7 @@
 
 > **개발 예정** · [AI 플러그인 개발계획](docs/AI_PLUGIN_ROADMAP.md)
 >
-> 선택 영상 또는 전체 시리즈를 분석하고, 소견을 선택하면 원본 슬라이스에 병변 후보를 표시하는 연구용 기능입니다. 현재 v4.2에는 포함되어 있지 않습니다.
+> 선택 영상 또는 전체 시리즈를 분석하고, 소견을 선택하면 원본 슬라이스에 병변 후보를 표시하는 연구용 기능입니다. 현재 v4.2.1에는 포함되어 있지 않습니다.
 
 ![demo1](assets/pic1.gif)
 
@@ -37,7 +37,7 @@ python dicom_viewer.py "D:\PACS\CT_20260101"     # 폴더/파일을 바로 열�
 
 ```
 방법 1: build.bat 더블클릭 (Windows)
-        → dist\HwangViewer.exe 생성 (~60–80 MB, Python 설치 불필요)
+        → dist\HwangViewer.exe 생성 (약 46 MB, Python 설치 불필요)
 방법 2: build.bat onedir
         → dist\HwangViewer\ 폴더 + dist\HwangViewer-win64.zip
 방법 3: .venv\Scripts\python.exe -m PyInstaller HwangViewer.spec
@@ -48,8 +48,8 @@ python dicom_viewer.py "D:\PACS\CT_20260101"     # 폴더/파일을 바로 열�
 
 | 빌드 | 배포 | 특징 |
 |------|------|------|
-| 단일 파일 (기본) | `HwangViewer.exe` 하나 복사 | 실행할 때마다 %TEMP%에 압축을 풀어서 시작이 느림 |
-| 폴더형 (`onedir`) | zip을 풀어서 폴더째 사용 | 압축 해제가 없어 시작이 빠름, 백신 검사도 한 번만 |
+| 단일 파일 (기본) | `HwangViewer.exe` 하나 복사 | 실행할 때마다 %TEMP%에 압축을 풀어서 시작이 느림 (측정 PC에서 약 18초) |
+| 폴더형 (`onedir`) | zip을 풀어서 폴더째 사용 | 압축 해제가 없어 시작이 빠름 (같은 PC에서 약 2초), **배포용으로 권장** |
 
 둘 다 Python 없이 실행됩니다 (Windows 10/11 64-bit). UPX 압축은 백신 오탐과 시작 지연 때문에 끄고 빌드하며, EXE에는 파일 버전 정보(속성 → 자세히)가 들어갑니다.
 
@@ -240,7 +240,7 @@ HiDPI(125%/150%/200% 스케일) 환경에서도 영역 정확히 캡처.
 ## 파일 구성
 
 ```
-dicom_viewer.py    — 메인 소스 (단일 파일, ~3950줄)
+dicom_viewer.py    — 메인 소스 (단일 파일, ~5800줄)
 settings.json      — 예전 언어 설정 위치 (지금은 %APPDATA%\HwangViewer\, 처음 한 번 읽어서 이어받음)
 HwangViewer.spec   — PyInstaller 빌드 설정
 build.bat          — Windows EXE 빌드 스크립트 (build.bat onedir: 폴더형)
@@ -270,7 +270,11 @@ README.md          — 본 문서
 - 본격적 연구 이전 testing
 - 통계적 지원 
 
-## Windows 최적화 (v4.2 이후, `windows-optimization` 브랜치)
+---
+
+## v4.2.1 변경 사항 (v4.2 대비)
+
+Windows에서의 버그 수정과 속도 개선이 중심인 버전입니다. 화면 구성과 단축키는 v4.2와 같습니다.
 
 ### 버그 수정
 
@@ -284,6 +288,14 @@ README.md          — 본 문서
 - **EXE 워커가 Qt를 로드하지 않음** — 워커 시작이 빨라지고 워커당 메모리가 줄었습니다.
 - **썸네일 병렬 생성** — 시리즈별 중간 슬라이스 디코딩을 워커에서 동시에 처리합니다.
 - **스크롤 미리읽기** — 스크롤 방향으로 앞 4장, 뒤 2장을 백그라운드에서 미리 디코딩합니다. 압축 DICOM이나 네트워크 드라이브에서도 끊김이 줄었습니다. 픽셀 캐시는 패널당 40장 또는 192 MB로 제한하고, 현재 위치에서 먼 슬라이스부터 비웁니다.
+
+Windows 10 PC(논리 코어 12개)에서 합성 DICOM으로 잰 결과입니다. 데이터와 PC에 따라 달라집니다.
+
+| 항목 | v4.2 | v4.2.1 |
+|------|------|--------|
+| 600장(6시리즈) 폴더 열기 | 2.6초 | 0.7초 |
+| 압축(JPEG 2000) 36장 폴더 열기 | 1.9초 | 0.35초 |
+| 스크롤 한 장 (중앙값) | 122 ms | 9 ms |
 
 ### 안정성 / 배포
 
