@@ -2354,6 +2354,13 @@ class DicomPanel(QWidget):
                 self._paint_one_annotation(painter, item)
         if self._ann_drag is not None and self._ann_drag.get('slice') == key:
             self._paint_one_annotation(painter, self._ann_drag, preview=True)
+        ai = self._ai_overlay()
+        if ai is not None:
+            ai.paint(self, painter)
+
+    def _ai_overlay(self):
+        """CandidateOverlay of the AI panel, or None until the panel is opened."""
+        return getattr(self.window(), '_ai_overlay', None)
 
     def _annotation_tool(self):
         return getattr(self.window(), '_annotation_tool', 'none')
@@ -2405,6 +2412,9 @@ class DicomPanel(QWidget):
 
     def _annotation_move(self, pos):
         try:
+            ai = self._ai_overlay()
+            if ai is not None and ai.move(self, pos):
+                return True
             if self._ann_item_drag is not None:
                 return self._move_annotation_item(pos)
             if self._ann_label_drag is not None:
@@ -2428,6 +2438,9 @@ class DicomPanel(QWidget):
 
     def _annotation_release(self, pos):
         try:
+            ai = self._ai_overlay()
+            if ai is not None and ai.release(self, pos):
+                return True
             if self._ann_item_drag is not None:
                 self._move_annotation_item(pos)
                 item = self._ann_item_drag['item']
@@ -2544,7 +2557,10 @@ class DicomPanel(QWidget):
             ann_pos = QPoint(gx - real.x(), gy - real.y()) if real is not self else event.pos()
             label_item, _anchor, _rect = real._annotation_label_at(ann_pos)
             body_item = real._annotation_body_at(ann_pos)
-            if (label_item is not None or body_item is not None) and real._annotation_press(ann_pos):
+            ai = real._ai_overlay()
+            on_ann = label_item is not None or body_item is not None
+            if (real._annotation_press(ann_pos) if on_ann
+                    else ai is not None and ai.press(real, ann_pos)):
                 if vg is not None and hasattr(vg, '_activate'):
                     vg._activate(real)
                 if real is not self:
@@ -4397,6 +4413,8 @@ class DicomViewer(QMainWindow):
         self._pan_mode    = False
         self._annotation_tool = 'none'
         self._annotation_actions = {}
+        self._ai_panel   = None    # AiPanel dock, created on first use
+        self._ai_overlay = None    # candidate boxes, read by DicomPanel
         self._build_annotation_actions()
 
         self._build_ui()
@@ -4688,6 +4706,8 @@ class DicomViewer(QMainWindow):
         self._update_lang_marks()
         self.sidebar.retranslate()
         self.viewer_grid.update()
+        if self._ai_panel is not None:
+            self._ai_panel.retranslate()
 
     def _loading_show(self, label, value=0, total=100):
         if getattr(self, '_loading_window', None):
@@ -4873,6 +4893,8 @@ class DicomViewer(QMainWindow):
             self._annotation_actions['roi'],
             self._clear_annotation_action,
             self._clear_all_annotation_action,
+            sep(),
+            act("🤖 AI",           self._toggle_ai_panel),
         ]
 
         # ?? Load all into tb1 initially; _update_toolbar_layout redistributes ??
@@ -5304,6 +5326,8 @@ class DicomViewer(QMainWindow):
         self._update_page_label()
         self._progress_hide()
         self.statusBar().showMessage(msg + tr('status_multi_hint'))
+        if self._ai_panel is not None:
+            self._ai_panel.on_study_loaded()
 
     @staticmethod
     def _auto_pick_layout(n_series):
@@ -5511,6 +5535,27 @@ class DicomViewer(QMainWindow):
             self.statusBar().showMessage(tr('status_wl_reset'))
 
     # ?? Panning 紐⑤뱶 (P) ?????????????????????????????????????
+    def _toggle_ai_panel(self):
+        """Show/hide the AI panel.  The ai_* modules are imported here so that the
+        viewer starts and works even when they are missing or broken."""
+        if self._ai_panel is None:
+            try:
+                from ai_panel import AiPanel
+                self._ai_panel = AiPanel(self, _read_pixel_array,
+                                         LocaleManager.instance().lang, _read_settings(),
+                                         _app_data_dir() / 'ai_usage.jsonl',
+                                         lambda patch: _write_settings(
+                                             {**_read_settings(), **patch}))
+            except Exception as exc:
+                self._ai_overlay = None
+                _log(f"[AI] panel failed to load: {traceback.format_exc()}")
+                self.statusBar().showMessage(f"AI panel: {exc}", 10000)
+                return
+            self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self._ai_panel)
+            self._ai_panel.show()
+            return
+        self._ai_panel.setVisible(not self._ai_panel.isVisible())
+
     def _set_annotation_tool(self, tool):
         if tool == self._annotation_tool:
             tool = 'none'

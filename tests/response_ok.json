@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0",
+  "request_id": "demo-001",
+  "series_id": "S01",
+  "review_scope": "selected",
+  "report_draft": "좌측 요관방광이행부의 고음영 병변 후보.",
+  "limitations": ["선택 구간만 검토함"],
+  "findings": [
+    {
+      "id": "F01",
+      "label": "Left UVJ calculus",
+      "priority": 4,
+      "frame_1based": 6,
+      "frame_range_1based": [5, 8],
+      "bbox_xywh": [262, 265, 25, 25]
+    },
+    {
+      "id": "F02",
+      "label": "Finding without a location",
+      "priority": 1,
+      "frame_1based": null,
+      "frame_range_1based": null,
+      "bbox_xywh": null
+    }
+  ]
+}
