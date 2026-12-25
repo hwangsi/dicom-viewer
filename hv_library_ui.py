@@ -16,33 +16,38 @@ import threading
 import time
 import traceback
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as wait_for
 from datetime import date, datetime, timedelta
 
 from PyQt6.QtCore import (
     Qt, QObject, pyqtSignal, QAbstractTableModel, QModelIndex,
     QSortFilterProxyModel, QSize, QTimer, QUrl, QEvent, QRect, QRectF,
-    QItemSelectionModel,
+    QItemSelectionModel, QFile, QMimeData, QStandardPaths,
 )
 from PyQt6.QtGui import (
     QColor, QFont, QIcon, QImage, QPainter, QPixmap, QPen, QBrush,
     QDesktopServices, QKeySequence, QShortcut,
 )
 from PyQt6.QtWidgets import (
-    QWidget, QLabel, QHBoxLayout, QVBoxLayout, QLineEdit, QPushButton,
+    QApplication, QWidget, QLabel, QHBoxLayout, QVBoxLayout, QLineEdit, QPushButton,
     QTreeWidget, QTreeWidgetItem, QTableView, QHeaderView, QAbstractItemView,
     QListWidget, QListWidgetItem, QListView, QPlainTextEdit, QSplitter,
     QStackedWidget, QButtonGroup, QMenu, QFileDialog, QMessageBox,
-    QInputDialog, QFrame, QSizePolicy, QGridLayout,
+    QInputDialog, QFrame, QSizePolicy, QGridLayout, QDialog,
 )
 
 from hv_dicom import _thumbnail_gray8
 from hv_library import Library, STATUS_UNREAD, STATUS_ACTIVE, STATUS_DONE, PORTABLE_NAME
+import hv_collection as hvc
 
 THUMB_PX        = 144
 _THUMB_KEEP     = 6000     # thumbnail files kept on disk
 _THUMB_TRIM_TO  = 5000
 _OPEN_MANY_MAX  = 6        # studies opened by one Enter on a multiple selection
+_READ_WAIT      = 4.5      # s; Windows calls a window "not responding" after 5
+_BIN_WAITS      = (0.2, 0.4, 0.6)    # s, between tries to move something to the recycle bin
+_STUDIES_MIME   = 'application/x-hwangviewer-studies'    # study UIDs dragged from the list
+_COLLECTIONS_DIR = 'HwangViewer Library'                  # where collections are kept by default
 
 (C_STATUS, C_PATIENT, C_ID, C_SEXAGE, C_DATE, C_MOD, C_DESC,
  C_COUNTS, C_MEMO, C_LOC) = range(10)
@@ -105,7 +110,7 @@ STRINGS = {
         'lib_import':         "라이브러리 가져오기…",
         'lib_export_title':   "라이브러리 파일을 저장할 폴더 (프로그램과 같은 폴더 권장)",
         'lib_export_overwrite': "이 폴더에 이미 라이브러리 파일이 있습니다. 덮어쓸까요?\n\n{path}",
-        'lib_export_done':    "라이브러리를 내보냈습니다.\n\n{path}\n\n이 파일이 프로그램(HwangViewer.exe)과 같은 폴더에 있으면 시작할 때 이 파일을 라이브러리로 사용합니다. 폴더째 USB에 담아 다른 PC에서 실행해도 목록이 그대로 나옵니다.\n\nDICOM 폴더는 복사되지 않습니다. 같은 USB에 함께 넣어 두면 드라이브 문자가 달라져도 자동으로 찾습니다.\n\n환자 이름과 ID가 들어 있는 파일입니다.",
+        'lib_export_done':    "라이브러리를 내보냈습니다.\n\n{path}\n\n이 파일이 프로그램(HwangViewer.exe)과 같은 폴더에 있으면 시작할 때 이 파일을 라이브러리로 사용합니다. 폴더째 USB에 담아 다른 PC에서 실행해도 목록이 그대로 나옵니다.\n\nDICOM 폴더와 컬렉션 폴더는 복사되지 않습니다. 같은 USB에 함께 넣어 두면 드라이브 문자가 달라져도 자동으로 찾습니다.\n\n환자 이름과 ID가 들어 있는 파일입니다.",
         'lib_import_title':   "가져올 라이브러리 파일",
         'lib_msg_exported':   "라이브러리를 내보냈습니다: {path}",
         'lib_msg_export_failed': "라이브러리를 내보내지 못했습니다: {error}",
@@ -116,7 +121,7 @@ STRINGS = {
         'lib_msg_switched':   "이제 프로그램 옆의 라이브러리 파일을 사용합니다: {path}",
         'lib_db_file':        "라이브러리 파일: {path}",
         'lib_wipe':           "라이브러리 데이터 모두 지우기…",
-        'lib_wipe_confirm':   "폴더 목록, 색인, 상태·메모·태그, 썸네일을 이 PC에서 모두 지웁니다.\n되돌릴 수 없습니다.\n\nDICOM 파일은 지워지지 않습니다. 계속할까요?",
+        'lib_wipe_confirm':   "폴더 목록, 색인, 상태·메모·태그, 썸네일을 이 PC에서 모두 지웁니다.\n되돌릴 수 없습니다.\n\nDICOM 파일은 지워지지 않습니다. 컬렉션 폴더도 그 안의 복사본·메모와 함께 디스크에 남습니다. 계속할까요?",
         'lib_offline':        "오프라인",
         'lib_scan_listing':   "파일 확인 중: {name}",
         'lib_scan_reading':   "색인 중: {name}  {done} / {total}",
@@ -137,6 +142,39 @@ STRINGS = {
         'lib_msg_scan_done':  "색인 완료: {name}  —  새 파일 {added}개, 없어진 파일 {removed}개",
         'lib_msg_root_offline': "폴더를 찾을 수 없습니다 (오프라인): {name}",
         'lib_status_hint':    "W: 뷰어로 전환  |  Enter·더블클릭: 열기  |  Esc: 검색 지우기",
+        'lib_collections':    "컬렉션",
+        'lib_cl_new':         "+ 새 컬렉션…",
+        'lib_cl_title':       "새 컬렉션",
+        'lib_cl_name':        "이름",
+        'lib_cl_name_ph':     "예: HCC LI-RADS 증례",
+        'lib_cl_where':       "저장 위치",
+        'lib_cl_change':      "변경…",
+        'lib_cl_create':      "만들기",
+        'lib_cl_cancel':      "취소",
+        'lib_cl_about':       "컬렉션에 넣은 검사는 이 위치의 새 폴더로 복사됩니다. 원본 폴더는 바뀌지 않습니다.",
+        'lib_cl_synced':      "클라우드와 동기화되는 폴더입니다. 환자 영상이 외부 서버로 올라갈 수 있으니 다른 위치를 고르세요.",
+        'lib_cl_exists':      "이 위치에 같은 이름의 폴더가 이미 있습니다. 다른 이름을 쓰세요.",
+        'lib_cl_bad_name':    "이 이름이나 위치로는 컬렉션을 만들 수 없습니다.",
+        'lib_cl_failed':      "컬렉션을 만들지 못했습니다: {error}",
+        'lib_cl_add_to':      "컬렉션에 추가",
+        'lib_cl_add_new':     "새 컬렉션…",
+        'lib_cl_empty':       "아직 검사가 없는 컬렉션입니다\n\n폴더의 검사를 이 컬렉션 이름 위로 끌어다 놓거나,\n검사를 오른쪽 클릭 → '컬렉션에 추가'를 고르세요",
+        'lib_cl_take_out':    "이 컬렉션에서 빼기…",
+        'lib_cl_take_out_confirm':"'{name}' 컬렉션에서 검사 {n}개를 뺄까요?\n\n컬렉션 안의 복사본은 휴지통으로 갑니다. 원본 폴더의 파일은 그대로입니다. 이 컬렉션에서 연 뷰어 탭은 닫힙니다.",
+        'lib_cl_only_copy':   "이 중 검사 {n}개는 라이브러리의 다른 폴더에 없습니다. 원본이 이미 지워졌다면 이것이 마지막 사본입니다.",
+        'lib_cl_delete':      "컬렉션 삭제…",
+        'lib_cl_delete_confirm':"'{name}' 컬렉션(검사 {n}개)을 어떻게 할까요?\n\n{path}\n\n휴지통으로 보내기: 이 폴더와 안의 복사본을 휴지통으로 옮깁니다. 원본 폴더의 파일은 그대로입니다. 이 컬렉션에서 연 뷰어 탭은 닫힙니다.\n\n목록에서 제거: 폴더는 그대로 두고 목록에서만 뺍니다. '+ 폴더 추가…'로 다시 넣을 수 있습니다.",
+        'lib_cl_to_trash':    "휴지통으로 보내기",
+        'lib_cl_copying':     "복사 중: {name}  {done} / {total}",
+        'lib_cl_msg_made':    "컬렉션을 만들었습니다: {name}",
+        'lib_cl_msg_added':   "컬렉션을 목록에 추가했습니다: {name}",
+        'lib_cl_msg_copied':  "'{name}' 컬렉션에 복사했습니다  —  새 파일 {new}개, 이미 있던 파일 {old}개",
+        'lib_cl_msg_stopped': "'{name}' 컬렉션으로의 복사를 중지했습니다  —  {new}개 복사됨. 같은 검사를 다시 추가하면 이어서 복사합니다.",
+        'lib_cl_msg_failed':  "'{name}' 컬렉션: 파일 {failed}개를 읽지 못해 복사하지 못했습니다 (새로 복사 {new}개).\n\n원본 드라이브를 확인하고 같은 검사를 다시 추가하면 빠진 파일만 복사합니다.",
+        'lib_cl_msg_space':   "디스크 공간이 부족해 '{name}' 컬렉션에 다 복사하지 못했습니다.\n\n필요한 공간 {need}, 남은 공간 {free}",
+        'lib_cl_msg_error':   "'{name}' 컬렉션 폴더에 쓸 수 없어 복사를 멈췄습니다: {error}",
+        'lib_cl_msg_there':   "이미 이 컬렉션에 들어 있는 검사입니다.",
+        'lib_cl_msg_trash_failed':"'{name}': 휴지통으로 보내지 못한 파일이 있습니다. 그 파일은 그대로 남아 있습니다.\n\n네트워크 드라이브나 USB처럼 휴지통이 없는 위치이거나, 파일이 사용 중일 수 있습니다. 탐색기에서 직접 지울 수 있습니다.",
     },
     'en': {
         'lib_quick':          "Quick views",
@@ -185,7 +223,7 @@ STRINGS = {
         'lib_import':         "Import library…",
         'lib_export_title':   "Folder for the library file (next to the program is best)",
         'lib_export_overwrite': "This folder already has a library file. Replace it?\n\n{path}",
-        'lib_export_done':    "The library was exported.\n\n{path}\n\nWhen this file is in the same folder as the program (HwangViewer.exe), the program uses it as its library at start-up. Copy the folder to a USB drive and the list is there on another PC too.\n\nDICOM folders are not copied. Put them on the same USB drive and they are found even when the drive letter changes.\n\nThe file contains patient names and IDs.",
+        'lib_export_done':    "The library was exported.\n\n{path}\n\nWhen this file is in the same folder as the program (HwangViewer.exe), the program uses it as its library at start-up. Copy the folder to a USB drive and the list is there on another PC too.\n\nDICOM folders and collection folders are not copied. Put them on the same USB drive and they are found even when the drive letter changes.\n\nThe file contains patient names and IDs.",
         'lib_import_title':   "Library file to import",
         'lib_msg_exported':   "Library exported: {path}",
         'lib_msg_export_failed': "The library could not be exported: {error}",
@@ -196,7 +234,7 @@ STRINGS = {
         'lib_msg_switched':   "Now using the library file next to the program: {path}",
         'lib_db_file':        "Library file: {path}",
         'lib_wipe':           "Erase all library data…",
-        'lib_wipe_confirm':   "This erases the folder list, the index, every status, memo and tag, and the thumbnails from this PC.\nIt cannot be undone.\n\nDICOM files are not deleted. Continue?",
+        'lib_wipe_confirm':   "This erases the folder list, the index, every status, memo and tag, and the thumbnails from this PC.\nIt cannot be undone.\n\nDICOM files are not deleted. Collection folders stay on disk too, with their copies and memos. Continue?",
         'lib_offline':        "Offline",
         'lib_scan_listing':   "Checking files: {name}",
         'lib_scan_reading':   "Indexing: {name}  {done} / {total}",
@@ -217,6 +255,39 @@ STRINGS = {
         'lib_msg_scan_done':  "Indexed {name}  —  {added} new files, {removed} gone",
         'lib_msg_root_offline': "Folder not found (offline): {name}",
         'lib_status_hint':    "W: switch to the viewer  |  Enter / double-click: open  |  Esc: clear search",
+        'lib_collections':    "Collections",
+        'lib_cl_new':         "+ New collection…",
+        'lib_cl_title':       "New collection",
+        'lib_cl_name':        "Name",
+        'lib_cl_name_ph':     "e.g. HCC LI-RADS cases",
+        'lib_cl_where':       "Kept in",
+        'lib_cl_change':      "Change…",
+        'lib_cl_create':      "Create",
+        'lib_cl_cancel':      "Cancel",
+        'lib_cl_about':       "Studies added to the collection are copied into a new folder here. The original folders are not changed.",
+        'lib_cl_synced':      "This folder is synced with a cloud service. Patient images could be uploaded to an outside server; choose another place.",
+        'lib_cl_exists':      "There is already a folder with this name here. Use another name.",
+        'lib_cl_bad_name':    "A collection cannot be made with this name or in this place.",
+        'lib_cl_failed':      "The collection could not be created: {error}",
+        'lib_cl_add_to':      "Add to collection",
+        'lib_cl_add_new':     "New collection…",
+        'lib_cl_empty':       "No studies in this collection yet\n\nDrag studies from a folder onto the collection's name,\nor right-click a study → 'Add to collection'",
+        'lib_cl_take_out':    "Take out of this collection…",
+        'lib_cl_take_out_confirm':"Take {n} study(ies) out of the collection '{name}'?\n\nThe copies in the collection go to the recycle bin. The files in the original folders stay where they are. Viewer tabs opened from this collection are closed.",
+        'lib_cl_only_copy':   "{n} of them are in no other folder of the library. If the originals have been deleted, this is the last copy.",
+        'lib_cl_delete':      "Delete collection…",
+        'lib_cl_delete_confirm':"What should happen to the collection '{name}' ({n} studies)?\n\n{path}\n\nMove to recycle bin: this folder and the copies in it go to the recycle bin. The files in the original folders stay where they are. Viewer tabs opened from this collection are closed.\n\nRemove from list: the folder stays and is only taken off the list. '+ Add folder…' brings it back.",
+        'lib_cl_to_trash':    "Move to recycle bin",
+        'lib_cl_copying':     "Copying: {name}  {done} / {total}",
+        'lib_cl_msg_made':    "Collection created: {name}",
+        'lib_cl_msg_added':   "Collection added to the list: {name}",
+        'lib_cl_msg_copied':  "Copied to '{name}'  —  {new} new files, {old} already there",
+        'lib_cl_msg_stopped': "Copying to '{name}' was stopped  —  {new} files copied. Add the same studies again to go on.",
+        'lib_cl_msg_failed':  "Collection '{name}': {failed} file(s) could not be read and were not copied ({new} new files copied).\n\nCheck the drive with the originals and add the same studies again; only what is missing is copied.",
+        'lib_cl_msg_space':   "There is not enough disk space to copy everything to '{name}'.\n\nNeeded {need}, free {free}",
+        'lib_cl_msg_error':   "Copying stopped: the folder of '{name}' cannot be written to ({error})",
+        'lib_cl_msg_there':   "Already in this collection.",
+        'lib_cl_msg_trash_failed':"'{name}': some files could not be moved to the recycle bin. They are still there.\n\nThe place may have no recycle bin (network drive, USB drive), or a file is in use. You can delete them in Explorer.",
     },
     'es': {
         'lib_quick':          "Vistas rápidas",
@@ -265,7 +336,7 @@ STRINGS = {
         'lib_import':         "Importar biblioteca…",
         'lib_export_title':   "Carpeta para el archivo de biblioteca (mejor junto al programa)",
         'lib_export_overwrite': "Esta carpeta ya tiene un archivo de biblioteca. ¿Reemplazarlo?\n\n{path}",
-        'lib_export_done':    "La biblioteca se exportó.\n\n{path}\n\nSi este archivo está en la misma carpeta que el programa (HwangViewer.exe), el programa lo usa como biblioteca al iniciar. Copie la carpeta a una unidad USB y la lista estará también en otro PC.\n\nLas carpetas DICOM no se copian. Póngalas en la misma unidad USB y se encontrarán aunque cambie la letra de unidad.\n\nEl archivo contiene nombres e ID de pacientes.",
+        'lib_export_done':    "La biblioteca se exportó.\n\n{path}\n\nSi este archivo está en la misma carpeta que el programa (HwangViewer.exe), el programa lo usa como biblioteca al iniciar. Copie la carpeta a una unidad USB y la lista estará también en otro PC.\n\nLas carpetas DICOM y las de colecciones no se copian. Póngalas en la misma unidad USB y se encontrarán aunque cambie la letra de unidad.\n\nEl archivo contiene nombres e ID de pacientes.",
         'lib_import_title':   "Archivo de biblioteca para importar",
         'lib_msg_exported':   "Biblioteca exportada: {path}",
         'lib_msg_export_failed': "No se pudo exportar la biblioteca: {error}",
@@ -276,7 +347,7 @@ STRINGS = {
         'lib_msg_switched':   "Ahora se usa el archivo de biblioteca junto al programa: {path}",
         'lib_db_file':        "Archivo de biblioteca: {path}",
         'lib_wipe':           "Borrar todos los datos de la biblioteca…",
-        'lib_wipe_confirm':   "Se borrarán de este PC la lista de carpetas, el índice, todos los estados, notas y etiquetas, y las miniaturas.\nNo se puede deshacer.\n\nLos archivos DICOM no se eliminan. ¿Continuar?",
+        'lib_wipe_confirm':   "Se borrarán de este PC la lista de carpetas, el índice, todos los estados, notas y etiquetas, y las miniaturas.\nNo se puede deshacer.\n\nLos archivos DICOM no se eliminan. Las carpetas de colecciones también se conservan en el disco, con sus copias y notas. ¿Continuar?",
         'lib_offline':        "Sin conexión",
         'lib_scan_listing':   "Comprobando archivos: {name}",
         'lib_scan_reading':   "Indexando: {name}  {done} / {total}",
@@ -297,6 +368,39 @@ STRINGS = {
         'lib_msg_scan_done':  "Indexado {name}  —  {added} archivos nuevos, {removed} eliminados",
         'lib_msg_root_offline': "Carpeta no encontrada (sin conexión): {name}",
         'lib_status_hint':    "W: cambiar al visor  |  Enter / doble clic: abrir  |  Esc: borrar búsqueda",
+        'lib_collections':    "Colecciones",
+        'lib_cl_new':         "+ Nueva colección…",
+        'lib_cl_title':       "Nueva colección",
+        'lib_cl_name':        "Nombre",
+        'lib_cl_name_ph':     "p. ej. Casos HCC LI-RADS",
+        'lib_cl_where':       "Ubicación",
+        'lib_cl_change':      "Cambiar…",
+        'lib_cl_create':      "Crear",
+        'lib_cl_cancel':      "Cancelar",
+        'lib_cl_about':       "Los estudios añadidos a la colección se copian en una carpeta nueva aquí. Las carpetas originales no se modifican.",
+        'lib_cl_synced':      "Esta carpeta se sincroniza con la nube. Las imágenes de pacientes podrían subirse a un servidor externo; elija otra ubicación.",
+        'lib_cl_exists':      "Ya existe aquí una carpeta con este nombre. Use otro nombre.",
+        'lib_cl_bad_name':    "No se puede crear una colección con este nombre o en esta ubicación.",
+        'lib_cl_failed':      "No se pudo crear la colección: {error}",
+        'lib_cl_add_to':      "Añadir a la colección",
+        'lib_cl_add_new':     "Nueva colección…",
+        'lib_cl_empty':       "Esta colección aún no tiene estudios\n\nArrastre estudios de una carpeta hasta el nombre de la colección,\no haga clic derecho en un estudio → 'Añadir a la colección'",
+        'lib_cl_take_out':    "Quitar de esta colección…",
+        'lib_cl_take_out_confirm':"¿Quitar {n} estudio(s) de la colección '{name}'?\n\nLas copias de la colección van a la papelera de reciclaje. Los archivos de las carpetas originales no se modifican. Se cierran las pestañas del visor abiertas desde esta colección.",
+        'lib_cl_only_copy':   "{n} de ellos no están en ninguna otra carpeta de la biblioteca. Si los originales se han eliminado, esta es la última copia.",
+        'lib_cl_delete':      "Eliminar colección…",
+        'lib_cl_delete_confirm':"¿Qué desea hacer con la colección '{name}' ({n} estudios)?\n\n{path}\n\nMover a la papelera: esta carpeta y sus copias van a la papelera de reciclaje. Los archivos de las carpetas originales no se modifican. Se cierran las pestañas del visor abiertas desde esta colección.\n\nQuitar de la lista: la carpeta se conserva y solo se quita de la lista. '+ Añadir carpeta…' la recupera.",
+        'lib_cl_to_trash':    "Mover a la papelera",
+        'lib_cl_copying':     "Copiando: {name}  {done} / {total}",
+        'lib_cl_msg_made':    "Colección creada: {name}",
+        'lib_cl_msg_added':   "Colección añadida a la lista: {name}",
+        'lib_cl_msg_copied':  "Copiado a '{name}'  —  {new} archivos nuevos, {old} ya estaban",
+        'lib_cl_msg_stopped': "Se detuvo la copia a '{name}'  —  {new} archivos copiados. Añada los mismos estudios de nuevo para continuar.",
+        'lib_cl_msg_failed':  "Colección '{name}': {failed} archivo(s) no se pudieron leer ni copiar ({new} archivos nuevos copiados).\n\nCompruebe la unidad de los originales y añada los mismos estudios de nuevo; solo se copia lo que falta.",
+        'lib_cl_msg_space':   "No hay espacio suficiente en el disco para copiar todo a '{name}'.\n\nNecesario {need}, libre {free}",
+        'lib_cl_msg_error':   "La copia se detuvo: no se puede escribir en la carpeta de '{name}' ({error})",
+        'lib_cl_msg_there':   "Ya está en esta colección.",
+        'lib_cl_msg_trash_failed':"'{name}': algunos archivos no se pudieron mover a la papelera. Siguen en su sitio.\n\nPuede que la ubicación no tenga papelera (unidad de red, USB) o que un archivo esté en uso. Puede eliminarlos en el Explorador.",
     },
     'ja': {
         'lib_quick':          "クイック表示",
@@ -345,7 +449,7 @@ STRINGS = {
         'lib_import':         "ライブラリを読み込む…",
         'lib_export_title':   "ライブラリファイルの保存先フォルダ（プログラムと同じフォルダを推奨）",
         'lib_export_overwrite': "このフォルダにはすでにライブラリファイルがあります。上書きしますか？\n\n{path}",
-        'lib_export_done':    "ライブラリを書き出しました。\n\n{path}\n\nこのファイルがプログラム（HwangViewer.exe）と同じフォルダにあると、起動時にこのファイルをライブラリとして使います。フォルダごと USB に入れれば、別の PC でも同じ一覧が表示されます。\n\nDICOM フォルダはコピーされません。同じ USB に入れておけば、ドライブ文字が変わっても自動的に見つけます。\n\nこのファイルには患者の氏名と ID が含まれます。",
+        'lib_export_done':    "ライブラリを書き出しました。\n\n{path}\n\nこのファイルがプログラム（HwangViewer.exe）と同じフォルダにあると、起動時にこのファイルをライブラリとして使います。フォルダごと USB に入れれば、別の PC でも同じ一覧が表示されます。\n\nDICOM フォルダとコレクションのフォルダはコピーされません。同じ USB に入れておけば、ドライブ文字が変わっても自動的に見つけます。\n\nこのファイルには患者の氏名と ID が含まれます。",
         'lib_import_title':   "読み込むライブラリファイル",
         'lib_msg_exported':   "ライブラリを書き出しました: {path}",
         'lib_msg_export_failed': "ライブラリを書き出せませんでした: {error}",
@@ -356,7 +460,7 @@ STRINGS = {
         'lib_msg_switched':   "プログラムの隣のライブラリファイルを使用します: {path}",
         'lib_db_file':        "ライブラリファイル: {path}",
         'lib_wipe':           "ライブラリのデータをすべて消去…",
-        'lib_wipe_confirm':   "フォルダ一覧、インデックス、状態・メモ・タグ、サムネイルをこの PC からすべて消去します。\n元に戻せません。\n\nDICOM ファイルは削除されません。続行しますか？",
+        'lib_wipe_confirm':   "フォルダ一覧、インデックス、状態・メモ・タグ、サムネイルをこの PC からすべて消去します。\n元に戻せません。\n\nDICOM ファイルは削除されません。コレクションのフォルダも、中のコピーとメモと一緒にディスクに残ります。続行しますか？",
         'lib_offline':        "オフライン",
         'lib_scan_listing':   "ファイルを確認中: {name}",
         'lib_scan_reading':   "インデックス作成中: {name}  {done} / {total}",
@@ -377,6 +481,39 @@ STRINGS = {
         'lib_msg_scan_done':  "インデックス完了: {name}  —  新規 {added} 件、削除 {removed} 件",
         'lib_msg_root_offline': "フォルダが見つかりません（オフライン）: {name}",
         'lib_status_hint':    "W: ビューアに切り替え  |  Enter・ダブルクリック: 開く  |  Esc: 検索をクリア",
+        'lib_collections':    "コレクション",
+        'lib_cl_new':         "+ 新しいコレクション…",
+        'lib_cl_title':       "新しいコレクション",
+        'lib_cl_name':        "名前",
+        'lib_cl_name_ph':     "例: HCC LI-RADS 症例",
+        'lib_cl_where':       "保存場所",
+        'lib_cl_change':      "変更…",
+        'lib_cl_create':      "作成",
+        'lib_cl_cancel':      "キャンセル",
+        'lib_cl_about':       "コレクションに追加した検査は、この場所の新しいフォルダにコピーされます。元のフォルダは変更されません。",
+        'lib_cl_synced':      "クラウドと同期されるフォルダです。患者の画像が外部サーバーに送られる可能性があるため、別の場所を選んでください。",
+        'lib_cl_exists':      "この場所には同じ名前のフォルダがすでにあります。別の名前にしてください。",
+        'lib_cl_bad_name':    "この名前または場所ではコレクションを作成できません。",
+        'lib_cl_failed':      "コレクションを作成できませんでした: {error}",
+        'lib_cl_add_to':      "コレクションに追加",
+        'lib_cl_add_new':     "新しいコレクション…",
+        'lib_cl_empty':       "このコレクションにはまだ検査がありません\n\nフォルダの検査をコレクション名の上にドラッグするか、\n検査を右クリック →「コレクションに追加」を選んでください",
+        'lib_cl_take_out':    "このコレクションから外す…",
+        'lib_cl_take_out_confirm':"コレクション「{name}」から検査 {n} 件を外しますか？\n\nコレクション内のコピーはごみ箱に移動します。元のフォルダのファイルはそのまま残ります。このコレクションから開いたビューアのタブは閉じます。",
+        'lib_cl_only_copy':   "このうち {n} 件はライブラリの他のフォルダにありません。元のファイルが削除されている場合、これが最後のコピーです。",
+        'lib_cl_delete':      "コレクションを削除…",
+        'lib_cl_delete_confirm':"コレクション「{name}」（検査 {n} 件）をどうしますか？\n\n{path}\n\nごみ箱に移動: このフォルダと中のコピーをごみ箱に移動します。元のフォルダのファイルはそのまま残ります。このコレクションから開いたビューアのタブは閉じます。\n\n一覧から削除: フォルダは残し、一覧からだけ外します。「+ フォルダを追加…」で戻せます。",
+        'lib_cl_to_trash':    "ごみ箱に移動",
+        'lib_cl_copying':     "コピー中: {name}  {done} / {total}",
+        'lib_cl_msg_made':    "コレクションを作成しました: {name}",
+        'lib_cl_msg_added':   "コレクションを一覧に追加しました: {name}",
+        'lib_cl_msg_copied':  "「{name}」にコピーしました  —  新規 {new} ファイル、既存 {old} ファイル",
+        'lib_cl_msg_stopped': "「{name}」へのコピーを中止しました  —  {new} ファイルをコピー済み。同じ検査をもう一度追加すると続きからコピーします。",
+        'lib_cl_msg_failed':  "コレクション「{name}」: {failed} ファイルを読み取れず、コピーできませんでした（新規 {new} ファイル）。\n\n元のドライブを確認して同じ検査をもう一度追加すると、足りないファイルだけをコピーします。",
+        'lib_cl_msg_space':   "ディスクの空き容量が足りないため、「{name}」にすべてをコピーできませんでした。\n\n必要 {need}、空き {free}",
+        'lib_cl_msg_error':   "「{name}」のフォルダに書き込めないため、コピーを中止しました: {error}",
+        'lib_cl_msg_there':   "すでにこのコレクションに入っています。",
+        'lib_cl_msg_trash_failed':"「{name}」: ごみ箱に移動できなかったファイルがあります。そのファイルはそのまま残っています。\n\nネットワークドライブや USB のようにごみ箱がない場所か、ファイルが使用中の可能性があります。エクスプローラーで直接削除できます。",
     },
     'zh': {
         'lib_quick':          "快速查看",
@@ -425,7 +562,7 @@ STRINGS = {
         'lib_import':         "导入资料库…",
         'lib_export_title':   "保存资料库文件的文件夹（建议与程序放在同一文件夹）",
         'lib_export_overwrite': "此文件夹中已有资料库文件。是否覆盖？\n\n{path}",
-        'lib_export_done':    "资料库已导出。\n\n{path}\n\n当此文件与程序（HwangViewer.exe）位于同一文件夹时，程序启动时会将其用作资料库。把整个文件夹复制到 U 盘，在其他电脑上也能看到同样的列表。\n\nDICOM 文件夹不会被复制。把它们放在同一个 U 盘上，即使盘符改变也能自动找到。\n\n此文件包含患者姓名和 ID。",
+        'lib_export_done':    "资料库已导出。\n\n{path}\n\n当此文件与程序（HwangViewer.exe）位于同一文件夹时，程序启动时会将其用作资料库。把整个文件夹复制到 U 盘，在其他电脑上也能看到同样的列表。\n\nDICOM 文件夹和合集文件夹不会被复制。把它们放在同一个 U 盘上，即使盘符改变也能自动找到。\n\n此文件包含患者姓名和 ID。",
         'lib_import_title':   "要导入的资料库文件",
         'lib_msg_exported':   "资料库已导出: {path}",
         'lib_msg_export_failed': "无法导出资料库: {error}",
@@ -436,7 +573,7 @@ STRINGS = {
         'lib_msg_switched':   "现在使用程序旁边的资料库文件: {path}",
         'lib_db_file':        "资料库文件: {path}",
         'lib_wipe':           "清除所有资料库数据…",
-        'lib_wipe_confirm':   "将从此电脑清除文件夹列表、索引、所有状态、备注和标签以及缩略图。\n此操作无法撤销。\n\nDICOM 文件不会被删除。是否继续？",
+        'lib_wipe_confirm':   "将从此电脑清除文件夹列表、索引、所有状态、备注和标签以及缩略图。\n此操作无法撤销。\n\nDICOM 文件不会被删除。合集文件夹及其中的副本和备注也会保留在磁盘上。是否继续？",
         'lib_offline':        "离线",
         'lib_scan_listing':   "正在检查文件: {name}",
         'lib_scan_reading':   "正在建立索引: {name}  {done} / {total}",
@@ -457,6 +594,39 @@ STRINGS = {
         'lib_msg_scan_done':  "索引完成: {name}  —  新增 {added} 个文件，移除 {removed} 个",
         'lib_msg_root_offline': "找不到文件夹（离线）: {name}",
         'lib_status_hint':    "W: 切换到查看器  |  Enter / 双击: 打开  |  Esc: 清除搜索",
+        'lib_collections':    "合集",
+        'lib_cl_new':         "+ 新建合集…",
+        'lib_cl_title':       "新建合集",
+        'lib_cl_name':        "名称",
+        'lib_cl_name_ph':     "例如：HCC LI-RADS 病例",
+        'lib_cl_where':       "保存位置",
+        'lib_cl_change':      "更改…",
+        'lib_cl_create':      "创建",
+        'lib_cl_cancel':      "取消",
+        'lib_cl_about':       "加入合集的检查会复制到此位置的新文件夹中。原文件夹不会改变。",
+        'lib_cl_synced':      "此文件夹会与云端同步，患者影像可能被上传到外部服务器，请选择其他位置。",
+        'lib_cl_exists':      "此位置已有同名文件夹，请使用其他名称。",
+        'lib_cl_bad_name':    "无法用此名称或在此位置创建合集。",
+        'lib_cl_failed':      "无法创建合集: {error}",
+        'lib_cl_add_to':      "加入合集",
+        'lib_cl_add_new':     "新建合集…",
+        'lib_cl_empty':       "此合集中还没有检查\n\n将文件夹中的检查拖到合集名称上，\n或右键单击检查 →“加入合集”",
+        'lib_cl_take_out':    "从此合集移出…",
+        'lib_cl_take_out_confirm':"要从合集“{name}”移出 {n} 个检查吗？\n\n合集中的副本会移到回收站。原文件夹中的文件保持不变。从此合集打开的查看器标签页会关闭。",
+        'lib_cl_only_copy':   "其中 {n} 个检查不在资料库的其他文件夹中。如果原文件已删除，这就是最后一份副本。",
+        'lib_cl_delete':      "删除合集…",
+        'lib_cl_delete_confirm':"如何处理合集“{name}”（{n} 个检查）？\n\n{path}\n\n移到回收站: 此文件夹及其中的副本会移到回收站。原文件夹中的文件保持不变。从此合集打开的查看器标签页会关闭。\n\n从列表中移除: 保留文件夹，仅从列表中移除。可用“+ 添加文件夹…”重新加入。",
+        'lib_cl_to_trash':    "移到回收站",
+        'lib_cl_copying':     "正在复制: {name}  {done} / {total}",
+        'lib_cl_msg_made':    "已创建合集: {name}",
+        'lib_cl_msg_added':   "已将合集加入列表: {name}",
+        'lib_cl_msg_copied':  "已复制到“{name}”  —  新文件 {new} 个，已有 {old} 个",
+        'lib_cl_msg_stopped': "已停止复制到“{name}”  —  已复制 {new} 个文件。再次加入相同的检查即可继续。",
+        'lib_cl_msg_failed':  "合集“{name}”: 有 {failed} 个文件无法读取，未能复制（新复制 {new} 个）。\n\n请检查原文件所在的驱动器，再次加入相同的检查，只会复制缺少的文件。",
+        'lib_cl_msg_space':   "磁盘空间不足，无法全部复制到“{name}”。\n\n需要 {need}，剩余 {free}",
+        'lib_cl_msg_error':   "无法写入“{name}”的文件夹，复制已停止: {error}",
+        'lib_cl_msg_there':   "该检查已在此合集中。",
+        'lib_cl_msg_trash_failed':"“{name}”: 有些文件无法移到回收站，仍保留在原处。\n\n该位置可能没有回收站（网络驱动器、U 盘），或文件正在使用中。可以在资源管理器中直接删除。",
     },
 }
 
@@ -558,6 +728,30 @@ def _to_day(d8):
         return datetime.strptime(d8, '%Y%m%d').date()
     except Exception:
         return None
+
+
+def _fmt_bytes(n):
+    for unit in ('B', 'KB', 'MB'):
+        if n < 1024:
+            return f"{n:.0f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GB"
+
+
+def _to_recycle_bin(path):
+    """-> whether it worked.  Where there is no recycle bin (network drives)
+    Windows would delete for good; Qt refuses instead, and the file stays."""
+    ok = QFile.moveToTrash(path)
+    return bool(ok[0] if isinstance(ok, tuple) else ok)
+
+
+def _default_collection_home():
+    """Documents, unless it is synced with a cloud service (Windows likes to
+    put it inside OneDrive): then the user's own folder."""
+    docs = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+    if not docs or hvc.synced_folder(docs):
+        docs = os.path.expanduser('~')
+    return os.path.join(os.path.normpath(docs), _COLLECTIONS_DIR)
 
 
 def _status_pixmaps():
@@ -705,6 +899,79 @@ class LibraryScanner(QObject):
                 self.idle.emit()
 
 
+class CollectionCopier(QObject):
+    """Copies studies into collections, one job after another, on a worker
+    thread.  A job is (collection id, its folder, plans from Library.copy_plan)."""
+    progress = pyqtSignal(int, int, int)     # collection id, files done, total
+    job_done = pyqtSignal(int, dict)         # collection id, copy_studies() result
+
+    def __init__(self, library, parent=None):
+        super().__init__(parent)
+        self._library = library
+        self._queue = deque()
+        self._lock = threading.Lock()
+        self._thread = None
+        self._current = None
+        self._cancel = threading.Event()
+
+    def busy(self):
+        return self._thread is not None
+
+    def busy_with(self, root_id):
+        with self._lock:
+            return self._current == root_id or any(j[0] == root_id for j in self._queue)
+
+    def enqueue(self, root_id, folder, plans):
+        with self._lock:
+            self._queue.append((root_id, folder, plans))
+            if self._thread is None:
+                self._cancel = threading.Event()
+                self._thread = threading.Thread(target=self._run, args=(self._cancel,),
+                                                name="collection-copy", daemon=True)
+                self._thread.start()
+
+    def stop(self, wait=False, timeout=15.0):
+        """Drop what is queued and stop after the file being copied."""
+        with self._lock:
+            self._queue.clear()
+            thread = self._thread
+            self._cancel.set()
+        if wait and thread is not None:
+            thread.join(timeout)
+
+    def _run(self, cancel):
+        try:
+            while True:
+                with self._lock:
+                    self._current = None
+                    if not self._queue:
+                        self._thread = None
+                        return
+                    if cancel.is_set():          # queued after a stop: a job of its own
+                        cancel = self._cancel = threading.Event()
+                    rid, folder, plans = self._queue.popleft()
+                    self._current = rid
+                last = [0.0]
+
+                def on_progress(done, total, rid=rid):
+                    now = time.monotonic()
+                    if done >= total or now - last[0] > 0.1:
+                        last[0] = now
+                        self.progress.emit(rid, done, total)
+
+                try:
+                    res = hvc.copy_studies(
+                        folder, plans, lambda plan, rid=rid: self._library.register_copy(rid, plan),
+                        cancel.is_set, on_progress)
+                except Exception as exc:
+                    # Type only: the text can hold a path with a patient's name.
+                    res = {'new': 0, 'old': 0, 'failed': 0, 'cancelled': False,
+                           'error': type(exc).__name__, 'need': 0, 'free': 0}
+                self.job_done.emit(rid, res)
+        finally:
+            self._library.close()                # this thread's connection
+
+
 # ─────────────────────────────────────────────────────────────
 #  Study table
 # ─────────────────────────────────────────────────────────────
@@ -735,6 +1002,20 @@ class _StudyModel(QAbstractTableModel):
 
     def columnCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(_COL_KEYS)
+
+    # dragging studies onto a collection
+    def flags(self, index):
+        f = super().flags(index)
+        return f | Qt.ItemFlag.ItemIsDragEnabled if index.isValid() else f
+
+    def mimeTypes(self):
+        return [_STUDIES_MIME]
+
+    def mimeData(self, indexes):
+        md = QMimeData()
+        uids = dict.fromkeys(self.rows[i.row()]['study_uid'] for i in indexes)
+        md.setData(_STUDIES_MIME, '\n'.join(uids).encode('utf-8'))
+        return md
 
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
@@ -854,12 +1135,153 @@ class _StudyProxy(QSortFilterProxyModel):
         return m.sort_key(left.row(), left.column()) < m.sort_key(right.row(), right.column())
 
 
+class _SourceTree(QTreeWidget):
+    """The list on the left.  Studies can be dropped on its collections;
+    folders dropped from Explorer are left to the page."""
+    studies_dropped = pyqtSignal(list, int)      # study UIDs, collection id
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.collections = set()                 # ids of the collections listed
+        self._target = None                      # the one the mouse is over
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DropOnly)
+        self.viewport().setAcceptDrops(True)
+
+    def _collection_at(self, event):
+        if not event.mimeData().hasFormat(_STUDIES_MIME):
+            return None
+        item = self.itemAt(event.position().toPoint())
+        view = item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
+        return view[1] if view and view[0] == 'root' and view[1] in self.collections else None
+
+    def _aim(self, rid):
+        if rid != self._target:
+            self._target = rid
+            self.viewport().update()
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasFormat(_STUDIES_MIME):
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        rid = self._collection_at(event)
+        self._aim(rid)
+        if rid is None:
+            event.ignore()
+        else:
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+
+    def dragLeaveEvent(self, event):
+        self._aim(None)
+
+    def dropEvent(self, event):
+        rid = self._collection_at(event)
+        self._aim(None)
+        if rid is None:
+            event.ignore()
+            return
+        uids = bytes(event.mimeData().data(_STUDIES_MIME)).decode('utf-8').split('\n')
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
+        self.studies_dropped.emit([u for u in uids if u], rid)
+
+    def drawRow(self, painter, option, index):
+        # Drawn from the target's id, not kept on the item: the tree may be
+        # rebuilt (a scan going on) while something is dragged over it.
+        view = index.siblingAtColumn(0).data(Qt.ItemDataRole.UserRole)
+        if self._target is not None and view and view[0] == 'root' and view[1] == self._target:
+            painter.fillRect(option.rect, QColor('#1f4d2e'))
+        super().drawRow(painter, option, index)
+
+
+class _NewCollectionDialog(QDialog):
+    """Name and place of a new collection.  create(name, home) -> '' or what
+    is wrong, in which case the dialog stays open."""
+
+    def __init__(self, tr, home, create, parent=None):
+        super().__init__(parent)
+        self._tr, self._create = tr, create
+        self.home = home
+        self.setWindowTitle(tr('lib_cl_title'))
+        self.setMinimumWidth(520)
+        grid = QGridLayout(self)
+        grid.setContentsMargins(18, 16, 18, 16)
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(10)
+        self.name = QLineEdit()
+        self.name.setPlaceholderText(tr('lib_cl_name_ph'))
+        self.name.setMaxLength(80)
+        self.name.textChanged.connect(self._check)
+        grid.addWidget(QLabel(tr('lib_cl_name')), 0, 0)
+        grid.addWidget(self.name, 0, 1, 1, 2)
+        self.where = _ElideLabel(Qt.TextElideMode.ElideMiddle)
+        change = QPushButton(tr('lib_cl_change'))
+        change.setAutoDefault(False)
+        change.clicked.connect(self._change)
+        grid.addWidget(QLabel(tr('lib_cl_where')), 1, 0)
+        grid.addWidget(self.where, 1, 1)
+        grid.addWidget(change, 1, 2)
+        about = QLabel(tr('lib_cl_about'))
+        about.setObjectName('dim')
+        about.setWordWrap(True)
+        grid.addWidget(about, 2, 0, 1, 3)
+        self.problem = QLabel()
+        self.problem.setWordWrap(True)
+        self.problem.setStyleSheet("color:#e8a23c;")
+        grid.addWidget(self.problem, 3, 0, 1, 3)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addStretch(1)
+        cancel = QPushButton(tr('lib_cl_cancel'))
+        cancel.setAutoDefault(False)
+        cancel.clicked.connect(self.reject)
+        self.ok = QPushButton(tr('lib_cl_create'))
+        self.ok.setObjectName('primary')
+        self.ok.setDefault(True)
+        self.ok.clicked.connect(self.accept)
+        row.addWidget(cancel)
+        row.addWidget(self.ok)
+        grid.addLayout(row, 4, 0, 1, 3)
+        grid.setColumnStretch(1, 1)
+        self._check()
+
+    def _check(self):
+        self.where.setText(self.home)
+        self.ok.setEnabled(bool(hvc.collection_dir_name(self.name.text())))
+        self.problem.setText(self._tr('lib_cl_synced') if hvc.synced_folder(self.home) else '')
+
+    def _change(self):
+        start = self.home
+        while not os.path.isdir(start) and os.path.dirname(start) != start:
+            start = os.path.dirname(start)
+        path = QFileDialog.getExistingDirectory(self, self._tr('lib_cl_where'), start)
+        if path:
+            self.home = os.path.normpath(path)
+            self._check()
+
+    def accept(self):
+        if not self.ok.isEnabled():
+            return
+        problem = self._create(self.name.text().strip(), self.home)
+        if problem:
+            self.problem.setText(problem)
+        else:
+            super().accept()
+
+
 # ─────────────────────────────────────────────────────────────
 #  The page
 # ─────────────────────────────────────────────────────────────
 class LibraryPage(QWidget):
     open_files = pyqtSignal(list, str, str)   # file paths, cache key, series uid to show first
     message    = pyqtSignal(str)              # for the main window's status bar
+    # Studies about to go to the recycle bin: (their cache keys, a list that
+    # takes the futures of reads still under way)
+    copies_leaving = pyqtSignal(object, object)
     _thumb_ready = pyqtSignal(int, str, object)
 
     def __init__(self, library, tr, thumbs_dir, get_executor=None,
@@ -889,6 +1311,20 @@ class LibraryPage(QWidget):
         self.scanner.changed.connect(self.reload)
         self.scanner.root_done.connect(self._on_root_done)
         self.scanner.idle.connect(self._on_scan_idle)
+        self.copier = CollectionCopier(library, self)
+        self.copier.progress.connect(self._on_copy_progress)
+        self.copier.job_done.connect(self._on_copied)
+        self._scan_text = self._copy_text = ''
+        self._after_copy = set()           # collections whose next scan only follows a copy
+        self._trash = _to_recycle_bin
+        # collection.json follows what is entered here, a moment later and off
+        # the GUI thread: a collection may be on a slow drive.
+        self._unsaved = set()
+        self._sync_thread = None
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setSingleShot(True)
+        self._sync_timer.setInterval(1200)
+        self._sync_timer.timeout.connect(self._sync_collections)
 
         self._build()
         self.setStyleSheet(_STYLE)
@@ -904,7 +1340,8 @@ class LibraryPage(QWidget):
         # sources
         side = QVBoxLayout()
         side.setSpacing(8)
-        self.tree = QTreeWidget()
+        self.tree = _SourceTree()
+        self.tree.studies_dropped.connect(self.add_to_collection)
         self.tree.setColumnCount(2)
         self.tree.setHeaderHidden(True)
         self.tree.setRootIsDecorated(False)    # the two section headers have no arrow
@@ -925,7 +1362,7 @@ class LibraryPage(QWidget):
         self.scan_label.setObjectName('dim')
         self.scan_label.setWordWrap(True)
         self.stop_btn = QPushButton()
-        self.stop_btn.clicked.connect(lambda: self.scanner.stop())
+        self.stop_btn.clicked.connect(self._stop_work)
         scan_row = QHBoxLayout()
         scan_row.addWidget(self.scan_label, 1)
         scan_row.addWidget(self.stop_btn)
@@ -935,6 +1372,9 @@ class LibraryPage(QWidget):
         self.scan_box.hide()
         side.addWidget(self.scan_box)
 
+        self.new_btn = QPushButton()
+        self.new_btn.clicked.connect(lambda: self.new_collection_dialog())
+        side.addWidget(self.new_btn)
         self.add_btn = QPushButton()
         self.add_btn.clicked.connect(self.add_folder_dialog)
         self.more_btn = QPushButton("⋯")
@@ -1011,6 +1451,8 @@ class LibraryPage(QWidget):
             self.table.setColumnWidth(col, width)
         hh.setSectionResizeMode(C_DESC, QHeaderView.ResizeMode.Stretch)
         self.table.sortByColumn(C_DATE, Qt.SortOrder.DescendingOrder)
+        self.table.setDragEnabled(True)            # onto a collection
+        self.table.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._study_menu)
         self.table.doubleClicked.connect(lambda _i: self.open_current())
@@ -1042,6 +1484,7 @@ class LibraryPage(QWidget):
         self.note = QLabel()
         self.note.setObjectName('bigdim')
         self.note.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.note.setWordWrap(True)
         note_l = QVBoxLayout()
         note_l.addWidget(self.note)
         note_w = QFrame()
@@ -1183,6 +1626,7 @@ class LibraryPage(QWidget):
     def retranslate(self):
         tr = self._tr
         self.add_btn.setText(tr('lib_add_folder'))
+        self.new_btn.setText(tr('lib_cl_new'))
         self.more_btn.setToolTip(tr('lib_more_tip'))
         self.stop_btn.setText(tr('lib_stop'))
         self.search.setPlaceholderText(tr('lib_search_ph'))
@@ -1213,7 +1657,9 @@ class LibraryPage(QWidget):
             if root is None:
                 continue
             sub = r['subdirs'].get(rid, '')
-            name = f"{root['name']} › {sub.replace('/', ' › ')}" if sub else root['name']
+            name = root['name']
+            if sub and root['kind'] != 'collection':
+                name = f"{name} › {sub.replace('/', ' › ')}"
             path = os.path.join(root['path'], *sub.split('/')) if sub else root['path']
             if root['online']:
                 online = True
@@ -1289,9 +1735,13 @@ class LibraryPage(QWidget):
             n = sum(1 for r in rows if _StudyProxy.in_view(r, ('quick', key), today))
             self._source_entry(quick, tr(label), n, ('quick', key))
         folders = section(tr('lib_folders'))
+        collections = section(tr('lib_collections'))
+        self.tree.collections = {r['id'] for r in self._roots.values() if self._is_collection(r['id'])}
         for root in self._roots.values():
             view = ('root', root['id'])
-            it = self._source_entry(folders, root['name'], root['n_studies'], view)
+            copies = root['id'] in self.tree.collections
+            it = self._source_entry(collections if copies else folders,
+                                    root['name'], root['n_studies'], view)
             it.setToolTip(0, root['path'])
             if not root['online']:
                 it.setText(0, f"{root['name']}  ({tr('lib_offline')})")
@@ -1299,9 +1749,11 @@ class LibraryPage(QWidget):
                 f.setItalic(True)
                 it.setFont(0, f)
                 it.setForeground(0, QBrush(QColor('#6a6a6a')))
-            self._attach_dirs(it, view, _dir_tree(rows, root['id']))
+            if not copies:            # the folders in a collection are ours, one per study
+                self._attach_dirs(it, view, _dir_tree(rows, root['id']))
         quick.setExpanded(True)
         folders.setExpanded(True)
+        collections.setExpanded(True)
         self.tree.blockSignals(False)
         # The list is rebuilt on every change (a scan in progress, a status
         # click): leave a long folder tree where the user had scrolled it.
@@ -1390,8 +1842,19 @@ class LibraryPage(QWidget):
     def _composing_on_list(self):
         return bool(self._ime_tail) and self.window().focusWidget() is self.table
 
+    def _is_collection(self, rid):
+        root = self._roots.get(rid)
+        return root is not None and root['kind'] == 'collection'
+
+    def _viewed_collection(self):
+        """Id of the collection the list is showing, or None."""
+        view = self._view
+        return view[1] if view[0] == 'root' and self._is_collection(view[1]) else None
+
     def _update_stack(self):
-        if not self._roots:
+        shown = self._viewed_collection()
+        if not self._roots or (shown is None and not self.model.rows
+                               and all(self._is_collection(r) for r in self._roots)):
             self.stack.setCurrentIndex(1)
         elif self.proxy.rowCount() == 0:
             if self._composing_on_list():
@@ -1401,8 +1864,10 @@ class LibraryPage(QWidget):
                 # The list stays, empty, until the composition ends
                 # (_compose_search calls this again).
                 return
-            busy = self.scanner.busy() and not self.model.rows
-            self.note.setText(self._tr('lib_indexing' if busy else 'lib_no_match'))
+            empty = shown is not None and not self._roots[shown]['n_studies']
+            busy = self.scanner.busy() and (empty or not self.model.rows)
+            self.note.setText(self._tr('lib_indexing' if busy else
+                                       'lib_cl_empty' if empty else 'lib_no_match'))
             self.stack.setCurrentIndex(2)
         else:
             self.stack.setCurrentIndex(0)
@@ -1554,7 +2019,39 @@ class LibraryPage(QWidget):
             self.model.rows[i].update(changes)
             self._derive_text(self.model.rows[i])
             self.model.touch(i)
+            self._sync_later(rid for rid, _n in self.model.rows[i]['locations'])
         self._rebuild_sources()
+
+    def _sync_later(self, root_ids):
+        ids = {rid for rid in root_ids if self._is_collection(rid)}
+        if ids:
+            self._unsaved |= ids
+            self._sync_timer.start()
+
+    def _sync_collections(self):
+        self._sync_timer.stop()
+        ids, self._unsaved = self._unsaved, set()
+        library = self._library
+
+        def work():
+            try:
+                for rid in ids:
+                    library.sync_collection(rid)
+            except Exception:
+                pass                     # caught up at the collection's next scan
+            finally:
+                library.close()          # this thread's connection
+        if ids:
+            # A daemon thread: a drive that hangs must not keep the program
+            # from closing.  (Library writes one collection.json at a time.)
+            self._sync_thread = threading.Thread(target=work, name="lib-sync", daemon=True)
+            self._sync_thread.start()
+
+    def _finish_sync(self, timeout):
+        """Write out what is pending, and wait for it (not forever)."""
+        self._sync_collections()
+        if self._sync_thread is not None:
+            self._sync_thread.join(timeout)
 
     def _on_status_clicked(self, status):
         uids = self._selected_uids()
@@ -1623,9 +2120,8 @@ class LibraryPage(QWidget):
             return                            # same study, nothing changed
         self._series_sig = sig
         self._thumb_gen += 1
-        for fut in self._thumb_jobs:
-            fut.cancel()
-        self._thumb_jobs = []
+        # A read that has begun cannot be stopped: keep track of it (_discard).
+        self._thumb_jobs = [f for f in self._thumb_jobs if not f.cancel() and f.running()]
         self.series.clear()
         if row is None:
             return
@@ -1774,9 +2270,23 @@ class LibraryPage(QWidget):
         a_star.setCheckable(True)
         a_star.setChecked(row['flagged'])
         menu.addSeparator()
+        targets, a_out = self._collection_actions(menu)
+        menu.addSeparator()
         a_reveal = menu.addAction(tr('lib_reveal'))
         a_reveal.setEnabled(row['online'])
         chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
+        if chosen in targets:
+            uids = self._selected_uids()
+            if targets[chosen] is None:
+                self.new_collection_dialog(uids)
+            else:
+                self.add_to_collection(uids, targets[chosen])
+            return
+        if chosen is a_out:
+            self.take_out_dialog(self._viewed_collection(), self._selected_uids())
+            return
         if chosen is a_open:
             self.open_selected()
         elif chosen in acts:
@@ -1787,6 +2297,250 @@ class LibraryPage(QWidget):
             self.star_btn.setChecked(a_star.isChecked())
         elif chosen is a_reveal:
             self._reveal_current()
+
+    # ── collections ───────────────────────────────────────────
+    def _collection_actions(self, menu):
+        """'Add to collection >' with every collection, and 'Take out' when the
+        list shows one -> ({action: collection id, None = a new one}, action)."""
+        tr = self._tr
+        shown = self._viewed_collection()
+        sub = menu.addMenu(tr('lib_cl_add_to'))
+        targets = {}
+        for root in self._roots.values():
+            if root['kind'] == 'collection':
+                a = sub.addAction(root['name'].replace('&', '&&'))
+                a.setEnabled(root['online'] and root['id'] != shown)
+                targets[a] = root['id']
+        if targets:
+            sub.addSeparator()
+        targets[sub.addAction(tr('lib_cl_add_new'))] = None
+        a_out = None
+        if shown is not None:
+            a_out = menu.addAction(tr('lib_cl_take_out'))
+            a_out.setEnabled(self._roots[shown]['online'] and not self.copier.busy_with(shown))
+        return targets, a_out
+
+    def _warn(self, text):
+        """Something the user has to know about, and may not be looking at the
+        window for: a message box that waits, without holding anything up."""
+        box = QMessageBox(QMessageBox.Icon.Warning, self._tr('lib_collections'), text,
+                          QMessageBox.StandardButton.Ok, self)
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        box.open()
+
+    def _collection_home(self):
+        """Where new collections go: where the last one went, if that place is
+        still there."""
+        last = self._library.setting('collection_home')
+        if last and os.path.isdir(last):
+            return last
+        return _default_collection_home()
+
+    def new_collection(self, name, home):
+        """Make an empty collection -> (its id or None, what went wrong)."""
+        tr = self._tr
+        try:
+            rid = self._library.create_collection(name, home)
+        except FileExistsError:
+            return None, tr('lib_cl_exists')
+        except ValueError:
+            return None, tr('lib_cl_bad_name')
+        except (OSError, sqlite3.Error) as exc:
+            return None, tr('lib_cl_failed').format(
+                error=getattr(exc, 'strerror', None) or type(exc).__name__)
+        self._library.set_setting('collection_home', home)
+        self.reload()
+        self.message.emit(tr('lib_cl_msg_made').format(name=name))
+        return rid, ''
+
+    def new_collection_dialog(self, uids=()):
+        """Ask for a name; studies given go into the new collection."""
+        made = []
+
+        def create(name, home):
+            rid, problem = self.new_collection(name, home)
+            made.append(rid)
+            return problem
+        dlg = _NewCollectionDialog(self._tr, self._collection_home(), create, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted and uids:
+            self.add_to_collection(list(uids), made[-1])
+
+    def add_to_collection(self, uids, rid):
+        """Copy studies into a collection, in the background."""
+        tr = self._tr
+        if not self._is_collection(rid):
+            return
+        if not self._library.check_root(rid):
+            self.reload()
+            self.message.emit(tr('lib_msg_root_offline').format(name=self._root_name(rid)))
+            return
+        prefer = self._view[1] if self._view[0] in ('root', 'dir') else None
+        plans, there, offline = [], False, []
+        for uid in uids:
+            i = self.model.row_of(uid)
+            if i < 0:
+                continue
+            others = [x for x in self.model.rows[i]['locations'] if x[0] != rid]
+            source = self._library.pick_root(others, prefer)
+            if source is not None and not self._library.check_root(source):
+                source = None
+            if source is None:
+                there = there or not others       # it is only in this collection
+                offline += [self._root_name(r) for r, _n in others]
+                continue
+            plan = self._library.copy_plan(rid, uid, source)
+            if plan is not None:
+                plans.append(plan)
+        if offline:
+            self.message.emit(tr('lib_msg_offline').format(name=', '.join(dict.fromkeys(offline))))
+        elif there and not plans:
+            self.message.emit(tr('lib_cl_msg_there'))
+        if plans:
+            self.copier.enqueue(rid, self._roots[rid]['path'], plans)
+
+    def _on_copy_progress(self, rid, done, total):
+        self._copy_text = self._tr('lib_cl_copying').format(
+            name=self._root_name(rid), done=f"{done:,}", total=f"{total:,}")
+        self._show_work()
+
+    def _on_copied(self, rid, res):
+        tr, name = self._tr, self._root_name(rid)
+        self._copy_text = ''
+        self._show_work()
+        self._log("[LIBRARY] copy to collection #{}: {} new, {} there, {} failed{}{}".format(
+            rid, res['new'], res['old'], res['failed'],
+            "  [stopped]" if res['cancelled'] else "",
+            f"  [error: {res['error']}]" if res['error'] else ""))
+        if rid not in self._roots:
+            return
+        if res['error'] == 'space':
+            self._warn(tr('lib_cl_msg_space').format(
+                name=name, need=_fmt_bytes(res['need']), free=_fmt_bytes(res['free'])))
+        elif res['error']:
+            self._warn(tr('lib_cl_msg_error').format(name=name, error=res['error']))
+        elif res['cancelled']:
+            self.message.emit(tr('lib_cl_msg_stopped').format(name=name, new=f"{res['new']:,}"))
+        elif res['failed']:
+            self._warn(tr('lib_cl_msg_failed').format(
+                name=name, failed=f"{res['failed']:,}", new=f"{res['new']:,}"))
+        else:
+            self.message.emit(tr('lib_cl_msg_copied').format(
+                name=name, new=f"{res['new']:,}", old=f"{res['old']:,}"))
+        self._after_copy.add(rid)
+        self.rescan([rid])
+
+    def _only_here(self, rid, uids):
+        """How many of the studies are in no other registered place.  Looked up
+        on disk: the originals may have been deleted since the last scan."""
+        def there(uid, r):
+            files = self._library.study_files(uid, r)
+            return not self._library.check_root(r) or any(os.path.exists(p) for p in files[:1])
+        n = 0
+        for uid in uids:
+            i = self.model.row_of(uid)
+            n += i >= 0 and not any(there(uid, r) for r, _n in self.model.rows[i]['locations']
+                                    if r != rid)
+        return n
+
+    def take_out_dialog(self, rid, uids):
+        tr = self._tr
+        if rid is None or not uids:
+            return
+        text = tr('lib_cl_take_out_confirm').format(name=self._root_name(rid), n=len(uids))
+        only = self._only_here(rid, uids)
+        if only:
+            text += '\n\n' + tr('lib_cl_only_copy').format(n=only)
+        if QMessageBox.question(
+                self, tr('lib_cl_take_out'), text,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel) == QMessageBox.StandardButton.Yes:
+            self.take_out(rid, uids)
+
+    def take_out(self, rid, uids):
+        """Send a collection's copies of these studies to the recycle bin."""
+        if self.copier.busy_with(rid):
+            return False
+        self._flush_edits()
+        library = self._library
+
+        def work(to_bin):
+            ok = True
+            for uid in uids:
+                if all(to_bin(p) for p in library.trash_list(rid, uid)):
+                    library.forget_copy(rid, uid)
+                else:
+                    ok = False
+            return ok
+        return self._discard(rid, uids, work)
+
+    def _discard(self, rid, uids, work):
+        """Run work(to_bin), which sends the copies of these studies to the
+        recycle bin with to_bin(path) -> whether all of them went.
+
+        Windows does not move a file that is open.  Reads of our own are waited
+        for: the thumbnails here, and in the viewer the slices read ahead.  For
+        others (a virus scanner) a refused move is tried again a few times;
+        that time is for all of the studies together, because where there is
+        no recycle bin every one of them is refused."""
+        name = self._root_name(rid)
+        waits = iter(_BIN_WAITS)
+
+        def to_bin(path):
+            while not self._trash(path):
+                pause = next(waits, None)
+                if pause is None or not os.path.lexists(path):
+                    return False
+                time.sleep(pause)
+            return True
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self._set_series(None)            # filled again by reload()
+            reading = list(self._thumb_jobs)
+            self.copies_leaving.emit([f"study:{uid}@{rid}" for uid in uids], reading)
+            wait_for(reading, timeout=_READ_WAIT)
+            ok = self._paused(lambda: work(to_bin))
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.reload()
+        if not ok:
+            self._warn(self._tr('lib_cl_msg_trash_failed').format(name=name))
+            self.rescan([rid])
+        return ok
+
+    def delete_collection_dialog(self, rid):
+        tr, root = self._tr, self._roots[rid]
+        text = tr('lib_cl_delete_confirm').format(
+            name=root['name'], n=root['n_studies'], path=root['path'])
+        only = self._only_here(rid, [r['study_uid'] for r in self.model.rows
+                                     if any(x == rid for x, _n in r['locations'])])
+        if only:
+            text += '\n\n' + tr('lib_cl_only_copy').format(n=only)
+        box = QMessageBox(QMessageBox.Icon.Question, tr('lib_cl_delete'), text,
+                          QMessageBox.StandardButton.Cancel, self)
+        b_trash = box.addButton(tr('lib_cl_to_trash'), QMessageBox.ButtonRole.DestructiveRole)
+        b_trash.setEnabled(root['online'])
+        b_list = box.addButton(tr('lib_remove'), QMessageBox.ButtonRole.ActionRole)
+        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        if box.clickedButton() is b_trash:
+            self.delete_collection(rid)
+        elif box.clickedButton() is b_list:
+            self.remove_folder(rid)
+
+    def delete_collection(self, rid):
+        """Send a collection, folder and all, to the recycle bin."""
+        if self.copier.busy_with(rid) or not self._is_collection(rid):
+            return False
+        self._flush_edits()
+        path = self._roots[rid]['path']
+
+        def work(to_bin):
+            if not to_bin(path):
+                return False
+            self._library.remove_root(rid)
+            return True
+        return self._discard(rid, [r['study_uid'] for r in self.model.rows
+                                   if any(x == rid for x, _n in r['locations'])], work)
 
     # ── folders ───────────────────────────────────────────────
     def _paused(self, fn):
@@ -1806,8 +2560,23 @@ class LibraryPage(QWidget):
 
     def add_folders(self, paths):
         tr = self._tr
-        new_ids = []
+        new_ids, around = [], []
         for path in paths:
+            found, more = hvc.collections_in(path)
+            for folder in found:
+                try:
+                    rid, outcome, detail = self._paused(
+                        lambda f=folder: self._library.adopt_collection(f))
+                except (OSError, ValueError):
+                    continue
+                if outcome in ('exists', 'inside'):
+                    self.message.emit(tr(f'lib_msg_{outcome}').format(name=detail))
+                    continue
+                new_ids.append(rid)
+                around += self._library.folders_around(folder)
+                self.message.emit(tr('lib_cl_msg_added').format(name=os.path.basename(folder)))
+            if found and not more:
+                continue                       # the folder collections are kept in
             rid, outcome, detail = self._paused(lambda p=path: self._library.add_root(p))
             name = os.path.basename(os.path.normpath(path)) or path
             if outcome == 'exists':
@@ -1825,7 +2594,7 @@ class LibraryPage(QWidget):
             self.proxy.view = self._view
         self.reload()
         if new_ids:
-            self.rescan(new_ids)
+            self.rescan(new_ids + [r for r in dict.fromkeys(around) if r not in new_ids])
 
     def rescan(self, root_ids=None):
         ids = list(root_ids) if root_ids is not None else list(self._roots)
@@ -1841,8 +2610,11 @@ class LibraryPage(QWidget):
         self.rescan()
 
     def shutdown(self):
+        self._select_timer.stop()
         self._flush_edits()
         self.scanner.stop(wait=True, timeout=3.0)
+        self.copier.stop(wait=True, timeout=5.0)      # the file in hand; the rest can be added again
+        self._finish_sync(5.0)
         self._thumb_pool.shutdown(wait=False, cancel_futures=True)
 
     def _source_menu(self, pos):
@@ -1854,6 +2626,7 @@ class LibraryPage(QWidget):
         if root is None:
             return
         tr = self._tr
+        copies = root['kind'] == 'collection'
         menu = QMenu(self)
         a_scan = menu.addAction(tr('lib_rescan'))
         a_reveal = menu.addAction(tr('lib_reveal'))
@@ -1862,7 +2635,8 @@ class LibraryPage(QWidget):
         if view[0] == 'root':                  # a subfolder is not registered itself
             menu.addSeparator()
             a_rename = menu.addAction(tr('lib_rename'))
-            a_remove = menu.addAction(tr('lib_remove'))
+            a_remove = menu.addAction(tr('lib_cl_delete' if copies else 'lib_remove'))
+            a_remove.setEnabled(not self.copier.busy_with(root['id']))
         chosen = menu.exec(self.tree.viewport().mapToGlobal(pos))
         if chosen is None:
             return
@@ -1879,6 +2653,9 @@ class LibraryPage(QWidget):
             if ok and name.strip():
                 self._library.rename_root(root['id'], name)
                 self.reload()
+                self._sync_later([root['id']])
+        elif chosen is a_remove and copies:
+            self.delete_collection_dialog(root['id'])
         elif chosen is a_remove:
             if QMessageBox.question(
                     self, tr('lib_remove'),
@@ -1966,8 +2743,10 @@ class LibraryPage(QWidget):
         """Continue in another library file (an exact copy of the one in use)."""
         self._flush_edits()
         self.scanner.stop(wait=True)
+        self.copier.stop(wait=True)
+        self._finish_sync(15.0)
         old, self._library = self._library, library
-        self.scanner._library = library
+        self.scanner._library = self.copier._library = library
         old.close()
         self.reload()
         self.rescan()
@@ -2004,8 +2783,16 @@ class LibraryPage(QWidget):
     def remove_folder(self, root_id):
         """Take a folder off the list.  Its files are not touched."""
         self._flush_edits()
+        if root_id in self._unsaved:           # it leaves with its latest entries
+            self._library.sync_collection(root_id)
+            self._unsaved.discard(root_id)
+        # Taken off the list, a collection inside a registered folder is part of it.
+        around = (self._library.folders_around(self._roots[root_id]['path'])
+                  if self._is_collection(root_id) else [])
         self._paused(lambda: self._library.remove_root(root_id))
         self.reload()
+        if around:
+            self.rescan(around)
 
     def rebuild_index(self):
         """Throw the index away and read every folder again.  Status, stars,
@@ -2019,9 +2806,12 @@ class LibraryPage(QWidget):
     def wipe_all(self):
         """Erase everything the library stored on this PC: folder list, index,
         user entries, thumbnails.  DICOM files are not touched."""
+        self._flush_edits()                    # collections keep theirs
         self._memo_timer.stop()
         self._detail_uid = None
         self.scanner.stop(wait=True)
+        self.copier.stop(wait=True)
+        self._finish_sync(15.0)
         self._library.wipe()
         try:
             for e in os.scandir(self._thumbs_dir):
@@ -2045,8 +2835,18 @@ class LibraryPage(QWidget):
         else:
             text = self._tr('lib_scan_reading').format(
                 name=name, done=f"{done:,}", total=f"{total:,}")
+        self._scan_text = text
+        self._show_work()
+
+    def _show_work(self):
+        """What is going on in the background, under the list of folders."""
+        text = '\n'.join(x for x in (self._copy_text, self._scan_text) if x)
         self.scan_label.setText(text)
-        self.scan_box.show()
+        self.scan_box.setVisible(bool(text))
+
+    def _stop_work(self):
+        self.scanner.stop()
+        self.copier.stop()
 
     def _on_root_done(self, rid, res):
         name = self._root_name(rid)
@@ -2060,14 +2860,17 @@ class LibraryPage(QWidget):
                       f"  [workers failed: {res['pool_error']}]" if res.get('pool_error')
                       else ("  [error]" if res.get('error') else "")))
         self.reload()
-        if res.get('offline'):
+        if rid in self._after_copy:            # the copy has been reported
+            self._after_copy.discard(rid)
+        elif res.get('offline'):
             self.message.emit(self._tr('lib_msg_root_offline').format(name=name))
         elif res.get('added') or res.get('removed'):
             self.message.emit(self._tr('lib_msg_scan_done').format(
                 name=name, added=f"{res['added']:,}", removed=f"{res['removed']:,}"))
 
     def _on_scan_idle(self):
-        self.scan_box.hide()
+        self._scan_text = ''
+        self._show_work()
         self.reload()
 
     # ── keys, drops ───────────────────────────────────────────

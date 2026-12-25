@@ -366,6 +366,80 @@ class ViewerTabTests(unittest.TestCase):
         self.pump(0.05)
         return QApplication.activePopupWidget()
 
+    def test_taking_a_study_out_of_a_collection_closes_its_tab(self):
+        page = self.win.library_page
+        page.add_folders([self.a, self.b])
+        self.wait_idle()
+        src = {r['name']: r['id'] for r in page._library.roots()}
+        rid, _problem = page.new_collection('set', os.path.join(self.tmp, 'home'))
+        page.add_to_collection([self.uid_a, self.uid_b], rid)
+        while page.copier.busy():
+            self.pump(0.02)
+        self.wait_idle()
+        page._trash = lambda path: shutil.rmtree(path) or True       # never the real recycle bin
+
+        for view in (('root', rid), ('root', src[os.path.basename(self.a)])):
+            page._view = page.proxy.view = view
+            page._refilter()
+            self.open_study(self.uid_a)
+        page._view = page.proxy.view = ('root', rid)
+        page._refilter()
+        self.open_study(self.uid_b)
+        self.assertEqual(len(self.titles()), 3)       # the copy of a, a itself, the copy of b
+        self.win._show_library(True)
+        page.take_out(rid, [self.uid_a])
+        self.assertEqual([s.source for s in self.win._sessions],
+                         [f'study:{self.uid_a}@{src[os.path.basename(self.a)]}',
+                          f'study:{self.uid_b}@{rid}'])
+        self.assertTrue(self.on_library())
+        page.delete_collection(rid)
+        self.assertEqual(len(self.win._sessions), 1)
+        self.assertTrue(self.on_library())
+        self.assertFalse([k for k in dv._header_cache if k.endswith(f'@{rid}')])
+
+    def test_slices_being_read_ahead_do_not_keep_a_copy_from_the_bin(self):
+        page = self.win.library_page
+        page.add_folders([self.a])
+        self.wait_idle()
+        rid, _problem = page.new_collection('set', os.path.join(self.tmp, 'home'))
+        page.add_to_collection([self.uid_a], rid)
+        while page.copier.busy():
+            self.pump(0.02)
+        self.wait_idle()
+        reading, tries = [], []
+
+        def slow_read(path):
+            reading.append(path)
+            time.sleep(0.5)
+            reading.remove(path)
+
+        def trash(path):                              # Windows does not move an open file
+            tries.append(path)
+            if any(p.startswith(path + os.sep) for p in reading):
+                return False
+            shutil.rmtree(path)
+            return True
+        page._trash = trash
+        for closed_before in (False, True):           # with its tab open, and just closed
+            page._view = page.proxy.view = ('root', rid)
+            page._refilter()
+            self.open_study(self.uid_a)
+            with mock.patch.object(dv, '_read_pixel_array', slow_read):
+                panel = self.win.viewer_grid.panels[0]
+                panel._reset_pixel_cache()
+                panel._schedule_prefetch()
+                self.pump(0.1)
+                self.assertTrue([p for p in reading if os.sep + 'home' + os.sep in p])
+                if closed_before:
+                    self.win._close_session(self.win._session)
+                self.assertTrue(page.take_out(rid, [self.uid_a]))
+            self.assertEqual((len(tries), reading), (1, []))
+            del tries[:]
+            page.add_to_collection([self.uid_a], rid)
+            while page.copier.busy():
+                self.pump(0.02)
+            self.wait_idle()
+
     def test_c_asks_to_close_this_patient_or_all_of_them(self):
         win = self.win
         self.assertEqual(win._close_ask_action.shortcut().toString(), 'C')
@@ -441,6 +515,32 @@ class ViewerTabTests(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_QT, "PyQt6 is not installed")
 class StringTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Kept: when the application goes, LocaleManager goes with it.
+        cls.app = QApplication.instance() or QApplication(sys.argv[:1])
+
+    def test_dialog_buttons_are_in_the_language_of_the_app(self):
+        app = self.app
+        texts = dv._ButtonTexts()
+        app.installTranslator(texts)
+        self.addCleanup(app.removeTranslator, texts)
+        loc = dv.LocaleManager.instance()
+        self.addCleanup(setattr, loc, '_lang', loc._lang)
+        B = QMessageBox.StandardButton
+        shown = {}
+        for lang in dv._TRANSLATIONS:
+            loc._lang = lang
+            box = QMessageBox(QMessageBox.Icon.Question, 't', 'q', B.Ok | B.Yes | B.No | B.Cancel)
+            shown[lang] = [box.button(b).text() for b in (B.Ok, B.Yes, B.No, B.Cancel)]
+            box.deleteLater()
+        self.assertEqual(shown['ko'], ['확인', '예(&Y)', '아니요(&N)', '취소'])
+        self.assertEqual(shown['en'], ['OK', '&Yes', '&No', 'Cancel'])
+        self.assertEqual([len(set(v)) for v in shown.values()], [4] * 5)
+        # Everything else keeps Qt's text.
+        self.assertEqual(app.translate('QPlatformTheme', 'Save'), 'Save')
+        self.assertEqual(app.translate('Other', 'Cancel'), 'Cancel')
+
     def test_every_language_has_the_tab_strings(self):
         ref = {k for k in dv._TRANSLATIONS['ko'] if k.startswith('tab_')}
         self.assertIn('tab_limit_body', ref)
