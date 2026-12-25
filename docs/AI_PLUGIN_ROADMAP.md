@@ -1,6 +1,6 @@
 # HwangViewer AI 플러그인 개발계획
 
-**v4.3 개발 중** · 계획 2026-12-16, 진행 상황 2026-12-24 · 기준 버전 [v4.2](https://github.com/hwangsi/dicom-viewer/tree/7ca870a23faecc1267dee26723f3b9d7c8a16f9f) · [뷰어 사용법](../README.md)
+**v4.3 개발 중** · 계획 2026-12-16, 진행 상황 2026-12-24 · 기준 버전 [v4.2](https://github.com/hwangsi/hwangviewer/tree/7ca870a23faecc1267dee26723f3b9d7c8a16f9f) · [뷰어 사용법](../README.md)
 
 영상의학과 의사가 HwangViewer에서 분석 범위를 지정하고, AI가 제안한 소견을 클릭해 해당 원본 슬라이스와 병변 위치를 확인하는 연구용 기능을 개발한다. 판독문은 초안으로, 병변 위치는 검토 전 후보로 표시한다. 이 문서의 버전과 비용은 개발 계획을 위한 가정이다.
 
