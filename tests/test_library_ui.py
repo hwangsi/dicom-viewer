@@ -216,11 +216,13 @@ class LibraryPageTests(unittest.TestCase):
         self.assertEqual(page.search.text(), '쿄')
         self.assertEqual(page.stack.currentIndex(), 2)
         self.assertIs(page.focusWidget(), page.search)
+        QTest.keyClick(page.focusWidget(), Qt.Key.Key_Return)   # no list to go to...
         QTest.keyClick(page.focusWidget(), Qt.Key.Key_Backspace)
         self.pump(0.05)
         self.assertEqual(page.search.text(), '')
         self.assertEqual(page.stack.currentIndex(), 0)
         self.assertEqual(len(self.shown()), 3)
+        self.assertIs(page.focusWidget(), page.search)          # ...and none that takes the focus when it is back
         QTest.keyClick(page.focusWidget(), Qt.Key.Key_Down)  # back to the list, as ever
         self.assertIs(page.focusWidget(), page.table)
 

@@ -2143,13 +2143,18 @@ class LibraryPage(QWidget):
                     self.search.backspace()
                     return True
             elif obj is self.search:
+                # Only to a list that is shown.  Hidden behind "no studies
+                # match" it would keep the request and take the focus later,
+                # in the middle of typing, when the search matches again.
+                listed = self.stack.currentWidget() is self.table
                 if key in (Qt.Key.Key_Down, Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                    self.focus_list()
+                    if listed:
+                        self.focus_list()
                     return True
                 if key == Qt.Key.Key_Escape:
                     if self.search.text():
                         self.search.clear()
-                    else:
+                    elif listed:
                         self.focus_list()
                     return True
         return super().eventFilter(obj, ev)
