@@ -1915,20 +1915,20 @@ class _FieldsForm(QFrame):
         return max(head, fields) + 6 + edge.left() + edge.right() + 8      # borders
 
     def set_up(self, purpose, anonymous, hiding):
-        """Show the fields of this purpose.  De-identified copies have a number
-        for their patient already.  hiding: diagnoses are hidden."""
+        """Get ready for the fields of this purpose, which cover() shows then.
+        De-identified copies have a number for their patient already.  hiding:
+        diagnoses are hidden."""
         self._purpose, self._no_subject = purpose, anonymous
         self.head.setText(self._tr(f'lib_f_head_{purpose}'))
         self.hint.setVisible(anonymous)
         self.hide_btn.setVisible(purpose == 'teaching')
         self.hide_btn.setChecked(hiding)
         self.show_btn.setVisible(hiding)
-        self.cover(hiding)
         grid, last = self._spare             # where nothing grows, the space goes below
         grid.setRowStretch(last, 0 if hvc.TEXT in hvc.FIELDS[purpose].values() else 1)
 
     def cover(self, on):
-        """Leave out what gives the case away, or show it."""
+        """Show the fields: without what gives the case away, or all."""
         self._covered = on
         self.show_btn.setText(self._tr('lib_q_show' if on else 'lib_q_cover'))
         for field in self.editors:
@@ -2960,11 +2960,24 @@ class LibraryPage(QWidget):
         return bool(self._arranged and self._arranged[2]) and not self._answer_shown
 
     def _cover(self):
-        covered = self._covers()
+        covered, focus = self._covers(), self.window().focusWidget()
         for w in (self.l_tags, self.tags, self.l_memo, self.memo):
             w.setVisible(not covered)
         if self._arranged[0]:
             self.fields.cover(covered)
+        if focus is not None and self.isAncestorOf(focus) and focus.isHidden():
+            # Qt gives the focus to the next field, where the arrow key that is
+            # meant for the list would choose another category.
+            self.table.setFocus()
+        i = self.model.row_of(self._detail_uid)
+        if i >= 0:                       # now, not when the details are shown again
+            self.d_sub.setText(self._about(self.model.rows[i]))
+
+    def _about(self, row):
+        """The line below the name in the details."""
+        return '  ·  '.join(x for x in (
+            row['patient_id'], row['sexage'], row['date_fmt'], row['mod_text'],
+            '' if self._covers() else row['description']) if x)
 
     def _visible_text(self, r):
         """What a search goes through while diagnoses are hidden: what is seen."""
@@ -3153,9 +3166,7 @@ class LibraryPage(QWidget):
                 self.d_title.setText(self._tr('lib_n_selected').format(n=len(rows)))
             else:
                 self.d_title.setText(row['patient_name'] or '—')
-            self.d_sub.setText('  ·  '.join(x for x in (
-                row['patient_id'], row['sexage'], row['date_fmt'], row['mod_text'],
-                '' if self._covers() else row['description']) if x))
+            self.d_sub.setText(self._about(row))
             self.d_loc.setText(row['loc_tip'])
             if not (same and self.tags.hasFocus()):
                 self.tags.setText(row['tags'])

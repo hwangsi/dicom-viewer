@@ -168,15 +168,15 @@ v4.6.0 (2026-12-26) — 스터디 라이브러리 3단계(연구·교육)를 마
 | `anonymize_files()` / `anonymize_studies()` | hv_anonymize.py:890 / 907 | 워커 작업 하나 / 복사 작업 전체 |
 | `Library._carry_fields()` / `text_identifiers()` / `found_in_text()` | hv_library.py:1481 / hv_anonymize.py:495 / 564 | 적어 둔 내용을 익명화 사본으로 옮기기 / 글에서 찾을 이름·번호·날짜 / 글 검사 |
 | `why_not()` / `anonymize()` / `_passes()` | hv_anonymize.py:321 / 749 / 788 | 빼야 할 영상인지 / 데이터셋 익명화 / 쓴 파일 다시 검사 |
-| `LibraryPage.save_linking_table()` / `save_list()` / `_save_table()` | hv_library_ui.py:3761 / 3783 / 3731 | 연결표 / 검사 목록 저장 (`.xlsx` 또는 CSV) / 둘이 같이 쓰는 파일 쓰기 |
+| `LibraryPage.save_linking_table()` / `save_list()` / `_save_table()` | hv_library_ui.py:3772 / 3794 / 3742 | 연결표 / 검사 목록 저장 (`.xlsx` 또는 CSV) / 둘이 같이 쓰는 파일 쓰기 |
 | `LibraryPage.hide_diagnoses()` / `_cover()` / `hides_diagnosis()` | hv_library_ui.py:2948 / 2962 / 2942 | 진단 가리기 켜고 끄기 / 고른 검사의 칸 가리기 / 뷰어가 묻는 것 |
 | `ViewerGrid.hide_diagnosis()` | 3745 | 그 탭의 오버레이에서 검사명 빼기 |
-| `LibraryPage.add_to_collection()` / `take_out()` / `delete_collection()` | hv_library_ui.py:3593 / 3857 / 3934 | 컬렉션에 복사 / 빼기 / 삭제 |
+| `LibraryPage.add_to_collection()` / `take_out()` / `delete_collection()` | hv_library_ui.py:3604 / 3868 / 3945 | 컬렉션에 복사 / 빼기 / 삭제 |
 | `merge_fields()` | hv_collection.py:310 | 입력 칸의 3-way 병합 |
-| `LibraryPage._arrange()` / `_show_fields()` / `_save_fields()` | hv_library_ui.py:2894 / 3263 / 3284 | 보는 컬렉션에 맞게 열·오른쪽 칸 배치 / 입력 칸 채우기 / 저장 |
+| `LibraryPage._arrange()` / `_show_fields()` / `_save_fields()` | hv_library_ui.py:2894 / 3274 / 3295 | 보는 컬렉션에 맞게 열·오른쪽 칸 배치 / 입력 칸 채우기 / 저장 |
 | `DicomViewer._close_sources()` | 5825 | 휴지통으로 갈 사본을 열어 둔 탭 닫기 |
 | `_dir_tree()` / `LibraryPage._attach_dirs()` | hv_library_ui.py:1230 / 2804 | 하위 폴더 트리 만들기 / 펼칠 때만 항목 생성 |
-| `LibraryPage.reload()` / `open_selected()` / `add_folders()` | hv_library_ui.py:2705 / 3405 / 3965 | 목록 새로고침 / 선택 스터디 열기(여러 개면 탭 하나씩) / 폴더 등록 + 스캔 |
+| `LibraryPage.reload()` / `open_selected()` / `add_folders()` | hv_library_ui.py:2705 / 3416 / 3976 | 목록 새로고침 / 선택 스터디 열기(여러 개면 탭 하나씩) / 폴더 등록 + 스캔 |
 
 ## 뷰어 탭 (여러 스터디 동시에 열기)
 
@@ -274,7 +274,7 @@ v4.6.0 (2026-12-26) — 스터디 라이브러리 3단계(연구·교육)를 마
 ### 진단 가리기 (교육 컬렉션)
 - 입력 칸 머리의 `진단 가리기`. 교육 컬렉션 전체에 걸리는 스위치 하나이고 `meta`의 `hide_diagnoses`에 남는다 (다시 켜도 가려진 채로 시작한다). 지금 가리고 있는 컬렉션 id는 `LibraryPage._hiding`이고 `reload`에서만 정한다
 - 가리는 것: `_ANSWERS`(제목, 소견, 진단, 감별진단, 토의), 검사명, 태그, 메모. 목록의 열, 상세, 입력 칸, 검색(`_visible_text`)에서 모두 빠진다. 병력, 난이도, 분과는 보인다. **그 검사에 대해 새로 보여 주는 것을 만들면 답이 새지 않는지 볼 것** (`test_hiding_diagnoses`의 `visible_text`는 화면의 모든 글자를 읽는다)
-- 칸은 비우지 않고 **감추기만** 한다. 비우면 저장 타이머가 빈 내용을 저장한다
+- 칸은 비우지 않고 **감추기만** 한다. 비우면 저장 타이머가 빈 내용을 저장한다. 쓰고 있던 칸이 감춰지면 초점을 목록으로 옮긴다(`_cover`). Qt에 맡기면 다음 칸(분과)으로 가서, 목록을 움직이려는 ↓가 분과를 바꾼다
 - `답 보기`는 고른 검사 하나에만, 다른 검사를 고를 때까지다 (`_answer_shown`)
 - 뷰어: 그 컬렉션에서 연 탭(`study:<uid>@<root_id>`)은 오버레이에서 검사명과 프로토콜명, 탭 툴팁에서 검사명이 빠진다. `hiding_changed` 시그널이 오면 열린 탭 모두 `hides_diagnosis(source)`로 다시 묻는다
 - 가리지 않는 것: 컬렉션 이름, 시리즈 이름, `전체 스터디` 같은 다른 보기

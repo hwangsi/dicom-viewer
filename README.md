@@ -445,7 +445,7 @@ README.md          — 본 문서
 
 ### 내부
 
-- **자동 테스트** — `tests/` 246개. 합성 DICOM만 씁니다: `python -m unittest discover -s tests`
+- **자동 테스트** — `tests/` 247개. 합성 DICOM만 씁니다: `python -m unittest discover -s tests`
 
 ---
 

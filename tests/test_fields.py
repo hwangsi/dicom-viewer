@@ -733,7 +733,8 @@ class FieldsPageTests(unittest.TestCase):
     def visible_text(self):
         """All that can be read on the page."""
         page, hh = self.page, self.page.table.horizontalHeader()
-        out = [w.text() for kind in (QLabel, QLineEdit, QAbstractButton) for w in page.findChildren(kind)
+        out = [getattr(w, '_full', '') or w.text()                      # also what is cut for want of room
+               for kind in (QLabel, QLineEdit, QAbstractButton) for w in page.findChildren(kind)
                if w.isVisible()]
         out += [w.toPlainText() for w in page.findChildren(QPlainTextEdit) if w.isVisible()]
         out += [str(page.proxy.index(r, c).data() or '') for r in range(page.proxy.rowCount())
@@ -760,8 +761,9 @@ class FieldsPageTests(unittest.TestCase):
         page.table.sortByColumn(next(c for c, f in ui._COL_FIELDS.items() if f == 'diagnosis'),
                                 Qt.SortOrder.AscendingOrder)
         QTest.mouseClick(form.hide_btn, Qt.MouseButton.LeftButton)
+        self.assertEqual((seen(), changed), ([], [True]))           # at once
         self.pump(0.12)
-        self.assertEqual((seen(), changed), ([], [True]))
+        self.assertEqual(seen(), [])
         self.assertEqual([c for c in columns if c not in self.columns()],
                          ['Title', 'Diagnosis', 'Description', 'Memo'])
         self.assertEqual(page.table.horizontalHeader().sortIndicatorSection(), ui.C_DATE)
@@ -797,7 +799,12 @@ class FieldsPageTests(unittest.TestCase):
         self.assertEqual(seen(), [])
         page._show_answer()
         self.show(None)
-        self.show(rid)
+        self.select(ahn)
+        self.assertIn('Test study', page.d_sub._full)
+        for i in range(page.tree.topLevelItem(2).childCount()):
+            page.tree.setCurrentItem(page.tree.topLevelItem(2).child(i))
+        self.assertEqual((page._view, seen()), (('root', rid), []))
+        self.pump(0.12)
         self.assertEqual(seen(), [])
         # it is about the teaching collections, all of them, and still so the next time
         other = self.make('teaching', name='second')
@@ -818,6 +825,28 @@ class FieldsPageTests(unittest.TestCase):
         self.pump(0.12)
         self.assertEqual((seen(), self.columns()), (secret, columns))
         self.assertFalse(page.hides_diagnosis(f'study:x@{rid}'))
+
+    def test_the_keyboard_is_not_left_in_another_field(self):
+        """When the field that is typed in gets hidden, the list takes over."""
+        rid, page, form = self.make('teaching'), self.page, self.form
+        win = page.window()
+        for w in (*(form.editors[f] for f in ui._ANSWERS), page.memo, page.tags):
+            for hide in (lambda: page.hide_diagnoses(True), page._show_answer):
+                self.select(self.uids[0])
+                if hide == page._show_answer:
+                    page._show_answer()
+                w.setFocus()
+                self.assertIs(win.focusWidget(), w)
+                hide()
+                self.assertIs(win.focusWidget(), page.table)
+                QTest.keyClick(win.focusWidget(), Qt.Key.Key_Down)
+                self.pump(0.12)
+                self.assertEqual(page._current_uid(), self.uids[1])
+            page.hide_diagnoses(False)
+        self.assertEqual([self.stored(rid, u) for u in self.uids], [{}, {}, {}])
+        form.editors['history'].setFocus()                          # this one stays
+        page.hide_diagnoses(True)
+        self.assertIs(win.focusWidget(), form.editors['history'])
 
     def test_hiding_loses_nothing_that_was_typed(self):
         rid, page, form = self.make('teaching'), self.page, self.form
