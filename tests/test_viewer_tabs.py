@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 try:
     from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
     from PyQt6.QtWidgets import QApplication, QMessageBox
     import dicom_viewer as dv
     HAVE_QT = True
@@ -350,6 +351,74 @@ class ViewerTabTests(unittest.TestCase):
         self.open_study(self.uid_b)
         self.assertEqual(self.titles(), ['KIM YOUNGHEE · MR · 2026-12-24', '이철수 · CT · 2026-12-20'])
 
+    def press_c(self):
+        """C in the viewer -> the popup it opens (None if it opened nothing)."""
+        win = self.win
+        win.activateWindow()
+        panel = win.viewer_grid.active_panel
+        if panel is not None:
+            panel.setFocus()
+        self.pump(0.1)
+        if win.isActiveWindow() and panel is not None:
+            QTest.keyClick(panel, Qt.Key.Key_C)          # the key itself, through the shortcut
+        else:
+            win._close_ask_action.trigger()
+        self.pump(0.05)
+        return QApplication.activePopupWidget()
+
+    def test_c_asks_to_close_this_patient_or_all_of_them(self):
+        win = self.win
+        self.assertEqual(win._close_ask_action.shortcut().toString(), 'C')
+        self.assertIsNone(self.press_c())                    # nothing is open: nothing to ask
+        for path in (self.a, self.b, self.c):
+            win._load_path(path)
+        tab_a, tab_b, tab_c = win._sessions
+        self.click_tab(tab_b)
+
+        menu = self.press_c()
+        self.assertEqual([a.text() for a in menu.actions()],
+                         ['이 환자만 닫기\tC', '모든 환자 닫기 (3)\tA'])
+        QTest.keyClick(menu, Qt.Key.Key_Escape)              # changed my mind
+        self.pump(0.05)
+        self.assertEqual(win._sessions, [tab_a, tab_b, tab_c])
+
+        QTest.keyClick(self.press_c(), Qt.Key.Key_C)         # C, C: this patient only
+        self.pump(0.05)
+        self.assertIsNone(QApplication.activePopupWidget())
+        self.assertEqual(win._sessions, [tab_a, tab_c])
+        self.assertIs(win._session, tab_c)                   # the tab to the right is showing
+        self.assertIs(win.focusWidget(), win.viewer_grid.active_panel)   # arrow keys go on working
+
+        QTest.keyClick(self.press_c(), Qt.Key.Key_Return)    # Enter takes the first choice
+        self.pump(0.05)
+        self.assertEqual(win._sessions, [tab_a])
+
+        menu = self.press_c()                                # one study left: "all" is greyed out
+        self.assertFalse(menu.actions()[1].isEnabled())
+        QTest.keyClick(menu, Qt.Key.Key_A)
+        self.pump(0.05)
+        self.assertEqual(win._sessions, [tab_a])
+        QTest.keyClick(menu, Qt.Key.Key_Escape)
+        self.pump(0.05)
+
+        win._load_path(self.b)
+        win._load_path(self.c)
+        win._loading = True                                  # not while a study is loading
+        win._close_ask_action.trigger()
+        self.assertIsNone(QApplication.activePopupWidget())
+        win._loading = False
+        QTest.keyClick(self.press_c(), Qt.Key.Key_A)         # C, A: every patient
+        self.pump(0.05)
+        self.assertEqual(self.titles(), ['뷰어'])
+
+        # On the library page the letter belongs to the search box.
+        win._load_path(self.a)
+        win._show_library(True)
+        self.assertFalse(win._close_ask_action.isEnabled())
+        win._close_ask_action.trigger()
+        self.assertIsNone(QApplication.activePopupWidget())
+        self.assertEqual(len(self.titles()), 1)
+
     def test_tab_shortcuts(self):
         win = self.win
         win._load_path(self.a)
@@ -381,6 +450,7 @@ class StringTests(unittest.TestCase):
                 self.assertIn(key, table, lang)
             self.assertEqual(table['tab_limit_body'].count('{n}'), 1, lang)
             self.assertEqual(table['tab_limit_body'].count('{name}'), 1, lang)
+            self.assertEqual(table['tab_close_every'].count('{n}'), 1, lang)
 
 
 if __name__ == '__main__':

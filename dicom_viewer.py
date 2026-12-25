@@ -365,6 +365,7 @@ _SHORTCUTS_HTML = {
 <table cellpadding='4'>
 <tr><td><b>W</b></td><td>라이브러리 ↔ 뷰어 전환</td></tr>
 <tr><td><b>Ctrl+W</b></td><td>현재 스터디 탭 닫기</td></tr>
+<tr><td><b>C</b></td><td>닫기 선택: 다시 C(또는 Enter) = 이 환자만, A = 모든 환자, Esc = 취소</td></tr>
 <tr><td><b>Ctrl+Tab</b></td><td>다음 탭 (Ctrl+Shift+Tab: 이전 탭)</td></tr>
 <tr><td><b>T</b></td><td>표시 3단계 전환<br><span style='color:#888;'>태그+annotation → annotation만 → 모두 숨김</span></td></tr>
 <tr><td><b>R</b></td><td>활성 패널 W/L 리셋 (zoom/pan은 유지)</td></tr>
@@ -438,6 +439,7 @@ Smooth: 1px per 4px mouse</span></td></tr>
 <table cellpadding='4'>
 <tr><td><b>W</b></td><td>Switch between the library and the viewer</td></tr>
 <tr><td><b>Ctrl+W</b></td><td>Close the current study tab</td></tr>
+<tr><td><b>C</b></td><td>Close…: C again (or Enter) = this patient only, A = all patients, Esc = cancel</td></tr>
 <tr><td><b>Ctrl+Tab</b></td><td>Next tab (Ctrl+Shift+Tab: previous tab)</td></tr>
 <tr><td><b>T</b></td><td>3-step display cycle<br><span style='color:#888;'>Tags+annotations → annotations only → hide both</span></td></tr>
 <tr><td><b>R</b></td><td>Reset W/L of active panel (zoom/pan preserved)</td></tr>
@@ -501,6 +503,7 @@ Suave: 1px por cada 4px de ratón</span></td></tr>
 <table cellpadding='4'>
 <tr><td><b>W</b></td><td>Cambiar entre la biblioteca y el visor</td></tr>
 <tr><td><b>Ctrl+W</b></td><td>Cerrar la pestaña del estudio actual</td></tr>
+<tr><td><b>C</b></td><td>Cerrar…: C otra vez (o Enter) = solo este paciente, A = todos, Esc = cancelar</td></tr>
 <tr><td><b>Ctrl+Tab</b></td><td>Pestaña siguiente (Ctrl+Shift+Tab: anterior)</td></tr>
 <tr><td><b>T</b></td><td>Superposición DICOM ON/OFF (incluye WL/WW)</td></tr>
 <tr><td><b>R</b></td><td>Reset W/L del panel activo (zoom/pan preservados)</td></tr>
@@ -566,6 +569,7 @@ Suave: 1px por cada 4px de ratón</span></td></tr>
 <table cellpadding='4'>
 <tr><td><b>W</b></td><td>ライブラリ ↔ ビューア切り替え</td></tr>
 <tr><td><b>Ctrl+W</b></td><td>現在の検査タブを閉じる</td></tr>
+<tr><td><b>C</b></td><td>閉じる対象を選択: もう一度 C (または Enter) = この患者だけ、A = すべての患者、Esc = キャンセル</td></tr>
 <tr><td><b>Ctrl+Tab</b></td><td>次のタブ (Ctrl+Shift+Tab: 前のタブ)</td></tr>
 <tr><td><b>T</b></td><td>DICOMタグオーバーレイ ON/OFF (WL/WW含む)</td></tr>
 <tr><td><b>R</b></td><td>アクティブパネルのW/Lリセット (zoom/pan保持)</td></tr>
@@ -631,6 +635,7 @@ Suave: 1px por cada 4px de ratón</span></td></tr>
 <table cellpadding='4'>
 <tr><td><b>W</b></td><td>在资料库与查看器之间切换</td></tr>
 <tr><td><b>Ctrl+W</b></td><td>关闭当前检查标签页</td></tr>
+<tr><td><b>C</b></td><td>选择关闭范围：再按 C（或 Enter）= 仅此患者，A = 所有患者，Esc = 取消</td></tr>
 <tr><td><b>Ctrl+Tab</b></td><td>下一个标签页（Ctrl+Shift+Tab：上一个）</td></tr>
 <tr><td><b>T</b></td><td>DICOM标签叠加 ON/OFF (含WL/WW)</td></tr>
 <tr><td><b>R</b></td><td>重置活动面板W/L (保留zoom/pan)</td></tr>
@@ -709,6 +714,8 @@ _TRANSLATIONS = {
         'tab_close_tip':        "탭 닫기 (Ctrl+W)",
         'tab_close_others':     "다른 탭 모두 닫기",
         'tab_close_all':        "모든 탭 닫기",
+        'tab_close_one':        "이 환자만 닫기",
+        'tab_close_every':      "모든 환자 닫기 ({n})",
         'tab_limit_title':      "열린 탭이 많습니다",
         'tab_limit_body':       "스터디 탭은 {n}개까지 열 수 있습니다.\n\n가장 오래 보지 않은 탭을 닫고 열까요?\n{name}",
         'status_tab_switched':  "이미 열려 있는 탭으로 이동했습니다: {name}",
@@ -765,6 +772,8 @@ _TRANSLATIONS = {
         'tab_close_tip':        "Close tab (Ctrl+W)",
         'tab_close_others':     "Close other tabs",
         'tab_close_all':        "Close all tabs",
+        'tab_close_one':        "Close this patient only",
+        'tab_close_every':      "Close all patients ({n})",
         'tab_limit_title':      "Many tabs are open",
         'tab_limit_body':       "Up to {n} study tabs can be open.\n\nClose the tab you have not looked at for the longest and open this one?\n{name}",
         'status_tab_switched':  "Already open: switched to its tab ({name})",
@@ -821,6 +830,8 @@ _TRANSLATIONS = {
         'tab_close_tip':        "Cerrar pestaña (Ctrl+W)",
         'tab_close_others':     "Cerrar las demás pestañas",
         'tab_close_all':        "Cerrar todas las pestañas",
+        'tab_close_one':        "Cerrar solo este paciente",
+        'tab_close_every':      "Cerrar todos los pacientes ({n})",
         'tab_limit_title':      "Hay muchas pestañas abiertas",
         'tab_limit_body':       "Se pueden abrir hasta {n} pestañas de estudios.\n\n¿Cerrar la pestaña que lleva más tiempo sin verse y abrir esta?\n{name}",
         'status_tab_switched':  "Ya estaba abierto: se cambió a su pestaña ({name})",
@@ -877,6 +888,8 @@ _TRANSLATIONS = {
         'tab_close_tip':        "タブを閉じる (Ctrl+W)",
         'tab_close_others':     "他のタブをすべて閉じる",
         'tab_close_all':        "すべてのタブを閉じる",
+        'tab_close_one':        "この患者だけ閉じる",
+        'tab_close_every':      "すべての患者を閉じる ({n})",
         'tab_limit_title':      "開いているタブが多すぎます",
         'tab_limit_body':       "検査タブは {n} 個まで開けます。\n\n最も長く表示していないタブを閉じて開きますか？\n{name}",
         'status_tab_switched':  "すでに開いているタブに切り替えました: {name}",
@@ -933,6 +946,8 @@ _TRANSLATIONS = {
         'tab_close_tip':        "关闭标签页 (Ctrl+W)",
         'tab_close_others':     "关闭其他标签页",
         'tab_close_all':        "关闭所有标签页",
+        'tab_close_one':        "仅关闭此患者",
+        'tab_close_every':      "关闭所有患者 ({n})",
         'tab_limit_title':      "打开的标签页过多",
         'tab_limit_body':       "最多可打开 {n} 个检查标签页。\n\n是否关闭最久未查看的标签页并打开此检查？\n{name}",
         'status_tab_switched':  "已切换到已打开的标签页：{name}",
@@ -4331,6 +4346,33 @@ class _StudyTabBar(QTabBar):
         super().mouseReleaseEvent(event)
 
 
+class _KeyMenu(QMenu):
+    """A popup whose items also answer to one plain key each, shown next to
+    the item.  Qt's own menu mnemonics need '&' in the text and are switched
+    off on macOS."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._by_key = {}
+
+    def add_item(self, text, key, slot):
+        action = self.addAction(f"{text}\t{QKeySequence(key).toString()}")
+        action.triggered.connect(slot)
+        self._by_key[key] = action
+        return action
+
+    def keyPressEvent(self, event):
+        action = self._by_key.get(event.key())
+        plain = not (event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier)
+        if action is None or not plain:
+            super().keyPressEvent(event)
+            return
+        event.accept()
+        if action.isEnabled():
+            self.close()
+            action.trigger()
+
+
 class _ViewerSession:
     """One viewer tab: a series sidebar and a panel grid of its own, so that
     everything set up in them (layout, W/L, zoom, annotations, b-value filter,
@@ -4530,6 +4572,8 @@ class DicomViewer(QMainWindow):
         self._library_action.setEnabled(self.library_page is not None)
         keep.append(self._library_action)
         keep.append(self._act(vm, "Close Tab", "Ctrl+W", self._close_current_tab))
+        # Not in `keep`: on the library page the letter belongs to the search box.
+        self._close_ask_action = self._act(vm, "Close Patient / All...", "C", self._ask_close_tabs)
         a_next = self._act(vm, "Next Tab", "", lambda: self._step_tab(1))
         a_next.setShortcuts([QKeySequence("Ctrl+Tab"), QKeySequence("Ctrl+PgDown")])
         a_prev = self._act(vm, "Previous Tab", "", lambda: self._step_tab(-1))
@@ -5659,6 +5703,34 @@ class DicomViewer(QMainWindow):
         if self._stack.currentWidget() is self._session.page:
             self._close_session(self._session)
 
+    def _close_all_sessions(self):
+        for session in list(self._sessions):
+            self._close_session(session)
+
+    def _ask_close_tabs(self):
+        """C: a small popup under the current tab -- close this study (C again,
+        or Enter) or every open study (A).  It asks every time, even for a
+        single tab: a closed tab takes its annotations and measurements with
+        it, and C is one key away from X."""
+        session = self._session
+        if (self._loading or session.source is None
+                or self._stack.currentWidget() is not session.page):
+            return
+        n = sum(1 for s in self._sessions if s.source is not None)
+        menu = _KeyMenu(self)
+        menu.aboutToHide.connect(menu.deleteLater)
+        one = menu.add_item(tr('tab_close_one'), Qt.Key.Key_C,
+                            lambda: self._close_session(session))
+        every = menu.add_item(tr('tab_close_every').format(n=n), Qt.Key.Key_A,
+                              self._close_all_sessions)
+        every.setEnabled(n > 1)
+        menu.setActiveAction(one)                       # Enter closes this one
+        if self._tab_strip.isVisible():
+            at = self._tabs.mapToGlobal(self._tabs.tabRect(self._tab_index(session)).bottomLeft())
+        else:
+            at = session.page.mapToGlobal(QPoint(8, 8))
+        menu.popup(at)
+
     def _close_session(self, session, force=False):
         """Close a study tab.  Closing the last one leaves an empty viewer tab
         (and goes back to the study list if there is one to go back to)."""
@@ -5706,8 +5778,7 @@ class DicomViewer(QMainWindow):
             for other in [x for x in self._sessions if x is not target]:
                 self._close_session(other)
         elif chosen is a_all:
-            for other in list(self._sessions):
-                self._close_session(other)
+            self._close_all_sessions()
 
     def _viewer_actions(self):
         acts = []
