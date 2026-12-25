@@ -418,6 +418,63 @@ def _pattern(identifiers):
     return re.compile('|'.join(parts))
 
 
+# What people write into a text about a patient, on top of that: dates of other
+# days than those in the header, in the ways they are written, numbers as long
+# as a patient ID, phone numbers, and an age over 90 (see _age).
+_Y, _M, _D = r'(?:19|20)\d\d', r'(?:1[0-2]|0?[1-9])', r'(?:3[01]|[12]\d|0?[1-9])'
+_MM, _DD = r'(?:1[0-2]|0[1-9])', r'(?:3[01]|[12]\d|0[1-9])'
+_MONTH = (r'(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|'
+          r'sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|enero|febrero|marzo|abril|mayo|'
+          r'junio|julio|agosto|septiembre|octubre|noviembre|diciembre)')
+_IN_TEXTS = re.compile('|'.join((
+    rf'(?<!\d){_Y}\s?[-./]\s?{_M}(?:\s?[-./]\s?{_D})?(?!\d)',              # 2025-03-15, 2025.3
+    rf'(?<!\d){_Y}{_MM}{_DD}(?!\d)|(?<!\d)\d\d{_MM}{_DD}(?!\d)',         # 20250315, 250315
+    rf"(?<![\d.])\d\d(?P<s>[-./]){_M}(?P=s){_D}(?!\d)",                      # 25.3.15
+    rf'(?<!\d)\d\d?(?P<t>[-./])\d\d?(?P=t){_Y}(?!\d)',                     # 15/03/2025
+    rf'(?<!\d)(?:19|20)?\d\d\s?[년年]\s?{_M}\s?[월月](?:\s?{_D}\s?[일日])?',                 # 2025년 3월
+    rf'(?<!\d){_M}\s?[월月]\s?{_D}\s?[일日]',                                # 3월 15일
+    rf'\b{_MONTH}\.?\s+(?:(?:de|del)\s+)?(?:\d\d?(?:st|nd|rd|th)?,?\s+)?{_Y}\b',   # March 15, 2025
+    rf'(?<!\d)\d\d?\s+(?:de\s+)?{_MONTH}\s+(?:(?:de|del)\s+)?{_Y}\b',             # 15 March 2025
+    r'(?<![\d.])\d{7,}(?!\d)',
+    r'(?<!\d)0\d\d?[-.)\s]\s?\d{3,4}[-.\s]\d{4}(?!\d)',
+    r'(?<!\d)(?:9[1-9]|1[0-2]\d)\s?(?:세|살|歳|岁|años|y/?o\b|[-\s]?years?[-\s]old)',
+)))
+
+
+def text_identifiers(ds):
+    """What to look for in a text that somebody typed about a study, from the
+    header of one of its images: as for the copies, and besides numbers without
+    the zeros in front, and the days without their year ('12/24')."""
+    out = set(_identifiers(ds))
+    out.update([s.lstrip('0') for s in out if s.isdigit() and len(s.lstrip('0')) >= 5])
+    for tag in (0x00080020, _BIRTH_DATE):
+        day = _day(ds, tag)
+        if day:
+            out.update((f"{day[1]}/{day[2]}", f"{day[1]:02d}/{day[2]:02d}"))
+    return out
+
+
+def found_in_text(text, identifiers):
+    """What in a typed text may tell who the patient is -> the words found, []
+    if none.  It cannot find everything: nicknames, occupations, or a name that
+    the header has in another script."""
+    low = _norm(text)
+    if len(low) != len(text):                    # Hangul typed on a Mac, German ß
+        text = low
+    patterns = [_pattern(frozenset(identifiers)), _IN_TEXTS]
+    spaced = [r'\s*'.join(map(re.escape, s)) for s in identifiers         # '김 영희'
+              if len(s) >= 3 and not s.isascii() and ' ' not in s]
+    if spaced:
+        patterns.append(re.compile('|'.join(sorted(spaced))))
+    spans = sorted(m.span() for p in patterns for m in p.finditer(low))
+    out, end = [], 0
+    for a, b in spans:                                   # the same words found twice
+        if a >= end:
+            out.append(text[a:b])
+            end = b
+    return list(dict.fromkeys(out))
+
+
 def _leaks(elem, pattern):
     if elem.VR not in _TEXT_VRS or int(elem.tag) in _NOT_SEARCHED:
         return False

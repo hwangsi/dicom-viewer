@@ -191,8 +191,8 @@ class CollectionPageTests(unittest.TestCase):
             self.assertIn('cloud', dlg.problem.text())
         made = []
 
-        def create(name, home, anon):
-            rid, problem = self.page.new_collection(name, home, anon)
+        def create(*what):
+            rid, problem = self.page.new_collection(*what)
             made.append(rid)
             return problem
         dlg = _NewCollectionDialog(self.page._tr, self.home, create, self.page)
@@ -307,7 +307,7 @@ class CollectionPageTests(unittest.TestCase):
         dlg.no_dates.click()
         self.assertIn('SUV', dlg.about_dates.text())
         dlg.accept()
-        self.assertEqual(got, [('Liver', self.home, ('HCC', hva.REMOVE))])
+        self.assertEqual(got, [('Liver', self.home, ('HCC', hva.REMOVE), 'general')])
 
     def test_dropping_studies_gives_numbered_copies(self):
         rid = self.make_anonymous()
@@ -338,8 +338,9 @@ class CollectionPageTests(unittest.TestCase):
         self.page.add_to_collection([self.kim, us], rid)
         self.wait()
         (dlg,) = self.page.findChildren(_LeftOutDialog)
-        item = dlg.list.topLevelItem(0)
-        self.assertEqual(dlg.list.topLevelItemCount(), 1)
+        (images,) = dlg.lists                                      # nothing was entered to go along
+        item = images.topLevelItem(0)
+        self.assertEqual(images.topLevelItemCount(), 1)
         self.assertEqual([item.text(c) for c in range(4)],
                          ['박민수  (P3)  2026-01-05', '3  Liver US', '2',
                           'A kind of image that usually has text in it'])

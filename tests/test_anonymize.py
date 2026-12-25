@@ -502,6 +502,44 @@ class LeftOut(Case):
         self.assertNotIn(self.dir, trouble[1])
 
 
+class Texts(Case):
+    """What people type about a study."""
+
+    def known(self, **tags):
+        return hva.text_identifiers(pydicom.dcmread(self.make(**tags)))
+
+    def test_what_may_tell_who_it_is(self):
+        known = self.known(patient_name='KIM^YOUNG HEE=金英姬=김영희', patient_id='P1234567',
+                           study_date='20261224', institution='서울시험병원')
+        for text, words in {
+                '환자 KIM': ['KIM'], '김 영희 님': ['김 영희'], '金英姬': ['金英姬'],
+                'p1234567, P1234567': ['p1234567', 'P1234567'], '서울시험병원 의뢰': ['서울시험병원'],
+                '12/24 검사, 3/15 출생': ['12/24', '3/15'], '2026-12-24': ['2026-12-24'],
+                '2025. 3. 15 수술': ['2025. 3. 15'], '2025.3 시행': ['2025.3'], '20250315': ['20250315'],
+                '221205 CT와 비교': ['221205'], '25.3.15': ['25.3.15'], '15/03/2025': ['15/03/2025'],
+                '2025년 3월': ['2025년 3월'], '25년 3월': ['25년 3월'], '3월 15일 내원': ['3월 15일'], '3月15日': ['3月15日'],
+                'March 15, 2025': ['March 15, 2025'], '15 Mar 2025': ['15 Mar 2025'],
+                '15 de marzo de 2025': ['15 de marzo de 2025'], '등록번호 10234567': ['10234567'],
+                '02-2072-1234': ['02-2072-1234'], '010-1234-5678': ['010-1234-5678'],
+                '95세 여자': ['95세'], '102-year-old': ['102-year-old']}.items():
+            with self.subTest(text):
+                self.assertEqual(hva.found_in_text(text, known), words)
+        self.assertTrue(hva.found_in_text('900101-1234567', known))
+        self.assertTrue(hva.found_in_text('write to a@b.com', known))
+        self.assertEqual(hva.found_in_text(hva.unicodedata.normalize('NFD', '간암, 김영희'), known), ['김영희'])
+
+    def test_what_belongs_in_a_teaching_file(self):
+        known = self.known(patient_name='KIM^YOUNG HEE=金英姬=김영희')
+        for text in ('58세 남자, 만성 B형간염. AFP 12 ng/mL', 'S8에 2.4 cm 결절, 조영 후 washout',
+                     'b=0, 50, 400, 800 s/mm2', 'LN 2/15 전이, Ki-67 10%', '1.5 x 2.3 x 3.1 cm',
+                     '12.5-10.2 mm', 'LI-RADS v2018 LR-5', 'TR/TE 2500/80', 'ADC 0.0012345',
+                     'Gleason 4+3=7, PI-RADS 4/5', '90세 이상', 'PLT 150000', '2018년 개정판',
+                     'AASLD 2023 guideline', '3-5 min 지연기', 'HU 45/120/90', '1년 후, 6개월 간격',
+                     'C-spine 4-5-6', 'S5/6/7', 'Kimura disease', 'may enhance 10 percent'):
+            with self.subTest(text):
+                self.assertEqual(hva.found_in_text(text, known), [])
+
+
 class Table(unittest.TestCase):
     def test_table_is_whole(self):
         """Table E.1-1 of the 2026e edition: 653 plain tags."""

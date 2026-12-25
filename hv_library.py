@@ -17,6 +17,10 @@ How it is put together
   * `study`, `series`, `file` and `study_root` are a cache: a rescan rebuilds
     them.  What the user entered (status, star, memo, tags) is in `study_user`,
     keyed by StudyInstanceUID, and survives a rebuild.
+  * `study_fields` holds what was entered in the fields of a research or a
+    teaching collection (hv_collection.FIELDS), per collection and study.  Like
+    status and memo it is in collection.json as well; sync_collection keeps the
+    two in step.
   * `anon_set` and `anon_study` say which patient is which number in the
     collections of de-identified copies (hv_anonymize).  They are nowhere else:
     not in the collection's folder, and no rescan can bring them back.
@@ -37,6 +41,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+import warnings
 from collections import deque
 from concurrent.futures import wait
 from datetime import datetime
@@ -78,7 +83,8 @@ CREATE TABLE IF NOT EXISTS root(
     added_at  REAL,
     last_scan REAL,
     n_files   INTEGER NOT NULL DEFAULT 0,
-    rel       TEXT);
+    rel       TEXT,
+    purpose   TEXT);
 CREATE TABLE IF NOT EXISTS study_user(
     study_uid TEXT PRIMARY KEY,
     status    INTEGER NOT NULL DEFAULT 0,
@@ -113,6 +119,11 @@ CREATE TABLE IF NOT EXISTS study_root(
     n_files   INTEGER NOT NULL,
     subdir    TEXT    NOT NULL DEFAULT '',
     PRIMARY KEY(study_uid, root_id));
+CREATE TABLE IF NOT EXISTS study_fields(
+    root_id   INTEGER NOT NULL,
+    study_uid TEXT    NOT NULL,
+    data      TEXT    NOT NULL,
+    PRIMARY KEY(root_id, study_uid));
 CREATE TABLE IF NOT EXISTS anon_set(
     set_id TEXT PRIMARY KEY,
     prefix TEXT NOT NULL,
@@ -598,6 +609,27 @@ _NOBODY = frozenset(('', 'anonymous', 'anonymized', 'anonymised', 'anon', 'unkno
                      'noname', 'no name', 'patient', 'test'))
 
 
+def _look_for_identity(plan):
+    """{field: [words]} of the texts to be carried to a de-identified copy in
+    which something was found that may say who the patient is.  All of them,
+    with no words, when the originals cannot be read to know what to look for."""
+    texts = {f: text for f, text in plan['fields'].items()
+             if not (isinstance(hvc.FIELD_KINDS.get(f), tuple) and text in hvc.FIELD_KINDS[f])}
+    known, read = set(), 0
+    for path in {f['series']: f['path'] for f in plan['files']}.values() if texts else ():
+        try:                                   # one of each series: operators change
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')         # pydicom quotes values in its warnings
+                known |= hva.text_identifiers(pydicom.dcmread(path, stop_before_pixels=True, force=True))
+            read += 1
+        except Exception:
+            continue
+    if not read:
+        return dict.fromkeys(texts, [])
+    found = {f: hva.found_in_text(text, known - _NOBODY) for f, text in texts.items()}
+    return {f: words for f, words in found.items() if words}
+
+
 def _same_patient(a, b):
     """Whether two (patient ID, name, birth date) are one patient.
 
@@ -697,8 +729,10 @@ class Library:
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE name='root'").fetchone():
                     conn.execute("UPDATE root SET last_scan=NULL, n_files=0")
             conn.executescript(_SCHEMA)
-            if 'rel' not in {r[1] for r in conn.execute("PRAGMA table_info(root)")}:
-                conn.execute("ALTER TABLE root ADD COLUMN rel TEXT")     # index made before v4.3
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(root)")}
+            for col in ('rel', 'purpose'):       # index made before v4.3, v4.6
+                if col not in cols:
+                    conn.execute(f"ALTER TABLE root ADD COLUMN {col} TEXT")
             conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
                          (str(SCHEMA_VERSION),))
 
@@ -749,11 +783,12 @@ class Library:
         n_studies = dict(conn.execute(
             "SELECT root_id, COUNT(*) FROM study_root GROUP BY root_id"))
         out = []
-        for rid, kind, path, name, ctype, last_scan, n_files in conn.execute(
-                "SELECT id, kind, path, name, ctype, last_scan, n_files FROM root "
+        for rid, kind, path, name, ctype, purpose, last_scan, n_files in conn.execute(
+                "SELECT id, kind, path, name, ctype, purpose, last_scan, n_files FROM root "
                 "ORDER BY name COLLATE NOCASE, id"):
             out.append({'id': rid, 'kind': kind, 'path': path, 'name': name,
-                        'ctype': ctype, 'last_scan': last_scan, 'n_files': n_files,
+                        'ctype': ctype, 'purpose': purpose or 'general',
+                        'last_scan': last_scan, 'n_files': n_files,
                         'n_studies': n_studies.get(rid, 0),
                         'online': self._online.get(rid, True)})
         return out
@@ -808,6 +843,7 @@ class Library:
         with conn:
             conn.execute("DELETE FROM file WHERE root_id=?", (root_id,))
             conn.execute("DELETE FROM study_root WHERE root_id=?", (root_id,))
+            conn.execute("DELETE FROM study_fields WHERE root_id=?", (root_id,))   # ids are used again
             conn.execute("DELETE FROM root WHERE id=?", (root_id,))
             conn.execute("DELETE FROM meta WHERE key IN (?, ?, ?)",
                          (f"manifest:{root_id}", f"entries:{root_id}", f"parts:{root_id}"))
@@ -987,9 +1023,12 @@ class Library:
 
         locations is [(root id, file count)]; subdirs maps a root id to the
         folder below that root which holds the study's files ('' = the root
-        itself, '/'-separated)."""
+        itself, '/'-separated); fields maps a collection's id to what was
+        entered for the study there, {field: text}."""
         conn = self._conn()
-        locations, subdirs = {}, {}
+        locations, subdirs, fields = {}, {}, {}
+        for rid, uid, data in conn.execute("SELECT root_id, study_uid, data FROM study_fields"):
+            fields.setdefault(uid, {})[rid] = json.loads(data)
         for uid, rid, n, sub in conn.execute(
                 "SELECT study_uid, root_id, n_files, subdir FROM study_root"):
             locations.setdefault(uid, []).append((rid, n))
@@ -1022,6 +1061,7 @@ class Library:
                 'modalities': sorted(m for m in (mods or '').split(',') if m),
                 'locations': locs,
                 'subdirs': subdirs.get(uid, {}),
+                'fields': fields.get(uid, {}),
                 'n_images': max(n for _rid, n in locs),
             })
         return out
@@ -1114,6 +1154,53 @@ class Library:
         self._set_user([study_uid], 'tags', stored)
         return stored
 
+    @staticmethod
+    def _fields(conn, root_id, study_uid):
+        row = conn.execute("SELECT data FROM study_fields WHERE root_id=? AND study_uid=?",
+                           (root_id, study_uid)).fetchone()
+        return None if row is None else json.loads(row[0])
+
+    @staticmethod
+    def _store_fields(conn, root_id, study_uid, fields):
+        conn.execute("INSERT OR REPLACE INTO study_fields(root_id, study_uid, data) "
+                     "VALUES(?, ?, ?)", (root_id, study_uid, json.dumps(fields, ensure_ascii=False)))
+
+    def set_fields(self, root_id, study_uids, changes):
+        """Enter {field: text} for studies in a collection; '' empties a field,
+        and those not named stay as they are."""
+        conn = self._conn()
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")      # sync_collection may be taking in others
+            for uid in study_uids:
+                now = {**(self._fields(conn, root_id, uid) or {}), **changes}
+                self._store_fields(conn, root_id, uid, {k: v for k, v in now.items() if v})
+
+    def purposes_entered(self, root_id, study_uids):
+        """For which purposes something is entered for these studies in a
+        collection that copies for the same purpose would get."""
+        conn = self._conn()
+        used = set()
+        for uid in study_uids:
+            used.update(self._fields(conn, root_id, uid) or ())
+        return {p for p, fields in hvc.FIELDS.items() if used & fields.keys() - {'subject'}}
+
+    def unwritten_fields(self, root_id):
+        """How many studies have something in their fields that has not reached
+        collection.json, going by what this library last wrote or read there."""
+        base = json.loads(self.setting(f"entries:{root_id}", '{}')).get('fields', {})
+        return sum(json.loads(data) != base.get(uid, {}) for uid, data in self._conn().execute(
+            "SELECT f.study_uid, f.data FROM study_fields f JOIN study_root sr "
+            "ON sr.study_uid = f.study_uid AND sr.root_id = f.root_id WHERE f.root_id=?",
+            (root_id,)))
+
+    def set_purpose(self, root_id, purpose):
+        """Say what a collection is for (hv_collection.PURPOSES).  What was
+        entered in the fields of another purpose stays, and is back with it."""
+        conn = self._conn()
+        with conn:
+            conn.execute("UPDATE root SET purpose=? WHERE id=? AND kind<>'folder'",
+                         (purpose, root_id))
+
     def mark_opened(self, study_uid):
         """Record the open time; an unread study becomes 'in progress'."""
         conn = self._conn()
@@ -1135,8 +1222,9 @@ class Library:
             conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", (key, str(value)))
 
     # ── collections ───────────────────────────────────────────
-    def create_collection(self, name, home, ctype='general'):
+    def create_collection(self, name, home, ctype='general', purpose='general'):
         """Make an empty collection, a new folder below `home` -> its root id.
+        purpose: which fields its studies have (hv_collection.FIELDS).
 
         Raises FileExistsError when a folder of that name is in use, ValueError
         for a name no folder can have or a place inside another collection,
@@ -1152,13 +1240,14 @@ class Library:
         if os.path.lexists(folder) and not (os.path.isdir(folder) and not os.listdir(folder)):
             raise FileExistsError(errno.EEXIST, "folder exists")
         os.makedirs(folder, exist_ok=True)
-        digest = hvc.save_manifest(folder, hvc.new_manifest(name, ctype))
+        digest = hvc.save_manifest(folder, hvc.new_manifest(name, ctype, purpose))
         rid, _outcome, _detail = self.add_root(folder, kind=_kind_of(ctype), name=name, ctype=ctype)
+        self.set_purpose(rid, purpose)
         self._online[rid] = True
         self.set_setting(f"manifest:{rid}", digest)
         return rid
 
-    def create_anonymous(self, name, home, prefix, dates=hva.SHIFT):
+    def create_anonymous(self, name, home, prefix, dates=hva.SHIFT, purpose='general'):
         """Make a collection that only takes de-identified copies -> its root id.
         Patients become <prefix>-001, -002, ...  Raises as create_collection.
 
@@ -1174,7 +1263,7 @@ class Library:
             conn.execute("INSERT INTO anon_set(set_id, prefix, dates, secret) VALUES(?, ?, ?, ?)",
                          (set_id, prefix, dates, secrets.token_hex(32)))
         try:
-            return self.create_collection(name, home, f"anonymized:{set_id}")
+            return self.create_collection(name, home, f"anonymized:{set_id}", purpose)
         except BaseException:
             with conn:
                 conn.execute("DELETE FROM anon_set WHERE set_id=?", (set_id,))
@@ -1195,6 +1284,8 @@ class Library:
                 if conn.execute("UPDATE root SET kind=?, name=?, ctype=? WHERE id=? AND kind='folder'",
                                 (_kind_of(ctype), name, ctype, rid)).rowcount:
                     outcome, detail = 'added', 0
+        if outcome == 'added' and hvc.purpose_of(man):
+            self.set_purpose(rid, hvc.purpose_of(man))
         return rid, outcome, detail
 
     def folders_around(self, path):
@@ -1211,11 +1302,13 @@ class Library:
             raise ValueError("not a collection")
         return row[0]
 
-    def copy_plan(self, root_id, study_uid, source_id):
+    def copy_plan(self, root_id, study_uid, source_id, fields_from=None):
         """What copying a study from the folder `source_id` into a collection
         takes, or None if it has no files there: for hv_collection.copy_studies,
         or for hv_anonymize.anonymize_studies when the collection only takes
         de-identified copies (the plan then has a 'secret').
+        fields_from: the collection to take the study's fields from, for
+        de-identified copies; see _carry_fields.
 
         Raises NoLinkingKey when it does but was made in another library."""
         target, source = self._collection_path(root_id), self.root_path(source_id)
@@ -1265,13 +1358,15 @@ class Library:
             plan['dir'] = folder or hvc.study_dir_name(*info, study_uid)
         else:              # a new study's folder is named after its number: start_anonymous
             plan.update(dir=folder, source_uid=study_uid, secret=key['secret'],
-                        labels=labels, who=info)
+                        labels=labels, who=info,
+                        fields=self._fields_to_carry(root_id, study_uid, fields_from))
         return plan
 
     def copy_into(self, root_id, plans, is_cancelled=lambda: False, progress=None,
                   get_executor=None, discard_executor=None):
         """Copy studies into a collection as copy_plan laid it out -> the result
-        of hv_collection.copy_studies or hv_anonymize.anonymize_studies."""
+        of hv_collection.copy_studies or hv_anonymize.anonymize_studies, the
+        latter with that of _carry_fields as 'carried' and 'held_back'."""
         folder = self._collection_path(root_id)
 
         def run(work, items, stop):
@@ -1284,6 +1379,7 @@ class Library:
             res = hva.anonymize_studies(
                 folder, plans, lambda p: self.start_anonymous(root_id, p),
                 lambda p: self.undo_anonymous(root_id, p), run, is_cancelled, progress)
+            res['carried'], res['held_back'] = self._carry_fields(root_id, folder, plans)
         if res['left']:
             known = json.loads(self.setting(f"parts:{root_id}", '[]'))
             self.set_setting(f"parts:{root_id}", json.dumps(
@@ -1371,6 +1467,50 @@ class Library:
             with conn:
                 conn.execute("DELETE FROM anon_study WHERE new_uid=?", (plan['study_uid'],))
 
+    def _fields_to_carry(self, root_id, study_uid, source_id):
+        """What was entered for a study in the collection `source_id`, as far as
+        a collection of de-identified copies shows it: nothing goes along that
+        nobody would see there."""
+        conn = self._conn()
+        purpose = conn.execute("SELECT purpose FROM root WHERE id=?", (root_id,)).fetchone()[0]
+        fields = self._fields(conn, source_id, study_uid) or {}
+        return {f: text for f, text in fields.items()
+                if f in hvc.FIELDS.get(purpose, ()) and f != 'subject'
+                and not (f == 'reason' and fields.get('decision') != 'exclude')}
+
+    def _carry_fields(self, root_id, folder, plans):
+        """Give de-identified copies what was entered for their originals ->
+        (number of studies that got something, [(plan, field, words)] of what
+        stays behind because of words that may say who the patient is).
+
+        Once per study: a field that was emptied or rewritten in the copy must
+        not be filled again when images are added to it."""
+        plans = [p for p in plans if p['fields'] and p['dir']
+                 and os.path.isdir(os.path.join(folder, p['dir']))]
+        if not plans:
+            return 0, []
+        try:
+            entries = (hvc.load_manifest(folder)[0] or {'studies': {}})['studies']
+        except (OSError, ValueError):
+            entries = {}
+        conn = self._conn()
+        carried, held_back = 0, []
+        for plan in plans:
+            uid = plan['study_uid']
+            if (self._fields(conn, root_id, uid) is not None
+                    or hvc.fields_of(entries.get(uid, {})) is not None):
+                continue
+            found = _look_for_identity(plan)
+            if 'code' not in plan:                       # all its images were there already
+                plan['code'] = (conn.execute("SELECT code FROM anon_study WHERE new_uid=?",
+                                             (uid,)).fetchone() or ('',))[0]
+            with conn:
+                self._store_fields(conn, root_id, uid, {
+                    f: text for f, text in plan['fields'].items() if f not in found})
+            carried += len(found) < len(plan['fields'])
+            held_back += [(plan, f, found[f]) for f in hvc.FIELD_KINDS if f in found]
+        return carried, held_back
+
     def originals(self, root_id):
         """{study UID of a de-identified copy: the original's} for a collection."""
         row = self._conn().execute("SELECT ctype FROM root WHERE id=?", (root_id,)).fetchone()
@@ -1416,9 +1556,9 @@ class Library:
             hvc.set_manifest_aside(folder)
             man, digest = None, ''
         if man is None:
-            name, ctype = self._conn().execute(
-                "SELECT name, ctype FROM root WHERE id=?", (root_id,)).fetchone()
-            man = hvc.new_manifest(name, ctype or 'general')
+            name, ctype, purpose = self._conn().execute(
+                "SELECT name, ctype, purpose FROM root WHERE id=?", (root_id,)).fetchone()
+            man = hvc.new_manifest(name, ctype or 'general', purpose)
         return man, digest
 
     def sync_collection(self, root_id):
@@ -1441,8 +1581,10 @@ class Library:
                     # here must not come back at every scan.
                     self._agree(root_id, man, digest)
                 before = json.dumps(man, sort_keys=True)
-                man['name'] = conn.execute("SELECT name FROM root WHERE id=?",
-                                           (root_id,)).fetchone()[0]
+                man['name'], purpose = conn.execute(
+                    "SELECT name, purpose FROM root WHERE id=?", (root_id,)).fetchone()
+                if purpose:
+                    man['purpose'] = purpose
                 listed = dict(conn.execute(
                     "SELECT study_uid, subdir FROM study_root WHERE root_id=?", (root_id,)))
                 for uid, sub in listed.items():
@@ -1455,6 +1597,9 @@ class Library:
                         "WHERE study_uid=?", (uid,)).fetchone()
                     if user is not None:
                         hvc.user_to_entry(entry, user)
+                    fields = self._fields(conn, root_id, uid)
+                    if fields is not None:
+                        hvc.fields_to_entry(entry, fields)
                 for uid in [u for u in man['studies'] if u not in listed]:
                     sub = hvc.entry_dir(man['studies'][uid])
                     if not sub or not os.path.isdir(os.path.join(folder, sub)):
@@ -1468,9 +1613,11 @@ class Library:
     def _agree(self, root_id, man, digest):
         """Remember collection.json as it is now: the next change to it, or
         here, is told from what was the same on both sides."""
-        base = {'name': man.get('name'),
+        base = {'name': man.get('name'), 'purpose': hvc.purpose_of(man),
                 'studies': {uid: hvc.entry_to_user(e) for uid, e in man['studies'].items()
-                            if hvc.has_user_part(e)}}
+                            if hvc.has_user_part(e)},
+                'fields': {uid: hvc.fields_of(e) for uid, e in man['studies'].items()
+                           if hvc.fields_of(e) is not None}}
         conn = self._conn()
         with conn:
             conn.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", [
@@ -1480,10 +1627,17 @@ class Library:
     def _take_in(self, root_id, man):
         """Bring in what was changed in collection.json since _agree."""
         base = json.loads(self.setting(f"entries:{root_id}", '{}'))
-        known = base.get('studies', {})
+        known, known_fields = base.get('studies', {}), base.get('fields', {})
         conn = self._conn()
         with conn:
+            conn.execute("BEGIN IMMEDIATE")      # something may be typed here at this moment
             for uid, entry in man['studies'].items():
+                theirs = hvc.fields_of(entry)
+                if theirs is not None:
+                    mine = self._fields(conn, root_id, uid) or {}
+                    new = hvc.merge_fields(known_fields.get(uid), mine, theirs)
+                    if new != mine:
+                        self._store_fields(conn, root_id, uid, new)
                 if not hvc.has_user_part(entry):
                     continue
                 row = conn.execute("SELECT status, flagged, comment, tags, opened_at "
@@ -1496,6 +1650,9 @@ class Library:
             name = str(man.get('name') or '').strip()
             if name and name != base.get('name'):
                 conn.execute("UPDATE root SET name=? WHERE id=?", (name, root_id))
+            purpose = hvc.purpose_of(man)
+            if purpose and purpose != base.get('purpose'):
+                conn.execute("UPDATE root SET purpose=? WHERE id=?", (purpose, root_id))
 
     def trash_list(self, root_id, study_uid):
         """What to send to the recycle bin to take a study out of a collection:
@@ -1601,7 +1758,7 @@ class Library:
 
         Returns {'roots': ids of the folders added, 'scan': ids of every
         folder it touched (scan them), 'entries': number of studies whose
-        status/star/memo/tags came in or changed}."""
+        status/star/memo/tags or fields came in or changed}."""
         src_path = _norm_path(src_path)
         if os.path.normcase(src_path) == os.path.normcase(_norm_path(self.db_path)):
             raise ValueError("that is the library in use")
@@ -1629,10 +1786,11 @@ class Library:
             row = src.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
             readable = row is not None and str(row[0]) in _IMPORTABLE_VERSIONS
             src_home = os.path.dirname(src_path)
-            rel_col = 'rel' if 'rel' in cols else 'NULL'
-            added, scan = [], []
-            for src_id, kind, path, name, ctype, rel in src.execute(
-                    f"SELECT id, kind, path, name, ctype, {rel_col} FROM root").fetchall():
+            rel_col, purpose_col = (c if c in cols else 'NULL' for c in ('rel', 'purpose'))
+            added, scan, entries = [], [], set()
+            for src_id, kind, path, name, ctype, rel, purpose in src.execute(
+                    f"SELECT id, kind, path, name, ctype, {rel_col}, {purpose_col} "
+                    "FROM root").fetchall():
                 samples = src.execute(_SAMPLES_SQL, (src_id,)).fetchall() if readable else []
                 rid, outcome, _detail = self.add_root(
                     _moved_with(src_home, rel, path, samples), kind=kind or 'folder',
@@ -1643,13 +1801,15 @@ class Library:
                     added.append(rid)
                 if outcome == 'added' and readable:
                     self._copy_index(src, src_id, rid)
-            entries = self._merge_user_entries(src)
+                if outcome in ('added', 'exists') and (kind or 'folder') != 'folder':
+                    entries |= self._merge_fields(src, src_id, rid, purpose)
+            entries |= self._merge_user_entries(src)
             self._merge_linking(src)
         finally:
             if src is not None:
                 src.close()
             shutil.rmtree(tmp_dir, ignore_errors=True)
-        return {'roots': added, 'scan': scan, 'entries': entries}
+        return {'roots': added, 'scan': scan, 'entries': len(entries)}
 
     def _copy_index(self, src, src_root, root_id):
         """Take over what `src` knows about one folder, so its studies are
@@ -1687,6 +1847,24 @@ class Library:
         with conn:
             return self._merge_entries(conn, rows)
 
+    def _merge_fields(self, src, src_root, root_id, purpose):
+        """Bring in what was entered in the fields of one collection -> the
+        studies changed.  What is here already stays."""
+        changed = set()
+        conn = self._conn()
+        with conn:
+            conn.execute("UPDATE root SET purpose=? WHERE id=? AND purpose IS NULL",
+                         (purpose, root_id))
+            if src.execute("SELECT 1 FROM sqlite_master WHERE name='study_fields'").fetchone():
+                for uid, data in src.execute("SELECT study_uid, data FROM study_fields "
+                                             "WHERE root_id=?", (src_root,)).fetchall():
+                    mine = self._fields(conn, root_id, uid) or {}
+                    new = {**json.loads(data), **mine}
+                    if new != mine:
+                        self._store_fields(conn, root_id, uid, new)
+                        changed.add(uid)
+        return changed
+
     def _merge_linking(self, src):
         """Bring in who is who in the collections of de-identified copies."""
         conn = self._conn()
@@ -1701,10 +1879,10 @@ class Library:
 
     @staticmethod
     def _merge_entries(conn, rows):
-        """Bring in status, star, memo and tags -> number of studies changed.
+        """Bring in status, star, memo and tags -> the studies changed.
         Where both sides have an entry: the further status, a star from
         either, both tag lists, and the memo already here unless it is empty."""
-        changed = 0
+        changed = set()
         for uid, status, flagged, comment, tags, opened in rows:
             comment, tags = comment or '', tags or ''
             cur = conn.execute(
@@ -1723,7 +1901,7 @@ class Library:
             conn.execute(
                 "INSERT OR REPLACE INTO study_user(study_uid, status, flagged, comment, "
                 "tags, opened_at) VALUES(?, ?, ?, ?, ?, ?)", (uid,) + new)
-            changed += 1
+            changed.add(uid)
         return changed
 
     @classmethod
@@ -1736,7 +1914,8 @@ class Library:
 
     # ── maintenance ───────────────────────────────────────────
     def clear_index(self):
-        """Empty the cache tables; folders and user entries stay.  Rescan after."""
+        """Empty the cache tables; folders and what the user entered stay.
+        Rescan after."""
         conn = self._conn()
         with conn:
             for t in _INDEX_TABLES:
@@ -1749,7 +1928,8 @@ class Library:
         running.  DICOM files are not touched."""
         conn = self._conn()
         with conn:
-            for t in _INDEX_TABLES + ('root', 'study_user', 'anon_set', 'anon_study'):
+            for t in _INDEX_TABLES + ('root', 'study_user', 'study_fields',
+                                      'anon_set', 'anon_study'):
                 conn.execute(f"DELETE FROM {t}")
             conn.execute("DELETE FROM meta WHERE key<>'schema_version'")
         self._online.clear()

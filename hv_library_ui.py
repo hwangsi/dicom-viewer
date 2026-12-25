@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor, wait as wait_for
 from datetime import date, datetime, timedelta
 
 from PyQt6.QtCore import (
-    Qt, QObject, pyqtSignal, QAbstractTableModel, QModelIndex,
+    Qt, QObject, pyqtSignal, QAbstractTableModel, QModelIndex, QPoint, QPointF,
     QSortFilterProxyModel, QSize, QTimer, QUrl, QEvent, QRect, QRectF,
     QItemSelectionModel, QFile, QMimeData, QStandardPaths,
 )
@@ -35,6 +35,7 @@ from PyQt6.QtWidgets import (
     QListWidget, QListWidgetItem, QListView, QPlainTextEdit, QSplitter,
     QStackedWidget, QButtonGroup, QMenu, QFileDialog, QMessageBox,
     QInputDialog, QFrame, QSizePolicy, QGridLayout, QDialog, QDialogButtonBox,
+    QComboBox, QScrollArea, QStyle,
 )
 
 from hv_dicom import _thumbnail_gray8
@@ -59,6 +60,15 @@ _COLLECTIONS_DIR = 'HwangViewer Library'                  # where collections ar
  C_COUNTS, C_MEMO, C_LOC) = range(10)
 _COL_KEYS = ('', 'lib_col_patient', 'lib_col_id', 'lib_col_sexage', 'lib_col_date',
              'lib_col_mod', 'lib_col_desc', 'lib_col_counts', 'lib_col_memo', 'lib_col_loc')
+# Of the fields of a research or teaching collection, those that are columns
+# while the list shows one -> their width.
+_FIELD_COLS = {
+    'research': {'subject': 110, 'group': 110, 'timepoint': 100, 'decision': 130},
+    'teaching': {'title': 210, 'diagnosis': 170, 'level': 70, 'category': 110}}
+_COL_FIELDS = dict(enumerate((f for cols in _FIELD_COLS.values() for f in cols), len(_COL_KEYS)))
+_COL_KEYS += tuple(f'lib_f_{f}' for f in _COL_FIELDS.values())
+# Fields that say the same of many studies, and are entered for all that are selected.
+_FIELDS_FOR_MANY = {'group', 'timepoint', 'decision', 'reason', 'level', 'category'}
 _STATUS_KEYS = {STATUS_UNREAD: 'lib_st_unread', STATUS_ACTIVE: 'lib_st_active',
                 STATUS_DONE: 'lib_st_done'}
 _QUICK = (('all', 'lib_all'), ('today', 'lib_today'), ('7d', 'lib_7d'),
@@ -218,6 +228,60 @@ STRINGS = {
         'lib_an_r_colour':    "컬러 영상 (글자나 색 막대가 있을 수 있음)",
         'lib_an_r_overlay':   "픽셀 안에 그림이 겹쳐 있음",
         'lib_an_r_no_image':  "영상이 아닌 자료 (리포트, 구조 등)",
+        'lib_an_carry':       "원본 컬렉션에 적은 내용도 사본에 함께 넣습니다 (대상자 번호, 태그, 메모는 제외). 이름, 번호, 날짜가 든 칸은 옮기지 않고 목록으로 알려 드립니다.",
+        'lib_an_carried':     "적어 둔 내용도 옮겼습니다 (검사 {n}개)",
+        'lib_an_kept_title':  "옮기지 않은 내용",
+        'lib_an_kept':        "아래 {n}칸은 환자가 누구인지 알 수 있는 글자가 있어서 '{name}' 컬렉션으로 옮기지 않았습니다. 필요하면 그 부분을 빼고 사본에 직접 적어 주세요. 원본 컬렉션의 내용은 그대로 있습니다.",
+        'lib_an_kept_head':   "번호|검사|칸|걸린 글자",
+        'lib_an_kept_unread': "(원본 파일을 읽지 못해 확인하지 못함)",
+        'lib_an_look_text':   "사본을 건네기 전에 옮긴 내용도 한 번 읽어 보세요. 별명이나 직업, 영상 정보와 다르게 적은 이름은 프로그램이 알아보지 못합니다.",
+        'lib_cl_purpose':    "용도",
+        'lib_pp_general':    "일반",
+        'lib_pp_research':   "연구",
+        'lib_pp_teaching':   "교육",
+        'lib_pp_general_about':"검사마다 상태, 태그, 메모를 적습니다. 용도는 나중에 바꿀 수 있습니다.",
+        'lib_pp_research_about':"검사마다 대상자 번호, 군, 시점, 포함 여부와 제외 사유도 적습니다. 용도는 나중에 바꿀 수 있습니다.",
+        'lib_pp_teaching_about':"검사마다 제목, 병력, 소견, 진단, 감별진단, 토의, 난이도, 분과도 적습니다. 용도는 나중에 바꿀 수 있습니다.",
+        'lib_f_head_research':"연구 정보",
+        'lib_f_head_teaching':"증례 정보",
+        'lib_f_subject':     "대상자 번호",
+        'lib_f_group':       "군",
+        'lib_f_timepoint':   "시점",
+        'lib_f_decision':    "포함 여부",
+        'lib_f_reason':      "제외 사유",
+        'lib_f_title':       "제목",
+        'lib_f_history':     "병력",
+        'lib_f_findings':    "소견",
+        'lib_f_diagnosis':   "진단",
+        'lib_f_differential':"감별진단",
+        'lib_f_discussion':  "토의",
+        'lib_f_level':       "난이도",
+        'lib_f_category':    "분과",
+        'lib_fp_subject':    "예: S-001",
+        'lib_fp_group':      "예: 치료군",
+        'lib_fp_timepoint':  "예: 치료 전, 3개월",
+        'lib_fp_reason':     "예: 움직임 인공물",
+        'lib_fp_title':      "예: 우연히 발견된 간 종괴",
+        'lib_v_include':     "포함",
+        'lib_v_exclude':     "제외",
+        'lib_v_primary':     "초급",
+        'lib_v_intermediate':"중급",
+        'lib_v_advanced':    "고급",
+        'lib_v_neuro':       "신경·두경부",
+        'lib_v_chest':       "흉부",
+        'lib_v_cardiovascular':"심장혈관",
+        'lib_v_breast':      "유방",
+        'lib_v_gastrointestinal':"소화기",
+        'lib_v_genitourinary':"비뇨생식기",
+        'lib_v_musculoskeletal':"근골격",
+        'lib_v_pediatric':   "소아",
+        'lib_v_interventional':"인터벤션",
+        'lib_v_ultrasound':  "초음파",
+        'lib_v_nuclear':     "핵의학",
+        'lib_v_other':       "기타",
+        'lib_f_mixed':       "(서로 다름)",
+        'lib_f_private':     "여기에 적은 내용과 태그, 메모는 컬렉션 폴더에 저장되어 사본과 함께 전달됩니다. 환자 이름이나 등록번호를 적지 마세요.",
+        'lib_cl_unwritten':  "검사 {n}개에 적은 내용을 아직 컬렉션 폴더에 저장하지 못했습니다. 드라이브가 연결되지 않았거나 쓸 수 없는 상태입니다. 지금 진행하면 그 내용은 사라집니다.",
     },
     'en': {
         'lib_quick':          "Quick views",
@@ -368,6 +432,60 @@ STRINGS = {
         'lib_an_r_colour':    "Colour image (may have text or a colour bar)",
         'lib_an_r_overlay':   "Has graphics hidden in the pixels",
         'lib_an_r_no_image':  "Not an image (report, structures, …)",
+        'lib_an_carry':       "What was entered in the original collection goes into the copies too, except subject numbers, tags and memos. Fields with a name, a number or a date in them stay behind and are listed.",
+        'lib_an_carried':     "with what was entered for {n} of the studies",
+        'lib_an_kept_title':  "Text not carried over",
+        'lib_an_kept':        "{n} field(s) did not go into '{name}' because something in them may tell who the patient is. Enter them in the copy without it if you need them. The original collection still has them.",
+        'lib_an_kept_head':   "Number|Study|Field|Found",
+        'lib_an_kept_unread': "(could not be checked: the original files cannot be read)",
+        'lib_an_look_text':   "Read the texts that were carried over, too, before you pass the copies on. The program does not recognise nicknames, occupations, or a name spelled differently from the one in the images.",
+        'lib_cl_purpose':    "Purpose",
+        'lib_pp_general':    "General",
+        'lib_pp_research':   "Research",
+        'lib_pp_teaching':   "Teaching",
+        'lib_pp_general_about':"Status, tags and a memo for each study. The purpose can be changed later.",
+        'lib_pp_research_about':"Also a subject number, group, timepoint, and whether it is included or why not, for each study. The purpose can be changed later.",
+        'lib_pp_teaching_about':"Also a title, history, findings, diagnosis, differential, discussion, level and category for each study. The purpose can be changed later.",
+        'lib_f_head_research':"Research",
+        'lib_f_head_teaching':"Case",
+        'lib_f_subject':     "Subject no.",
+        'lib_f_group':       "Group",
+        'lib_f_timepoint':   "Timepoint",
+        'lib_f_decision':    "Inclusion",
+        'lib_f_reason':      "Reason",
+        'lib_f_title':       "Title",
+        'lib_f_history':     "History",
+        'lib_f_findings':    "Findings",
+        'lib_f_diagnosis':   "Diagnosis",
+        'lib_f_differential':"Differential",
+        'lib_f_discussion':  "Discussion",
+        'lib_f_level':       "Level",
+        'lib_f_category':    "Category",
+        'lib_fp_subject':    "e.g. S-001",
+        'lib_fp_group':      "e.g. Treatment",
+        'lib_fp_timepoint':  "e.g. Baseline, 3 months",
+        'lib_fp_reason':     "e.g. Motion artifact",
+        'lib_fp_title':      "e.g. Incidental liver mass",
+        'lib_v_include':     "Included",
+        'lib_v_exclude':     "Excluded",
+        'lib_v_primary':     "Basic",
+        'lib_v_intermediate':"Intermediate",
+        'lib_v_advanced':    "Advanced",
+        'lib_v_neuro':       "Neuro, head and neck",
+        'lib_v_chest':       "Chest",
+        'lib_v_cardiovascular':"Cardiovascular",
+        'lib_v_breast':      "Breast",
+        'lib_v_gastrointestinal':"Gastrointestinal",
+        'lib_v_genitourinary':"Genitourinary",
+        'lib_v_musculoskeletal':"Musculoskeletal",
+        'lib_v_pediatric':   "Pediatric",
+        'lib_v_interventional':"Interventional",
+        'lib_v_ultrasound':  "Ultrasound",
+        'lib_v_nuclear':     "Nuclear medicine",
+        'lib_v_other':       "Other",
+        'lib_f_mixed':       "(different)",
+        'lib_f_private':     "What is entered here, and the tags and memo, is stored in the collection's folder and goes along with the copies. Do not enter patient names or IDs.",
+        'lib_cl_unwritten':  "What was entered for {n} of its studies has not been saved in the collection's folder: the drive is not connected, or cannot be written to. If you go on now, it is lost.",
     },
     'es': {
         'lib_quick':          "Vistas rápidas",
@@ -518,6 +636,60 @@ STRINGS = {
         'lib_an_r_colour':    "Imagen en color (puede tener texto o barra de color)",
         'lib_an_r_overlay':   "Tiene gráficos ocultos en los píxeles",
         'lib_an_r_no_image':  "No es una imagen (informe, estructuras…)",
+        'lib_an_carry':       "Lo escrito en la colección original también pasa a las copias, salvo números de sujeto, etiquetas y notas. Los campos con un nombre, un número o una fecha no se pasan y se muestran en una lista.",
+        'lib_an_carried':     "con lo escrito en {n} de los estudios",
+        'lib_an_kept_title':  "Texto no trasladado",
+        'lib_an_kept':        "{n} campo(s) no pasaron a '{name}' porque algo en ellos puede revelar quién es el paciente. Si los necesita, escríbalos en la copia sin ese dato. La colección original los conserva.",
+        'lib_an_kept_head':   "Número|Estudio|Campo|Encontrado",
+        'lib_an_kept_unread': "(no se pudo comprobar: no se pueden leer los archivos originales)",
+        'lib_an_look_text':   "Lea también los textos trasladados antes de entregar las copias. El programa no reconoce apodos, profesiones ni un nombre escrito de forma distinta a la de las imágenes.",
+        'lib_cl_purpose':    "Uso",
+        'lib_pp_general':    "General",
+        'lib_pp_research':   "Investigación",
+        'lib_pp_teaching':   "Docencia",
+        'lib_pp_general_about':"Estado, etiquetas y nota de cada estudio. El uso se puede cambiar después.",
+        'lib_pp_research_about':"Además, para cada estudio: número de sujeto, grupo, momento, y si se incluye o por qué se excluye. El uso se puede cambiar después.",
+        'lib_pp_teaching_about':"Además, para cada estudio: título, historia, hallazgos, diagnóstico, diferencial, discusión, nivel y categoría. El uso se puede cambiar después.",
+        'lib_f_head_research':"Investigación",
+        'lib_f_head_teaching':"Caso",
+        'lib_f_subject':     "N.º sujeto",
+        'lib_f_group':       "Grupo",
+        'lib_f_timepoint':   "Momento",
+        'lib_f_decision':    "Inclusión",
+        'lib_f_reason':      "Motivo",
+        'lib_f_title':       "Título",
+        'lib_f_history':     "Historia",
+        'lib_f_findings':    "Hallazgos",
+        'lib_f_diagnosis':   "Diagnóstico",
+        'lib_f_differential':"Diferencial",
+        'lib_f_discussion':  "Discusión",
+        'lib_f_level':       "Nivel",
+        'lib_f_category':    "Categoría",
+        'lib_fp_subject':    "p. ej. S-001",
+        'lib_fp_group':      "p. ej. Tratamiento",
+        'lib_fp_timepoint':  "p. ej. Basal, 3 meses",
+        'lib_fp_reason':     "p. ej. Artefacto de movimiento",
+        'lib_fp_title':      "p. ej. Masa hepática incidental",
+        'lib_v_include':     "Incluido",
+        'lib_v_exclude':     "Excluido",
+        'lib_v_primary':     "Básico",
+        'lib_v_intermediate':"Medio",
+        'lib_v_advanced':    "Avanzado",
+        'lib_v_neuro':       "Neuro, cabeza y cuello",
+        'lib_v_chest':       "Tórax",
+        'lib_v_cardiovascular':"Cardiovascular",
+        'lib_v_breast':      "Mama",
+        'lib_v_gastrointestinal':"Gastrointestinal",
+        'lib_v_genitourinary':"Genitourinario",
+        'lib_v_musculoskeletal':"Musculoesquelético",
+        'lib_v_pediatric':   "Pediatría",
+        'lib_v_interventional':"Intervencionismo",
+        'lib_v_ultrasound':  "Ecografía",
+        'lib_v_nuclear':     "Medicina nuclear",
+        'lib_v_other':       "Otro",
+        'lib_f_mixed':       "(distintos)",
+        'lib_f_private':     "Lo que escriba aquí, las etiquetas y la nota se guardan en la carpeta de la colección y se entregan con las copias. No escriba nombres ni ID de pacientes.",
+        'lib_cl_unwritten':  "Lo escrito en {n} de sus estudios aún no se ha guardado en la carpeta de la colección: la unidad no está conectada o no admite escritura. Si continúa ahora, se perderá.",
     },
     'ja': {
         'lib_quick':          "クイック表示",
@@ -668,6 +840,60 @@ STRINGS = {
         'lib_an_r_colour':    "カラー画像（文字やカラーバーの可能性）",
         'lib_an_r_overlay':   "画素の中に図形が重ねられている",
         'lib_an_r_no_image':  "画像ではないデータ（レポート、構造など）",
+        'lib_an_carry':       "元のコレクションに入力した内容もコピーに入れます（対象者番号、タグ、メモは除く）。氏名、番号、日付を含む欄は移さず、一覧でお知らせします。",
+        'lib_an_carried':     "入力した内容も移しました（検査 {n} 件）",
+        'lib_an_kept_title':  "移さなかった内容",
+        'lib_an_kept':        "次の {n} 欄は、患者が誰かわかる文字が含まれているため「{name}」に移しませんでした。必要な場合は、その部分を除いてコピーに直接入力してください。元のコレクションの内容はそのまま残っています。",
+        'lib_an_kept_head':   "番号|検査|欄|見つかった文字",
+        'lib_an_kept_unread': "（元のファイルを読み取れず、確認できませんでした）",
+        'lib_an_look_text':   "コピーを渡す前に、移した内容も一度読んでください。あだ名や職業、画像の情報と違う表記の氏名は、プログラムでは見分けられません。",
+        'lib_cl_purpose':    "用途",
+        'lib_pp_general':    "一般",
+        'lib_pp_research':   "研究",
+        'lib_pp_teaching':   "教育",
+        'lib_pp_general_about':"検査ごとに状態、タグ、メモを入力します。用途は後で変更できます。",
+        'lib_pp_research_about':"検査ごとに対象者番号、群、時点、組み入れの可否と除外理由も入力します。用途は後で変更できます。",
+        'lib_pp_teaching_about':"検査ごとにタイトル、病歴、所見、診断、鑑別診断、考察、難易度、分野も入力します。用途は後で変更できます。",
+        'lib_f_head_research':"研究情報",
+        'lib_f_head_teaching':"症例情報",
+        'lib_f_subject':     "対象者番号",
+        'lib_f_group':       "群",
+        'lib_f_timepoint':   "時点",
+        'lib_f_decision':    "組み入れ",
+        'lib_f_reason':      "除外理由",
+        'lib_f_title':       "タイトル",
+        'lib_f_history':     "病歴",
+        'lib_f_findings':    "所見",
+        'lib_f_diagnosis':   "診断",
+        'lib_f_differential':"鑑別診断",
+        'lib_f_discussion':  "考察",
+        'lib_f_level':       "難易度",
+        'lib_f_category':    "分野",
+        'lib_fp_subject':    "例: S-001",
+        'lib_fp_group':      "例: 治療群",
+        'lib_fp_timepoint':  "例: 治療前、3か月",
+        'lib_fp_reason':     "例: 体動アーチファクト",
+        'lib_fp_title':      "例: 偶然見つかった肝腫瘤",
+        'lib_v_include':     "組み入れ",
+        'lib_v_exclude':     "除外",
+        'lib_v_primary':     "初級",
+        'lib_v_intermediate':"中級",
+        'lib_v_advanced':    "上級",
+        'lib_v_neuro':       "神経・頭頸部",
+        'lib_v_chest':       "胸部",
+        'lib_v_cardiovascular':"心血管",
+        'lib_v_breast':      "乳腺",
+        'lib_v_gastrointestinal':"消化器",
+        'lib_v_genitourinary':"泌尿生殖器",
+        'lib_v_musculoskeletal':"骨軟部",
+        'lib_v_pediatric':   "小児",
+        'lib_v_interventional':"IVR",
+        'lib_v_ultrasound':  "超音波",
+        'lib_v_nuclear':     "核医学",
+        'lib_v_other':       "その他",
+        'lib_f_mixed':       "(異なる値)",
+        'lib_f_private':     "ここに入力した内容とタグ、メモはコレクションのフォルダに保存され、コピーと一緒に渡されます。患者の氏名やIDは書かないでください。",
+        'lib_cl_unwritten':  "検査{n}件に入力した内容が、まだコレクションのフォルダに保存されていません。ドライブが接続されていないか、書き込めない状態です。このまま続けると、その内容は失われます。",
     },
     'zh': {
         'lib_quick':          "快速查看",
@@ -818,6 +1044,60 @@ STRINGS = {
         'lib_an_r_colour':    "彩色图像（可能有文字或色条）",
         'lib_an_r_overlay':   "像素中叠加了图形",
         'lib_an_r_no_image':  "不是图像（报告、结构等）",
+        'lib_an_carry':       "在原合集中填写的内容也会放入副本（受试者编号、标签和备注除外）。含有姓名、号码或日期的栏目不会移入，并会列出清单。",
+        'lib_an_carried':     "填写的内容也已移入（{n} 个检查）",
+        'lib_an_kept_title':  "未移入的内容",
+        'lib_an_kept':        "以下 {n} 个栏目含有可识别患者身份的文字，因此未移入“{name}”。如有需要，请去掉该部分后直接填写到副本中。原合集中的内容保持不变。",
+        'lib_an_kept_head':   "编号|检查|栏目|发现的文字",
+        'lib_an_kept_unread': "（无法读取原文件，未能检查）",
+        'lib_an_look_text':   "交出副本之前，也请阅读一遍移入的内容。程序无法识别绰号、职业，或与图像信息写法不同的姓名。",
+        'lib_cl_purpose':    "用途",
+        'lib_pp_general':    "一般",
+        'lib_pp_research':   "研究",
+        'lib_pp_teaching':   "教学",
+        'lib_pp_general_about':"为每个检查填写状态、标签和备注。用途以后可以更改。",
+        'lib_pp_research_about':"还可为每个检查填写受试者编号、组别、时间点、是否纳入及排除原因。用途以后可以更改。",
+        'lib_pp_teaching_about':"还可为每个检查填写标题、病史、所见、诊断、鉴别诊断、讨论、难度和专业。用途以后可以更改。",
+        'lib_f_head_research':"研究信息",
+        'lib_f_head_teaching':"病例信息",
+        'lib_f_subject':     "受试者编号",
+        'lib_f_group':       "组别",
+        'lib_f_timepoint':   "时间点",
+        'lib_f_decision':    "是否纳入",
+        'lib_f_reason':      "排除原因",
+        'lib_f_title':       "标题",
+        'lib_f_history':     "病史",
+        'lib_f_findings':    "所见",
+        'lib_f_diagnosis':   "诊断",
+        'lib_f_differential':"鉴别诊断",
+        'lib_f_discussion':  "讨论",
+        'lib_f_level':       "难度",
+        'lib_f_category':    "专业",
+        'lib_fp_subject':    "例如 S-001",
+        'lib_fp_group':      "例如 治疗组",
+        'lib_fp_timepoint':  "例如 治疗前、3 个月",
+        'lib_fp_reason':     "例如 运动伪影",
+        'lib_fp_title':      "例如 偶然发现的肝脏肿块",
+        'lib_v_include':     "纳入",
+        'lib_v_exclude':     "排除",
+        'lib_v_primary':     "初级",
+        'lib_v_intermediate':"中级",
+        'lib_v_advanced':    "高级",
+        'lib_v_neuro':       "神经、头颈",
+        'lib_v_chest':       "胸部",
+        'lib_v_cardiovascular':"心血管",
+        'lib_v_breast':      "乳腺",
+        'lib_v_gastrointestinal':"消化",
+        'lib_v_genitourinary':"泌尿生殖",
+        'lib_v_musculoskeletal':"骨肌",
+        'lib_v_pediatric':   "儿科",
+        'lib_v_interventional':"介入",
+        'lib_v_ultrasound':  "超声",
+        'lib_v_nuclear':     "核医学",
+        'lib_v_other':       "其他",
+        'lib_f_mixed':       "（不相同）",
+        'lib_f_private':     "这里填写的内容以及标签、备注保存在合集文件夹中，会随副本一起交出。请勿填写患者姓名或 ID。",
+        'lib_cl_unwritten':  "有 {n} 个检查中填写的内容尚未保存到合集文件夹：驱动器未连接或无法写入。现在继续的话，这些内容将会丢失。",
     },
 }
 
@@ -862,6 +1142,16 @@ _STYLE = """
 #LibraryPage QLabel#title { color:#f0f0f0; font-size:17px; font-weight:600; }
 #LibraryPage QLabel#bigdim { color:#7a7a7a; font-size:17px; }
 #LibraryPage QFrame#pane { background:#111; border:1px solid #2a2a2a; border-radius:5px; }
+#LibraryPage QScrollArea, #LibraryPage QWidget#fields { background:transparent; border:none; }
+#LibraryPage QComboBox {
+    background:#111; border:1px solid #2a2a2a; border-radius:5px; padding:6px 9px;
+}
+#LibraryPage QComboBox:focus { border-color:#4c9be8; }
+#LibraryPage QComboBox QAbstractItemView {
+    background:#1a1a1a; border:1px solid #333; selection-background-color:#004a8f;
+}
+#LibraryPage QLineEdit:disabled, #LibraryPage QPlainTextEdit:disabled,
+#LibraryPage QComboBox:disabled { background:#161616; color:#5a5a5a; }
 #LibraryPage QSplitter::handle { background:transparent; height:8px; }
 """
 
@@ -927,6 +1217,18 @@ def _fmt_bytes(n):
             return f"{n:.0f} {unit}"
         n /= 1024
     return f"{n:.1f} GB"
+
+
+def _field_text(tr, fields, field):
+    """What was entered in a field, as it is shown: choices in the user's
+    language, and with 'excluded' the reason."""
+    text = fields.get(field, '')
+    kind = hvc.FIELD_KINDS.get(field)
+    if isinstance(kind, tuple) and text in kind:
+        if text == 'exclude' and fields.get('reason'):
+            return f"{tr('lib_v_exclude')}: {fields['reason']}"
+        return tr(f'lib_v_{text}')
+    return text
 
 
 def _to_recycle_bin(path):
@@ -1172,6 +1474,7 @@ class _StudyModel(QAbstractTableModel):
         super().__init__(parent)
         self._tr = tr
         self.rows = []
+        self.collection = None         # the one whose fields are in the columns for them
         self._index = {}
         self._pix = _status_pixmaps()
         self._bold = QFont()
@@ -1225,6 +1528,11 @@ class _StudyModel(QAbstractTableModel):
             return None
         r = self.rows[index.row()]
         c = index.column()
+        if c in _COL_FIELDS:
+            if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+                return self._field(r, c) or None
+            if role == Qt.ItemDataRole.ForegroundRole and r['online']:
+                return None
         if role == Qt.ItemDataRole.DisplayRole:
             return (None, r['patient_name'] or '—', r['patient_id'], r['sexage'],
                     r['date_fmt'], r['mod_text'], r['description'], r['counts'],
@@ -1259,8 +1567,17 @@ class _StudyModel(QAbstractTableModel):
                 return r['description'] or None
         return None
 
+    def _field(self, r, c):
+        return _field_text(self._tr, r['fields'].get(self.collection, {}), _COL_FIELDS[c])
+
     def sort_key(self, i, c):
         r = self.rows[i]
+        if c in _COL_FIELDS:
+            kind, text = hvc.FIELD_KINDS[_COL_FIELDS[c]], self._field(r, c)
+            if isinstance(kind, tuple):          # basic, intermediate, advanced; not A to Z
+                word = r['fields'].get(self.collection, {}).get(_COL_FIELDS[c])
+                return [(kind.index(word) if word in kind else -1, 0, text.casefold())]
+            return _natural_key(text)            # S-2 before S-10
         if c == C_STATUS:
             return (r['status'], not r['flagged'])
         if c == C_PATIENT:
@@ -1390,15 +1707,246 @@ class _SourceTree(QTreeWidget):
         super().drawRow(painter, option, index)
 
 
-class _NewCollectionDialog(QDialog):
-    """Name and place of a new collection, and whether its copies are
-    de-identified.  create(name, home, None or (prefix, what happens to dates))
-    -> '' or what is wrong, in which case the dialog stays open.
-    lost: the place used last time, when `home` stands in for it."""
+def _arrow_icon():
+    pm = QPixmap(32, 32)
+    pm.setDevicePixelRatio(2.0)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(QPen(QColor('#9a9a9a'), 1.6))
+    p.drawPolyline([QPointF(4, 6), QPointF(8, 10), QPointF(12, 6)])
+    p.end()
+    return QIcon(pm)
 
-    def __init__(self, tr, home, create, parent=None, name='', anonymous=False, lost=''):
+
+class _Combo(QComboBox):
+    """Scrolling the form with the mouse over it does not change what is chosen."""
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class _FieldsForm(QFrame):
+    """The fields of the selected study in a research or teaching collection.
+    With several studies selected, those that make sense for all of them.
+
+    fill() shows what is stored; changes() is what the user changed since, until
+    stored() says that it has been."""
+    edited = pyqtSignal(bool)        # True: chosen, not typed, so it can be stored at once
+
+    def __init__(self, tr, chip, parent=None):
         super().__init__(parent)
-        self._tr, self._create = tr, create
+        self.setObjectName('pane')
+        self._tr = tr
+        self._purpose, self._no_subject, self._many = '', False, False
+        self._changed = set()
+        self._filling = False
+        self._used = {}                          # field -> [button in it, words to offer]
+        self.head = QLabel()
+        self.head.setObjectName('section')
+        self.hint = QLabel()
+        self.hint.setObjectName('dim')
+        self.hint.setWordWrap(True)
+        body = QWidget()
+        body.setObjectName('fields')
+        grid = QGridLayout(body)
+        grid.setContentsMargins(0, 0, 6, 0)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
+        grid.setColumnStretch(1, 1)
+        self.labels, self.editors, self._chips = {}, {}, {}
+        for n, (field, kind) in enumerate(hvc.FIELD_KINDS.items()):
+            label = self.labels[field] = QLabel()
+            label.setObjectName('section')
+            changed = lambda *_x, f=field: self._on_change(f)
+            if kind == hvc.LINE:
+                w = QLineEdit()
+                w.textChanged.connect(changed)
+                if field in _FIELDS_FOR_MANY:
+                    # The same words again: a list to choose from.  Not one that
+                    # comes up while typing, which gets in the way of an input
+                    # method that is composing a syllable.
+                    act = w.addAction(_arrow_icon(), QLineEdit.ActionPosition.TrailingPosition)
+                    act.triggered.connect(lambda _on, f=field: self._offer(f))
+                    self._used[field] = [act, []]
+            elif kind == hvc.TEXT:
+                w = QPlainTextEdit()
+                w.setTabChangesFocus(True)
+                w.setMinimumHeight(64)
+                w.textChanged.connect(changed)
+                grid.setRowStretch(n, 1)
+            elif len(kind) <= 3:
+                w = QWidget()
+                w.setObjectName('fields')
+                row = QHBoxLayout(w)
+                row.setContentsMargins(0, 0, 0, 0)
+                row.setSpacing(6)
+                self._chips[field] = {}
+                for word in kind:
+                    b = self._chips[field][word] = chip()
+                    b.clicked.connect(lambda on, f=field, x=word: self._on_chip(f, x, on))
+                    row.addWidget(b)
+                row.addStretch(1)
+            else:
+                w = _Combo()
+                w.addItem('—', '')
+                for word in kind:
+                    w.addItem('', word)
+                w.activated.connect(changed)
+            self.editors[field] = w
+            top = Qt.AlignmentFlag.AlignTop if kind == hvc.TEXT else Qt.AlignmentFlag(0)
+            grid.addWidget(label, n, 0, top)
+            grid.addWidget(w, n, 1)
+        grid.setRowStretch(len(self.editors), 0)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 10, 6, 12)
+        outer.setSpacing(8)
+        outer.addWidget(self.head)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
+        outer.addWidget(self.hint)
+        self._spare = (grid, len(self.editors))
+
+    def hasHeightForWidth(self):
+        return False         # it scrolls; with the wrapped hint it would claim room for all of it
+
+    def retranslate(self):
+        tr = self._tr
+        for field, label in self.labels.items():
+            label.setText(tr(f'lib_f_{field}'))
+        for field, chips in self._chips.items():
+            for word, b in chips.items():
+                b.setText(tr(f'lib_v_{word}'))
+        combo = self.editors['category']
+        for i in range(1, combo.count()):
+            combo.setItemText(i, tr(f'lib_v_{combo.itemData(i)}'))
+        self.hint.setText(tr('lib_f_private'))
+        if self._purpose:
+            self.head.setText(tr(f'lib_f_head_{self._purpose}'))
+
+    def set_up(self, purpose, anonymous):
+        """Show the fields of this purpose -> how wide the form has to be.
+        De-identified copies have a number for their patient already."""
+        self._purpose, self._no_subject = purpose, anonymous
+        self.head.setText(self._tr(f'lib_f_head_{purpose}'))
+        self.hint.setVisible(anonymous)
+        for field in self.editors:
+            self._show(field, field in hvc.FIELDS[purpose])
+        grid, last = self._spare             # where nothing grows, the space goes below
+        grid.setRowStretch(last, 0 if hvc.TEXT in hvc.FIELDS[purpose].values() else 1)
+        grid.activate()
+        edge = self.layout().contentsMargins()
+        return (grid.parentWidget().minimumSizeHint().width() + edge.left() + edge.right()
+                + self.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent) + 8)     # borders
+
+    def _show(self, field, on):
+        if field == 'subject':
+            on = on and not self._no_subject
+        elif field == 'reason':
+            on = on and self._chips['decision']['exclude'].isChecked()
+        self.labels[field].setVisible(on)
+        self.editors[field].setVisible(on)
+
+    def set_used(self, words):
+        """{field: what was entered in it for the studies of the collection}"""
+        for field, used in self._used.items():
+            used[1] = words[field]
+            used[0].setVisible(bool(words[field]))
+
+    def _offer(self, field):
+        menu, w = QMenu(self), self.editors[field]
+        for word in self._used[field][1]:
+            menu.addAction(word.replace('&', '&&')).setData(word)
+        chosen = menu.exec(w.mapToGlobal(QPoint(0, w.height())))
+        if chosen is not None:
+            w.setText(chosen.data())
+
+    # ── contents ──────────────────────────────────────────────
+    def fill(self, studies, keep_edited=False):
+        """Show the fields of these studies, [{field: text}].  keep_edited: they
+        are the ones shown already, so leave alone what is being typed."""
+        self._many = len(studies) > 1
+        if not keep_edited:
+            self._changed.clear()
+        self._filling = True
+        try:
+            for field, w in self.editors.items():
+                on = bool(studies) and (not self._many or field in _FIELDS_FOR_MANY)
+                w.setEnabled(on)
+                self.labels[field].setEnabled(on)
+                if keep_edited and (field in self._changed or w.hasFocus()):
+                    continue
+                values = {s.get(field, '') for s in studies} if on else {''}
+                self._set(field, values.pop() if len(values) == 1 else None)
+        finally:
+            self._filling = False
+        self._show('reason', 'reason' in hvc.FIELDS.get(self._purpose, ()))
+
+    def _set(self, field, text):
+        """text None: not the same for all of the studies."""
+        w, hint = self.editors[field], ''
+        if text is None:
+            text, hint = '', self._tr('lib_f_mixed')
+        if field in self._chips:
+            for word, b in self._chips[field].items():
+                b.setChecked(word == text)
+        elif isinstance(w, QComboBox):
+            i = w.findData(text)
+            w.setPlaceholderText(hint or text)       # a word this version does not know
+            w.setCurrentIndex(-1 if hint else i)
+        elif isinstance(w, QPlainTextEdit):
+            if w.toPlainText() != text:
+                w.setPlainText(text)
+        else:
+            example = f'lib_fp_{field}'
+            w.setPlaceholderText(hint or (self._tr(example) if example in STRINGS['en'] else ''))
+            if w.text() != text:
+                w.setText(text)
+                w.setCursorPosition(0)
+
+    def _get(self, field):
+        w = self.editors[field]
+        if field in self._chips:
+            return next((x for x, b in self._chips[field].items() if b.isChecked()), '')
+        if isinstance(w, QComboBox):
+            return w.currentData() or ''
+        return (w.toPlainText() if isinstance(w, QPlainTextEdit) else w.text()).strip()
+
+    def changes(self):
+        return {field: self._get(field) for field in self._changed}
+
+    def stored(self):
+        self._changed.clear()
+
+    def _on_change(self, field):
+        if not self._filling:
+            self._changed.add(field)
+            self.edited.emit(isinstance(hvc.FIELD_KINDS[field], tuple))
+
+    def _on_chip(self, field, word, on):
+        for other, b in self._chips[field].items():      # one at most: a click takes it back
+            b.setChecked(on and other == word)
+        if field == 'decision':
+            self._show('reason', True)
+        self._on_change(field)
+
+
+class _NewCollectionDialog(QDialog):
+    """Name, place and purpose of a new collection, and whether its copies are
+    de-identified.  create(name, home, None or (prefix, what happens to dates),
+    purpose) -> '' or what is wrong, in which case the dialog stays open.
+    lost: the place used last time, when `home` stands in for it.
+    entered: the purposes for which the studies to be copied have something in
+    their fields that would go along."""
+
+    def __init__(self, tr, home, create, parent=None, name='', anonymous=False, lost='',
+                 purpose='general', entered=()):
+        super().__init__(parent)
+        self._tr, self._create, self._entered = tr, create, entered
         self.home = home
         self._stand_in = (home, lost)
         self.setWindowTitle(tr('lib_cl_title'))
@@ -1420,9 +1968,17 @@ class _NewCollectionDialog(QDialog):
         grid.addWidget(self.where, 1, 1)
         grid.addWidget(change, 1, 2)
 
-        plain, self.anonymous = self._choice(grid, 2, tr('lib_an_plain'), tr('lib_an_make'))
+        self.purposes = dict(zip(hvc.PURPOSES, self._choice(
+            grid, 2, *(tr(f'lib_pp_{p}') for p in hvc.PURPOSES))))
+        self.purposes[purpose if purpose in self.purposes else 'general'].setChecked(True)
+        grid.addWidget(QLabel(tr('lib_cl_purpose')), 2, 0)
+        self.about_purpose = QLabel()
+        self.about_purpose.setObjectName('dim')
+        self.about_purpose.setWordWrap(True)
+        grid.addWidget(self.about_purpose, 3, 1, 1, 2)
+        plain, self.anonymous = self._choice(grid, 4, tr('lib_an_plain'), tr('lib_an_make'))
         (self.anonymous if anonymous else plain).setChecked(True)
-        grid.addWidget(QLabel(tr('lib_an_copies')), 2, 0)
+        grid.addWidget(QLabel(tr('lib_an_copies')), 4, 0)
         self.prefix = QLineEdit()
         self.prefix.setMaxLength(12)
         self.prefix.setFixedWidth(130)
@@ -1433,27 +1989,27 @@ class _NewCollectionDialog(QDialog):
         numbers.setSpacing(10)
         numbers.addWidget(self.prefix)
         numbers.addWidget(self.example, 1)
-        grid.addLayout(numbers, 3, 1, 1, 2)
-        shift, self.no_dates = self._choice(grid, 4, tr('lib_an_shift'), tr('lib_an_remove'))
+        grid.addLayout(numbers, 5, 1, 1, 2)
+        shift, self.no_dates = self._choice(grid, 6, tr('lib_an_shift'), tr('lib_an_remove'))
         shift.setChecked(True)
         self.about_dates = QLabel()
         self.about_dates.setObjectName('dim')
         self.about_dates.setWordWrap(True)
-        grid.addWidget(self.about_dates, 5, 1, 1, 2)
+        grid.addWidget(self.about_dates, 7, 1, 1, 2)
         labels = [QLabel(tr('lib_an_prefix')), QLabel(tr('lib_an_dates'))]
-        grid.addWidget(labels[0], 3, 0)
-        grid.addWidget(labels[1], 4, 0)
+        grid.addWidget(labels[0], 5, 0)
+        grid.addWidget(labels[1], 6, 0)
         self._only_anonymous = labels + [self.prefix, self.example, shift, self.no_dates,
                                          self.about_dates]
 
         self.about = QLabel()
         self.about.setObjectName('dim')
         self.about.setWordWrap(True)
-        grid.addWidget(self.about, 6, 0, 1, 3)
+        grid.addWidget(self.about, 8, 0, 1, 3)
         self.problem = QLabel()
         self.problem.setWordWrap(True)
         self.problem.setStyleSheet("color:#e8a23c;")
-        grid.addWidget(self.problem, 7, 0, 1, 3)
+        grid.addWidget(self.problem, 9, 0, 1, 3)
         row = QHBoxLayout()
         row.setSpacing(8)
         row.addStretch(1)
@@ -1466,12 +2022,14 @@ class _NewCollectionDialog(QDialog):
         self.ok.clicked.connect(self.accept)
         row.addWidget(cancel)
         row.addWidget(self.ok)
-        grid.addLayout(row, 8, 0, 1, 3)
+        grid.addLayout(row, 10, 0, 1, 3)
         grid.setColumnStretch(1, 1)
         self.name.textChanged.connect(self._check)
         self.prefix.textEdited.connect(self._on_prefix)
         self.anonymous.toggled.connect(self._check)
         self.no_dates.toggled.connect(self._check)
+        for b in self.purposes.values():
+            b.toggled.connect(self._check)
         self._check()
 
     def _choice(self, grid, line, *texts):
@@ -1500,7 +2058,9 @@ class _NewCollectionDialog(QDialog):
         anonymous = self.anonymous.isChecked()
         for w in self._only_anonymous:
             w.setVisible(anonymous)
-        self.about.setText(tr('lib_an_about' if anonymous else 'lib_cl_about'))
+        self.about.setText(tr('lib_an_about' if anonymous else 'lib_cl_about') + (
+            '\n\n' + tr('lib_an_carry') if anonymous and self._purpose() in self._entered else ''))
+        self.about_purpose.setText(tr(f'lib_pp_{self._purpose()}_about'))
         self.about_dates.setText(tr('lib_an_remove_about' if self.no_dates.isChecked()
                                     else 'lib_an_shift_about'))
         if not self._own_prefix:            # 'HCC LI-RADS cases' -> HCC
@@ -1516,6 +2076,9 @@ class _NewCollectionDialog(QDialog):
             ([tr('lib_cl_moved').format(path=lost)] if lost and self.home == home else [])
             + ([tr('lib_cl_synced')] if hvc.synced_folder(self.home) else [])))
         self._fit()
+
+    def _purpose(self):
+        return next((p for p, b in self.purposes.items() if b.isChecked()), 'general')
 
     def _fit(self):
         """As tall as the wrapped texts need: a dialog does not follow them."""
@@ -1542,7 +2105,7 @@ class _NewCollectionDialog(QDialog):
         anon = ((anon_prefix(self.prefix.text()),
                  hva.REMOVE if self.no_dates.isChecked() else hva.SHIFT)
                 if self.anonymous.isChecked() else None)
-        problem = self._create(self.name.text().strip(), self.home, anon)
+        problem = self._create(self.name.text().strip(), self.home, anon, self._purpose())
         if problem:
             self.problem.setText(problem)
         else:
@@ -1550,30 +2113,37 @@ class _NewCollectionDialog(QDialog):
 
 
 class _LeftOutDialog(QDialog):
-    """The images that did not go into a de-identified collection, and why."""
+    """What did not go into a de-identified collection, and why: one table for
+    images, one for entered texts, or both.
+    parts: [(title, texts above, column names, column widths, rows, text below)]"""
 
-    def __init__(self, tr, texts, rows, parent=None):
+    def __init__(self, parts, parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.setWindowTitle(tr('lib_an_left_title'))
-        self.resize(920, 460)
+        self.setWindowTitle(' · '.join(part[0] for part in parts))
+        self.resize(920, 460 if len(parts) == 1 else 680)
         box = QVBoxLayout(self)
         box.setContentsMargins(18, 16, 18, 16)
         box.setSpacing(12)
-        for text in texts[:-1]:
-            box.addWidget(self._label(text))
-        self.list = QTreeWidget()
-        self.list.setHeaderLabels(tr('lib_an_left_head').split('|'))
-        self.list.setRootIsDecorated(False)
-        self.list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-        for row in rows:
-            item = QTreeWidgetItem(self.list, list(row))
-            for c, text in enumerate(row):
-                item.setToolTip(c, text)
-        for c, width in enumerate((290, 180, 80)):
-            self.list.setColumnWidth(c, width)
-        box.addWidget(self.list, 1)
-        box.addWidget(self._label(texts[-1]))
+        self.lists = []
+        for _title, above, names, widths, rows, below in parts:
+            if self.lists:
+                box.addSpacing(10)
+            for text in above:
+                box.addWidget(self._label(text))
+            table = QTreeWidget()
+            table.setHeaderLabels(names)
+            table.setRootIsDecorated(False)
+            table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+            for row in rows:
+                item = QTreeWidgetItem(table, list(row))
+                for c, text in enumerate(row):
+                    item.setToolTip(c, text)
+            for c, width in enumerate(widths):
+                table.setColumnWidth(c, width)
+            box.addWidget(table, 1)
+            box.addWidget(self._label(below))
+            self.lists.append(table)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
         buttons.accepted.connect(self.accept)
         box.addWidget(buttons)
@@ -1612,6 +2182,8 @@ class LibraryPage(QWidget):
         self._expanded = set()             # folder views whose subfolders are shown
         self._detail_uid = None            # study the detail pane is showing
         self._series_sig = None            # what the series strip is showing
+        self._fields_of = None             # (collection id, study UIDs) the fields are shown of
+        self._arranged = None              # see _arrange()
         self._filling = False              # detail widgets being set by code
         self._thumb_gen = 0
         self._thumb_jobs = []
@@ -1758,9 +2330,13 @@ class LibraryPage(QWidget):
         hh.setMinimumSectionSize(40)
         for col, width in ((C_STATUS, 58), (C_PATIENT, 170), (C_ID, 120), (C_SEXAGE, 96),
                            (C_DATE, 116), (C_MOD, 76), (C_COUNTS, 124), (C_MEMO, 220),
-                           (C_LOC, 170)):
+                           (C_LOC, 170), *((c, _FIELD_COLS[p][f]) for c, f in _COL_FIELDS.items()
+                                           for p in _FIELD_COLS if f in _FIELD_COLS[p])):
             hh.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self.table.setColumnWidth(col, width)
+        for n, col in enumerate(_COL_FIELDS):         # next to the patient
+            hh.moveSection(hh.visualIndex(col), C_PATIENT + 1 + n)
+            hh.setSectionHidden(col, True)
         hh.setSectionResizeMode(C_DESC, QHeaderView.ResizeMode.Stretch)
         self.table.sortByColumn(C_DATE, Qt.SortOrder.DescendingOrder)
         self.table.setDragEnabled(True)            # onto a collection
@@ -1779,6 +2355,7 @@ class LibraryPage(QWidget):
         self.empty_body = QLabel()
         self.empty_body.setObjectName('dim')
         self.empty_body.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_body.setWordWrap(True)
         self.empty_btn = QPushButton()
         self.empty_btn.setObjectName('primary')
         self.empty_btn.clicked.connect(self.add_folder_dialog)
@@ -1897,7 +2474,20 @@ class LibraryPage(QWidget):
         self.detail.setLayout(detail)
         self.detail.setFixedWidth(370)
 
-        lower = QHBoxLayout()
+        self.fields = _FieldsForm(self._tr, self._chip)
+        self.fields.edited.connect(self._on_fields_edited)
+        self._fields_timer = QTimer(self)
+        self._fields_timer.setSingleShot(True)
+        self._fields_timer.setInterval(700)
+        self._fields_timer.timeout.connect(self._save_fields)
+        self.right = QWidget()                   # the details move here above the fields
+        right = QVBoxLayout(self.right)
+        right.setContentsMargins(0, 0, 0, 0)
+        right.setSpacing(10)
+        right.addWidget(self.fields, 1)
+        self.right.hide()
+
+        lower = self._lower = QHBoxLayout()
         lower.setContentsMargins(0, 0, 0, 0)
         lower.setSpacing(10)
         lower.addWidget(self.series, 1)
@@ -1905,14 +2495,18 @@ class LibraryPage(QWidget):
         lower_w = QWidget()
         lower_w.setLayout(lower)
 
-        split = QSplitter(Qt.Orientation.Vertical)
+        split = self._split = QSplitter(Qt.Orientation.Vertical)
         split.setChildrenCollapsible(False)
         split.addWidget(self.stack)
         split.addWidget(lower_w)
         split.setStretchFactor(0, 3)
         split.setStretchFactor(1, 2)
         split.setSizes([620, 320])
-        main.addWidget(split, 1)
+        body = QHBoxLayout()
+        body.setSpacing(10)
+        body.addWidget(split, 1)
+        body.addWidget(self.right)
+        main.addLayout(body, 1)
         main_w = QWidget()
         main_w.setLayout(main)
         main.setContentsMargins(0, 0, 0, 0)
@@ -1957,6 +2551,8 @@ class LibraryPage(QWidget):
         self.empty_title.setText(tr('lib_empty_title'))
         self.empty_body.setText(tr('lib_empty_body'))
         self.empty_btn.setText(tr('lib_add_folder'))
+        self.fields.retranslate()
+        self._arranged = None              # other words, other widths
         self.model.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, len(_COL_KEYS) - 1)
         self.reload()
 
@@ -1995,15 +2591,16 @@ class LibraryPage(QWidget):
         self._derive_text(r)
         return r
 
-    @staticmethod
-    def _derive_text(r):
-        """Fields that depend on what the user typed (memo, tags)."""
+    def _derive_text(self, r):
+        """What depends on what the user typed."""
         first = r['comment'].strip().split('\n', 1)[0]
         r['comment_line'] = '  ·  '.join(x for x in (first, r['tags']) if x)
         r['blob'] = ' '.join((
             r['patient_name'], r['patient_id'], r['description'], r['accession'],
             r['comment'], r['tags'], r['mod_text'], r['date_fmt'], r['study_date'],
-            r['institution'], r['loc_text'])).casefold()
+            r['institution'], r['loc_text'],
+            *(_field_text(self._tr, fields, f) for fields in r['fields'].values()
+              for f in fields))).casefold()
 
     def reload(self):
         """Re-read folders and studies, keeping the selection."""
@@ -2018,6 +2615,7 @@ class LibraryPage(QWidget):
             self._view = ('root', self._view[1])     # the subfolder is gone
         self._expanded = {v for v in self._expanded if v[1] in self._roots}
         self.proxy.view = self._view
+        self._arrange()
         self.model.set_rows(rows)
         self._rebuild_mod_chips(rows)
         self._rebuild_sources()
@@ -2058,7 +2656,8 @@ class LibraryPage(QWidget):
             name = self._marked_name(root)
             it = self._source_entry(collections if copies else folders,
                                     name, root['n_studies'], view)
-            it.setToolTip(0, root['path'])
+            it.setToolTip(0, root['path'] if not copies else "{}\n{}: {}".format(
+                root['path'], tr('lib_cl_purpose'), self._purpose_name(root)))
             if not root['online']:
                 it.setText(0, f"{name}  ({tr('lib_offline')})")
                 f = it.font(0)
@@ -2082,6 +2681,10 @@ class LibraryPage(QWidget):
         if hvc.set_of(root['ctype']):
             return self._tr('lib_an_mark').format(name=root['name'])
         return root['name']
+
+    def _purpose_name(self, root):
+        purpose = root['purpose']
+        return self._tr(f'lib_pp_{purpose}') if purpose in hvc.PURPOSES else purpose
 
     def _source_entry(self, parent, text, count, view):
         it = QTreeWidgetItem(parent, [text, f"{count:,}"])
@@ -2173,10 +2776,61 @@ class LibraryPage(QWidget):
         """A collection that only takes de-identified copies."""
         return self._is_collection(rid) and bool(hvc.set_of(self._roots[rid]['ctype']))
 
+    def _viewed_root(self):
+        """Id of the folder or collection the list is showing, or None."""
+        return self._view[1] if self._view[0] in ('root', 'dir') else None
+
     def _viewed_collection(self):
         """Id of the collection the list is showing, or None."""
         view = self._view
         return view[1] if view[0] == 'root' and self._is_collection(view[1]) else None
+
+    def _arrange(self):
+        """Set the page up for what the list shows.  For a research or teaching
+        collection that is: its fields on the right under the study's details,
+        with the height that writing takes, and the main ones in the list."""
+        rid = self._viewed_collection()
+        purpose = self._roots[rid]['purpose'] if rid is not None else ''
+        if purpose not in hvc.FIELDS:
+            rid, purpose = None, ''
+        self.model.collection = rid
+        anonymous = rid is not None and self._is_anonymous(rid)
+        if (purpose, anonymous) == self._arranged:
+            return
+        self._arranged = (purpose, anonymous)
+        hh = self.table.horizontalHeader()
+        for col, field in _COL_FIELDS.items():
+            hh.setSectionHidden(col, field not in _FIELD_COLS.get(purpose, ())
+                                or (field == 'subject' and anonymous))
+        hh.setSectionHidden(C_LOC, bool(purpose))            # all in the same place
+        hh.setSectionHidden(C_ID, bool(purpose) and anonymous)     # the same as the name
+        # With more columns than fit, one that takes what is left gets nothing.
+        hh.setSectionResizeMode(C_DESC, QHeaderView.ResizeMode.Interactive if purpose
+                                else QHeaderView.ResizeMode.Stretch)
+        if purpose:
+            self.table.setColumnWidth(C_DESC, 240)
+        if hh.isSectionHidden(hh.sortIndicatorSection()):
+            self.table.sortByColumn(C_DATE, Qt.SortOrder.DescendingOrder)
+        for w in (self.l_loc, self.d_loc):
+            w.setVisible(not purpose)
+        self.memo.setMinimumHeight(72 if purpose else 64)
+        self.memo.setMaximumHeight(72 if purpose else 16777215)      # no limit
+        self.detail.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed if purpose
+                                  else QSizePolicy.Policy.Preferred)
+        if purpose:
+            width = max(400, self.fields.set_up(purpose, anonymous))
+            self.right.setFixedWidth(width)
+            self.detail.setFixedWidth(width)
+            self.right.layout().insertWidget(0, self.detail)
+            # The left side has to know that it became narrower before the
+            # right one is shown, or the window grows to make room for both.
+            self._lower.activate()
+            self._split.refresh()
+        else:
+            self.right.hide()
+            self.detail.setFixedWidth(370)
+            self._lower.addWidget(self.detail)
+        self.right.setVisible(bool(purpose))
 
     def _update_stack(self):
         shown = self._viewed_collection()
@@ -2261,6 +2915,7 @@ class LibraryPage(QWidget):
             return
         self._view = view
         self.proxy.view = view
+        self._arrange()
         self._refilter()
 
     def _on_search(self, text):
@@ -2292,6 +2947,7 @@ class LibraryPage(QWidget):
         same = row is not None and row['study_uid'] == self._detail_uid
         if not same:
             self._flush_edits()
+        self._show_fields(rows)
         self._filling = True
         try:
             enabled = row is not None
@@ -2420,8 +3076,51 @@ class LibraryPage(QWidget):
         self._library.set_comment(uid, text)
         self._apply([uid], comment=text)
 
+    # the fields of a research or teaching collection
+    def _show_fields(self, rows):
+        rid = self.model.collection
+        shown = None if rid is None else (rid, sorted(r['study_uid'] for r in rows))
+        same = shown == self._fields_of
+        if not same:
+            self._save_fields()
+            self._fields_of = shown
+        if rid is None:
+            return
+        here = [r['fields'].get(rid, {}) for r in self.model.rows
+                if any(x == rid for x, _n in r['locations'])]
+        self.fields.set_used({
+            f: sorted({s[f] for s in here if s.get(f)}, key=_natural_key) for f in _FIELDS_FOR_MANY})
+        self.fields.fill([r['fields'].get(rid, {}) for r in rows], keep_edited=same)
+
+    def _on_fields_edited(self, chosen):
+        if chosen:
+            self._save_fields()
+        else:
+            self._fields_timer.start()
+
+    def _save_fields(self):
+        self._fields_timer.stop()
+        changes = self.fields.changes()
+        if not changes or self._fields_of is None:
+            return
+        rid, uids = self._fields_of
+        rows = [self.model.rows[i] for i in map(self.model.row_of, uids) if i >= 0]
+        changes = {f: text for f, text in changes.items()
+                   if any(r['fields'].get(rid, {}).get(f, '') != text for r in rows)}
+        uids = [r['study_uid'] for r in rows]
+        if changes and rid in self._roots:
+            self._library.set_fields(rid, uids, changes)
+        self.fields.stored()             # not before: if that failed it is tried again
+        if not changes or rid not in self._roots:
+            return
+        for r in rows:
+            fields = {**r['fields'].get(rid, {}), **changes}
+            r['fields'][rid] = {f: text for f, text in fields.items() if text}
+        self._apply(uids)
+
     def _flush_edits(self):
-        """Save a memo or tag edit still pending for the study being left."""
+        """Save what is still pending for the study being left."""
+        self._save_fields()
         if self._memo_timer.isActive():
             self._save_memo()
         if self._detail_uid is not None and self.tags.isModified():
@@ -2664,13 +3363,13 @@ class LibraryPage(QWidget):
         home = _default_collection_home()
         return home, last if last != home else ''
 
-    def new_collection(self, name, home, anon=None):
+    def new_collection(self, name, home, anon=None, purpose='general'):
         """Make an empty collection -> (its id or None, what went wrong).
         anon: (prefix, what happens to dates) for one of de-identified copies."""
         tr = self._tr
         try:
-            rid = (self._library.create_collection(name, home) if anon is None
-                   else self._library.create_anonymous(name, home, *anon))
+            rid = (self._library.create_collection(name, home, purpose=purpose) if anon is None
+                   else self._library.create_anonymous(name, home, *anon, purpose=purpose))
         except FileExistsError:
             return None, tr('lib_cl_exists')
         except ValueError:
@@ -2683,21 +3382,35 @@ class LibraryPage(QWidget):
         self.message.emit(tr('lib_cl_msg_made').format(name=name))
         return rid, ''
 
-    def new_collection_dialog(self, uids=(), name='', anonymous=False):
-        """Ask for a name; studies given go into the new collection."""
+    def set_purpose(self, rid, purpose):
+        """Change what a collection is for, and with it the fields shown."""
+        self._flush_edits()
+        self._library.set_purpose(rid, purpose)
+        self.reload()
+        self._sync_later([rid])
+
+    def new_collection_dialog(self, uids=(), name='', anonymous=False, purpose='general',
+                              source=None):
+        """Ask for a name; studies given go into the new collection, from the
+        folder or collection `source` as in add_to_collection."""
+        self._flush_edits()                 # what was just typed goes along
+        source = self._viewed_root() if source is None else source
         made = []
 
-        def create(name, home, anon):
-            rid, problem = self.new_collection(name, home, anon)
+        def create(*what):
+            rid, problem = self.new_collection(*what)
             made.append(rid)
             return problem
         home, lost = self._collection_home()
-        dlg = _NewCollectionDialog(self._tr, home, create, self, name, anonymous, lost)
+        dlg = _NewCollectionDialog(self._tr, home, create, self, name, anonymous, lost, purpose,
+                                   self._library.purposes_entered(source, uids))
         if dlg.exec() == QDialog.DialogCode.Accepted and uids:
-            self.add_to_collection(list(uids), made[-1])
+            self.add_to_collection(list(uids), made[-1], source)
 
-    def add_to_collection(self, uids, rid):
-        """Copy studies into a collection, in the background."""
+    def add_to_collection(self, uids, rid, source=None):
+        """Copy studies into a collection, in the background: from the folder
+        or collection `source` (None = the one the list shows) if they are
+        there.  De-identified copies also get what was entered for them there."""
         tr = self._tr
         if not self._is_collection(rid):
             return
@@ -2705,7 +3418,8 @@ class LibraryPage(QWidget):
             self.reload()
             self.message.emit(tr('lib_msg_root_offline').format(name=self._root_name(rid)))
             return
-        prefer = self._view[1] if self._view[0] in ('root', 'dir') else None
+        self._flush_edits()                 # what was just typed goes along
+        prefer = self._viewed_root() if source is None else source
         plans, there, offline = [], False, []
         for uid in uids:
             i = self.model.row_of(uid)
@@ -2720,7 +3434,7 @@ class LibraryPage(QWidget):
                 offline += [self._root_name(r) for r, _n in others]
                 continue
             try:
-                plan = self._library.copy_plan(rid, uid, source)
+                plan = self._library.copy_plan(rid, uid, source, prefer)
             except NoLinkingKey:
                 self._warn(tr('lib_an_nokey').format(name=self._root_name(rid)))
                 return
@@ -2742,9 +3456,12 @@ class LibraryPage(QWidget):
         tr, name = self._tr, self._root_name(rid)
         self._copy_text = ''
         self._show_work()
-        self._log("[LIBRARY] copy to collection #{}: {} new, {} there, {} failed{}{}{}".format(
+        carried, held_back = res.get('carried'), res.get('held_back')
+        self._log("[LIBRARY] copy to collection #{}: {} new, {} there, {} failed{}{}{}{}{}".format(
             rid, res['new'], res['old'], res['failed'],
             f", {sum(n for *_x, n in res['skipped'])} left out" if res.get('skipped') else "",
+            f", fields of {carried} studies" if carried else "",
+            f", {len(held_back)} fields held back" if held_back else "",
             "  [stopped]" if res['cancelled'] else "",
             f"  [error: {res['error']}]" if res['error'] else ""))
         if rid not in self._roots:
@@ -2763,27 +3480,43 @@ class LibraryPage(QWidget):
         else:
             text = tr('lib_cl_msg_copied').format(name=name, new=new, old=f"{res['old']:,}")
             warn = self.message.emit
+        if carried and warn != self._warn:
+            text += '  —  ' + tr('lib_an_carried').format(n=f"{carried:,}")
+        parts = []
         if res.get('skipped'):
-            lines = [tr('lib_an_left').format(
-                name=name, new=new, n=f"{sum(n for *_x, n in res['skipped']):,}")]
+            parts.append((
+                tr('lib_an_left_title'),
+                [tr('lib_an_left').format(
+                    name=name, new=new, n=f"{sum(n for *_x, n in res['skipped']):,}")],
+                tr('lib_an_left_head').split('|'), (290, 180, 80),
+                [self._left_out_row(*x) for x in res['skipped']], tr('lib_an_look')))
+        if held_back:
+            parts.append((
+                tr('lib_an_kept_title'),
+                [tr('lib_an_kept').format(name=name, n=f"{len(held_back):,}")],
+                tr('lib_an_kept_head').split('|'), (110, 290, 110),
+                [(plan['code'], self._who(plan), tr(f'lib_f_{field}'),
+                  ',  '.join(words) or tr('lib_an_kept_unread'))
+                 for plan, field, words in held_back], tr('lib_an_look_text')))
+        if parts:
             if warn == self._warn:
-                lines.insert(0, text)
-            self._show_left_out(lines + [tr('lib_an_look')], res['skipped'])
-        else:
+                parts[0][1].insert(0, text)
+            _LeftOutDialog(parts, self).open()
+        if not res.get('skipped') and not (parts and warn == self._warn):
             warn(text)
         self._after_copy.add(rid)
         self.rescan([rid])
 
-    def _show_left_out(self, texts, skipped):
-        rows = []
-        for plan, series, why, n in skipped:
-            who, pid, day = plan['who']
-            number, desc = plan['labels'][series]
-            rows.append((
-                '  '.join(x for x in (who, f"({pid})" if pid else '', _fmt_day(day or '')) if x),
+    @staticmethod
+    def _who(plan):
+        who, pid, day = plan['who']
+        return '  '.join(x for x in (who, f"({pid})" if pid else '', _fmt_day(day or '')) if x)
+
+    def _left_out_row(self, plan, series, why, n):
+        number, desc = plan['labels'][series]
+        return (self._who(plan),
                 '  '.join(x for x in ('' if number is None else str(number), desc) if x),
-                f"{n:,}", self._tr(f'lib_an_r_{why}')))
-        _LeftOutDialog(self._tr, texts, rows, self).open()
+                f"{n:,}", self._tr(f'lib_an_r_{why}'))
 
     # ── the linking table ─────────────────────────────────────
     def linking_table_dialog(self, rid):
@@ -2933,6 +3666,12 @@ class LibraryPage(QWidget):
                                      if any(x == rid for x, _n in r['locations'])])
         if only:
             text += '\n\n' + tr('lib_cl_only_copy').format(n=only)
+        # The fields are in collection.json and in this library, which forgets
+        # them along with the collection.
+        self._flush_edits()
+        unwritten = self._library.unwritten_fields(rid)
+        if unwritten and not self._library.sync_collection(rid):
+            text += '\n\n' + tr('lib_cl_unwritten').format(n=unwritten)
         box = QMessageBox(QMessageBox.Icon.Question, tr('lib_cl_delete'), text,
                           QMessageBox.StandardButton.Cancel, self)
         b_trash = box.addButton(tr('lib_cl_to_trash'), QMessageBox.ButtonRole.DestructiveRole)
@@ -3050,6 +3789,7 @@ class LibraryPage(QWidget):
         a_reveal = menu.addAction(tr('lib_reveal'))
         a_reveal.setEnabled(root['online'])
         a_rename = a_remove = a_anon = a_table = None
+        purposes = {}
         if view[0] == 'root':                  # a subfolder is not registered itself
             menu.addSeparator()
             if self._is_anonymous(root['id']):
@@ -3060,6 +3800,13 @@ class LibraryPage(QWidget):
                 a_anon = menu.addAction(tr('lib_an_from'))
                 a_anon.setEnabled(bool(root['online'] and root['n_studies']))
                 menu.addSeparator()
+            if copies:
+                sub = menu.addMenu(tr('lib_cl_purpose'))
+                for purpose in hvc.PURPOSES:
+                    a = sub.addAction(tr(f'lib_pp_{purpose}'))
+                    a.setCheckable(True)
+                    a.setChecked(purpose == root['purpose'])
+                    purposes[a] = purpose
             a_rename = menu.addAction(tr('lib_rename'))
             a_remove = menu.addAction(tr('lib_cl_delete' if copies else 'lib_remove'))
             a_remove.setEnabled(not self.copier.busy_with(root['id']))
@@ -3080,13 +3827,16 @@ class LibraryPage(QWidget):
                 self._library.rename_root(root['id'], name)
                 self.reload()
                 self._sync_later([root['id']])
+        elif chosen in purposes:
+            self.set_purpose(root['id'], purposes[chosen])
         elif chosen is a_table:
             self.linking_table_dialog(root['id'])
         elif chosen is a_anon:
             self.new_collection_dialog(
                 [r['study_uid'] for r in self.model.rows
                  if any(x == root['id'] for x, _n in r['locations'])],
-                tr('lib_an_from_name').format(name=root['name']), True)
+                tr('lib_an_from_name').format(name=root['name']), True, root['purpose'],
+                root['id'])
         elif chosen is a_remove and copies:
             self.delete_collection_dialog(root['id'])
         elif chosen is a_remove:
