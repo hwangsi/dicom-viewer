@@ -1,0 +1,380 @@
+"""Collections on disk: a folder of copied studies plus collection.json.
+
+    HCC LI-RADS/                      one collection
+        collection.json               name, and per study: status, star, memo, tags
+        홍길동_20260101_3fa9c1d2/      patient _ study date _ hash of the study UID
+            0008_HBP20m_7b21e0aa/     series number _ description _ hash of the series UID
+                9c41...e7.dcm         hash of the SOP instance UID
+
+A collection only ever holds copies; the files they were made from are read and
+nothing else.  File names follow from the SOP instance UID, so copying a study
+again adds what is missing and nothing twice.  The folder can be moved to
+another PC and opened there: collection.json carries what the user entered.
+
+No Qt and no database here (hv_library keeps the index).
+"""
+
+import errno
+import hashlib
+import json
+import os
+import re
+import shutil
+import time
+import unicodedata
+
+MANIFEST = 'collection.json'
+_FORMAT  = 'hwangviewer-collection'
+_VERSION = 1
+
+_PART         = '.hv-copy-'            # half-written copies; a dot file is never indexed
+_CHUNK        = 1 << 20
+_SPACE_MARGIN = 200 * 1024 * 1024      # left free on the disk a collection is on
+
+# Written as words so the file can be read, and edited, without this program.
+_STATUS_WORDS = ('unread', 'active', 'done')
+
+
+# ─────────────────────────────────────────────────────────────
+#  Names
+# ─────────────────────────────────────────────────────────────
+def _hash(text, n):
+    return hashlib.sha1(str(text).encode('utf-8', 'replace')).hexdigest()[:n]
+
+
+def safe_name(text, limit):
+    """`text` as part of a file name on Windows ('' when nothing is left).
+
+    Dots go too: 'CON.1' is the device CON to Windows, a trailing dot is
+    dropped by it, and a leading one would hide the folder from the index."""
+    s = unicodedata.normalize('NFC', str(text or ''))
+    s = ''.join(' ' if (c in '<>:"/\\|?*.' or not c.isprintable()) else c for c in s)
+    return re.sub(r'\s+', ' ', s).strip()[:limit].strip()
+
+
+def collection_dir_name(name):
+    s = safe_name(name, 40)
+    if re.fullmatch(r'(?i)con|prn|aux|nul|com\d|lpt\d', s):
+        s += '_'
+    return s
+
+
+def study_dir_name(patient_name, patient_id, study_date, study_uid):
+    who = safe_name(patient_name, 24) or safe_name(patient_id, 24) or 'study'
+    return '_'.join(x for x in (who, study_date, _hash(study_uid, 8)) if x)
+
+
+def series_dir_name(number, description, series_uid):
+    num = '' if number is None else f"{number:04d}"
+    return '_'.join(x for x in (num, safe_name(description, 20), _hash(series_uid, 8)) if x)
+
+
+def file_name(sop_uid):
+    return _hash(sop_uid, 20) + '.dcm'
+
+
+def synced_folder(path):
+    """Whether `path` is kept in sync with a cloud service.  Windows often puts
+    Documents inside OneDrive; copies of patient images would be uploaded."""
+    p = os.path.normcase(os.path.abspath(path)).rstrip('\\/') + os.sep
+    for var in ('OneDrive', 'OneDriveCommercial', 'OneDriveConsumer'):
+        base = os.environ.get(var)
+        if base and p.startswith(os.path.normcase(os.path.abspath(base)).rstrip('\\/') + os.sep):
+            return True
+    parts = [x.casefold() for x in re.split(r'[\\/]+', p) if x]
+    return any(x.startswith(('onedrive', 'dropbox', 'google drive', 'googledrive',
+                             'iclouddrive', 'icloud drive', 'com~apple~clouddocs'))
+               for x in parts)
+
+
+# ─────────────────────────────────────────────────────────────
+#  collection.json
+# ─────────────────────────────────────────────────────────────
+class DamagedManifest(ValueError):
+    pass
+
+
+def new_manifest(name, ctype='general'):
+    return {'format': _FORMAT, 'version': _VERSION, 'name': name, 'type': ctype,
+            'created': time.strftime('%Y-%m-%dT%H:%M:%S'), 'studies': {}}
+
+
+def load_manifest(folder):
+    """-> (contents, digest), or (None, '') when the folder has none.
+
+    Raises OSError when it cannot be read and DamagedManifest when it is not
+    what it should be, so that neither is mistaken for 'no manifest' and
+    written over."""
+    try:
+        with open(os.path.join(folder, MANIFEST), 'rb') as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return None, ''
+    try:
+        data = json.loads(raw.decode('utf-8-sig'))
+        if data['format'] != _FORMAT:
+            raise ValueError
+        studies = data.setdefault('studies', {})
+        if not isinstance(studies, dict) or not all(
+                isinstance(e, dict) for e in studies.values()):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        raise DamagedManifest(MANIFEST) from None
+    return data, hashlib.sha1(raw).hexdigest()
+
+
+def save_manifest(folder, data):
+    """Replace collection.json in one step -> digest of what was written."""
+    raw = json.dumps(data, ensure_ascii=False, indent=1).encode('utf-8')
+    path = os.path.join(folder, MANIFEST)
+    tmp = os.path.join(folder, f"{_PART}{os.getpid()}.json")
+    try:
+        with open(tmp, 'wb') as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        _remove_quietly(tmp)
+        raise
+    return hashlib.sha1(raw).hexdigest()
+
+
+def set_manifest_aside(folder):
+    """Keep a damaged collection.json under another name."""
+    path = os.path.join(folder, MANIFEST)
+    os.replace(path, f"{path}.damaged-{time.strftime('%Y%m%d-%H%M%S')}")
+
+
+def is_collection(folder):
+    try:
+        return load_manifest(folder)[0] is not None
+    except (OSError, ValueError):
+        return False
+
+
+def collections_in(folder):
+    """What a folder the user points at stands for -> (collections, whether
+    there is anything else in it worth registering).
+
+    The folder itself when it is a collection; otherwise the collections
+    directly inside it, which is how they are kept.  Only the first few hundred
+    entries are looked at: this runs while the user waits, and a network folder
+    with thousands of patients is not where collections are kept."""
+    if is_collection(folder):
+        return [folder], False
+    found, others = [], False
+    try:
+        with os.scandir(folder) as it:
+            for n, e in enumerate(it):
+                if n >= 300:
+                    others = True
+                    break
+                if e.name.startswith('.'):
+                    continue
+                if e.is_dir(follow_symlinks=False) and is_collection(e.path):
+                    found.append(e.path)
+                elif not is_clutter(e.name):
+                    others = True
+    except OSError:
+        return [], True
+    return sorted(found), others or not found
+
+
+def entry_dir(entry):
+    """The study's folder name from its entry, or '' if that is not the name of
+    a folder directly in the collection (the file can be edited by hand)."""
+    d = entry.get('dir')
+    plain = isinstance(d, str) and d not in ('', '.', '..') and not re.search(r'[\\/:]', d)
+    return d if plain else ''
+
+
+NO_ENTRY = (0, 0, '', '', None)      # status, star, memo, tags, open time of an untouched study
+
+
+def has_user_part(entry):
+    """False for a study that was only copied in: that says nothing about its
+    memo, while an empty memo does."""
+    return any(k in entry for k in ('status', 'flagged', 'memo', 'tags', 'opened'))
+
+
+def entry_to_user(entry):
+    """(status, flagged, memo, tags, opened_at) from a study's entry."""
+    word = entry.get('status')
+    tags = entry.get('tags') or []
+    opened = entry.get('opened')
+    return (_STATUS_WORDS.index(word) if word in _STATUS_WORDS else 0,
+            1 if entry.get('flagged') else 0,
+            str(entry.get('memo') or ''),
+            ', '.join(str(t) for t in tags) if isinstance(tags, list) else str(tags),
+            opened if isinstance(opened, (int, float)) and not isinstance(opened, bool) else None)
+
+
+def user_to_entry(entry, user):
+    """Write (status, flagged, memo, tags, opened_at) into a study's entry."""
+    status, flagged, memo, tags, opened = user
+    entry['status'] = _STATUS_WORDS[status] if 0 <= status < len(_STATUS_WORDS) else 'unread'
+    entry['flagged'] = bool(flagged)
+    entry['memo'] = memo
+    entry['tags'] = [t.strip() for t in tags.split(',') if t.strip()]
+    entry['opened'] = opened
+
+
+def merge_user(base, mine, theirs):
+    """One study's (status, flagged, memo, tags, opened_at) when it may have
+    been edited both here and in the collection's file since the two agreed on
+    `base` (None if they never did).
+
+    The side that changed something wins.  Where both did, nothing typed is
+    lost: both memos, and the tags of both less those either side removed."""
+    base = base or NO_ENTRY
+    out = []
+    for field, b, m, t in zip(('status', 'flagged', 'memo', 'tags', 'opened'), base, mine, theirs):
+        if m == t or t == b:
+            out.append(m)
+        elif m == b:
+            out.append(t)
+        elif field == 'memo':
+            out.append(t if m in t else m if t in m else f"{m}\n{t}")
+        elif field == 'tags':
+            bs, ms, ts = ([x.strip() for x in s.split(',') if x.strip()] for s in (b, m, t))
+            out.append(', '.join(x for x in dict.fromkeys(ms + ts)
+                                 if x not in bs or (x in ms and x in ts)))
+        else:
+            out.append(max(x for x in (m, t) if x is not None))
+    return tuple(out)
+
+
+# ─────────────────────────────────────────────────────────────
+#  Copying
+# ─────────────────────────────────────────────────────────────
+def _remove_quietly(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+class _SourceError(Exception):
+    """This one file could not be read; the others may be fine."""
+
+
+def _copy_file(src, folder, name):
+    """Copy src into folder under `name`, or under the hash of its content
+    when name is None -> True if a file was added, False if it was there.
+
+    The copy is written under a temporary name and renamed when it is
+    complete: a file with its final name is always whole.  Attributes are not
+    copied, or files from a CD would come out read-only."""
+    tmp = os.path.join(folder, f"{_PART}{os.getpid()}.part")
+    sha = hashlib.sha1()
+    size = 0
+    try:
+        try:
+            fin = open(src, 'rb')
+        except OSError as exc:
+            raise _SourceError(str(exc.errno)) from None
+        with fin, open(tmp, 'wb') as fout:
+            while True:
+                try:
+                    chunk = fin.read(_CHUNK)
+                except OSError as exc:
+                    raise _SourceError(str(exc.errno)) from None
+                if not chunk:
+                    break
+                sha.update(chunk)
+                size += len(chunk)
+                fout.write(chunk)
+            try:
+                expected = os.fstat(fin.fileno()).st_size
+            except OSError as exc:
+                raise _SourceError(str(exc.errno)) from None
+        if size != expected or not size:
+            raise _SourceError('incomplete')
+        final = os.path.join(folder, name or sha.hexdigest()[:20] + '.dcm')
+        if os.path.exists(final):
+            return False
+        os.replace(tmp, final)
+        return True
+    finally:
+        _remove_quietly(tmp)
+
+
+def is_clutter(name):
+    """Files that come and go without anyone putting them there."""
+    return (name.lower() in ('desktop.ini', 'thumbs.db', '.ds_store')
+            or name.startswith(_PART))
+
+
+def _present(plan, folder):
+    """Copies of this study that are in the collection already -> (file names,
+    SOP instance UIDs).  Looked up on disk, not in the index: files may have
+    been deleted since the last scan."""
+    names = set()
+    for d, _subdirs, files in os.walk(folder):
+        names.update(files)
+        for n in files:                 # left by a crash; a fresh one is another PC's copy
+            if n.startswith(_PART):
+                path = os.path.join(d, n)
+                try:
+                    if time.time() - os.path.getmtime(path) > 86400:
+                        os.remove(path)
+                except OSError:
+                    pass
+    return names, {sop for sop, path in plan['have'] if os.path.exists(path)}
+
+
+def copy_studies(root, plans, register, is_cancelled=lambda: False, progress=None):
+    """Copy the planned studies (Library.copy_plan) into the collection `root`.
+
+    register(plan) is called before a study's first file is written, to enter
+    it in collection.json.  Returns counts; 'error' is None, 'space' or the
+    text of what stopped the copy.  What was copied until then stays, and
+    copying the same studies again completes them."""
+    res = {'new': 0, 'old': 0, 'failed': 0, 'cancelled': False, 'error': None,
+           'need': 0, 'free': 0}
+    todo = []                                     # (plan, files to copy)
+    for plan in plans:
+        names, sops = _present(plan, os.path.join(root, plan['dir']))
+        files = [f for f in plan['files']
+                 if not (f['sop'] and (f['sop'] in sops or file_name(f['sop']) in names))]
+        res['old'] += len(plan['files']) - len(files)
+        res['need'] += sum(f['size'] or 0 for f in files)
+        todo.append((plan, files))
+        if is_cancelled():
+            res['cancelled'] = True
+            return res
+    total = sum(len(files) for _p, files in todo)
+    done = 0
+    if progress:
+        progress(0, total)
+    try:
+        res['free'] = shutil.disk_usage(root).free
+        if total and res['need'] + _SPACE_MARGIN > res['free']:
+            res['error'] = 'space'
+            return res
+        for plan, files in todo:
+            if files:           # the folder first: an entry without one is taken for a leftover
+                os.makedirs(os.path.join(root, plan['dir']), exist_ok=True)
+                register(plan)
+            for f in files:
+                if is_cancelled():
+                    res['cancelled'] = True
+                    return res
+                folder = os.path.join(root, plan['dir'], f['dir'])
+                os.makedirs(folder, exist_ok=True)
+                try:
+                    added = _copy_file(f['path'], folder, file_name(f['sop']) if f['sop'] else None)
+                    res['new' if added else 'old'] += 1
+                except _SourceError:
+                    res['failed'] += 1
+                done += 1
+                if progress:
+                    progress(done, total)
+    except OSError as exc:
+        # The collection's side: disk full, write-protected, unplugged.
+        # strerror only: the exception's own text holds the path, and with it
+        # the patient's name.
+        res['error'] = ('space' if exc.errno in (errno.ENOSPC, getattr(errno, 'EDQUOT', -1))
+                        else exc.strerror or type(exc).__name__)
+    return res

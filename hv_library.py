@@ -6,6 +6,9 @@ in the viewer's worker processes.
 How it is put together
   * A *root* is a folder the user registered.  Its files are indexed where
     they are and never modified, moved or deleted.
+  * A *collection* is a root too (kind 'collection'), but one this program
+    made: it holds copies of studies (hv_collection).  It may lie inside a
+    registered folder; scanning that folder leaves it out.
   * `file` has one row per file path (not per SOP instance), so the same study
     may sit in several roots.  Files that turned out not to be DICOM are kept
     too (series_uid NULL) so a rescan does not read them again.
@@ -18,7 +21,9 @@ One connection per thread.  The scanner thread does the bulk writes in short
 transactions; the GUI thread reads and writes the small user edits.
 """
 
+import errno
 import hashlib
+import json
 import os
 import shutil
 import sqlite3
@@ -29,6 +34,7 @@ from collections import deque
 from datetime import datetime
 
 from hv_dicom import pydicom, _is_image_header, _NON_DICOM_EXTS, _NON_DICOM_NAMES, _tag
+import hv_collection as hvc
 
 SCHEMA_VERSION = 2      # 2: study_root.subdir
 # Versions whose file, series and study tables are laid out as they are now.
@@ -187,24 +193,14 @@ def read_index_record(path_str):
                              specific_tags=_INDEX_TAGS)
         if not _is_image_header(ds):
             return None
-        folder = os.path.dirname(path_str)
-        patient_id = _tag(ds, 'PatientID')
-        study_uid = _tag(ds, 'StudyInstanceUID')
-        series_uid = _tag(ds, 'SeriesInstanceUID')
-        if not study_uid:       # files without UIDs: one study/series per folder
-            study_uid = 'x-study-' + hashlib.sha1(
-                f"{folder}|{patient_id}".encode('utf-8', 'replace')).hexdigest()[:24]
-        if not series_uid:
-            series_uid = 'x-series-' + hashlib.sha1(
-                folder.encode('utf-8', 'replace')).hexdigest()[:24]
         birth = _digits(_tag(ds, 'PatientBirthDate'), 8)
         study_date = _digits(_tag(ds, 'StudyDate'), 8)
         return {
-            'study_uid':       study_uid,
-            'series_uid':      series_uid,
+            'study_uid':       _tag(ds, 'StudyInstanceUID'),      # '' = has none: _SyntheticIds
+            'series_uid':      _tag(ds, 'SeriesInstanceUID'),
             'sop_uid':         _tag(ds, 'SOPInstanceUID') or None,
             'patient_name':    _person_name(_tag(ds, 'PatientName')),
-            'patient_id':      patient_id,
+            'patient_id':      _tag(ds, 'PatientID'),
             'birth_date':      birth,
             'sex':             _tag(ds, 'PatientSex').upper()[:1],
             'age':             _age_text(_tag(ds, 'PatientAge'), birth, study_date),
@@ -232,14 +228,15 @@ def read_index_records(path_strs):
 # ─────────────────────────────────────────────────────────────
 #  Folder walk and batched reading
 # ─────────────────────────────────────────────────────────────
-def _walk_candidates(root, is_cancelled):
+def _walk_candidates(root, is_cancelled, leave_out=()):
     """{relpath: (size, mtime_ns)} of the files under root worth a header read.
 
     Same rules as opening a folder in the viewer (skip dot files and the
     obvious non-DICOM extensions), except that '*.dcm wins' is decided per
     directory: a registered folder holds many studies and some of them may use
     extension-less file names.  size and mtime come from the directory listing,
-    so an unchanged tree costs no per-file system call on Windows."""
+    so an unchanged tree costs no per-file system call on Windows.
+    leave_out: folders (normcase'd paths) that are indexed on their own."""
     out = {}
     stack = [(root, '')]
     while stack:
@@ -256,7 +253,8 @@ def _walk_candidates(root, is_cancelled):
                     sub = f"{rel}/{name}" if rel else name
                     try:
                         if e.is_dir(follow_symlinks=False):
-                            stack.append((e.path, sub))
+                            if not leave_out or os.path.normcase(e.path) not in leave_out:
+                                stack.append((e.path, sub))
                             continue
                         if not e.is_file():
                             continue
@@ -321,6 +319,122 @@ def _read_in_batches(paths, get_executor, discard_executor, is_cancelled, on_err
         if is_cancelled():
             return
         yield off, read_index_records(part)
+
+
+# ─────────────────────────────────────────────────────────────
+#  Files without UIDs
+# ─────────────────────────────────────────────────────────────
+_OLD_IDS = ('x-study-', 'x-series-')        # up to v4.3: a hash of the absolute folder path
+
+
+def _synthetic(uid):
+    return uid.startswith(('x-', 'x2-'))
+
+
+class _SyntheticIds:
+    """Study and series IDs for files that carry none: each folder is one
+    study (per patient ID) and one series.
+
+    The ID is a hash of what is in the folder, not of where the folder is, so
+    status, memo and tags survive a move.  Files that join a folder later get
+    the ID its indexed files have.  In a collection, where the layout is not
+    the original one, collection.json remembers the IDs."""
+
+    def __init__(self, conn, root_id, root_path, found, is_collection):
+        self._conn, self._root_id, self._root = conn, root_id, root_path
+        self._found = found
+        self._folders = None         # folder -> its files, made when first needed
+        self._ids = {}               # (folder, 'study', patient ID) / (folder, 'series', study) -> ID
+        self._used = {}              # ID -> folder, for the IDs made in this scan
+        self._listed_ids = None if is_collection else {}    # (study dir, series dir) -> IDs
+        self._checked = set()
+        self.renamed = {}            # ID up to v4.3 -> ID now
+
+    def fill_in(self, rel, rec):
+        folder, _slash, _name = rel.rpartition('/')
+        listed_study, listed_series = self._listed(rel)
+        if not rec['study_uid']:
+            rec['study_uid'] = listed_study or self._id(
+                folder, 'study', rec['patient_id'])
+            if (folder, rec['patient_id']) not in self._checked:
+                self._checked.add((folder, rec['patient_id']))
+                where = os.path.dirname(_abs(self._root, rel))
+                old = 'x-study-' + hvc._hash(f"{where}|{rec['patient_id']}", 24)
+                self.renamed[old] = rec['study_uid']
+        if not rec['series_uid']:
+            rec['series_uid'] = listed_series or self._id(folder, 'series', rec['study_uid'])
+
+    def _listed(self, rel):
+        if self._listed_ids is None:
+            # Read now, after the folder was listed: a study is entered in
+            # collection.json before its first file is there.
+            self._listed_ids = {}
+            try:
+                man, _digest = hvc.load_manifest(self._root)
+            except (OSError, ValueError):
+                man = None
+            for uid, e in (man or {'studies': {}})['studies'].items():
+                series = e.get('series')
+                for sdir, suid in (series.items() if isinstance(series, dict) else ()):
+                    self._listed_ids[(hvc.entry_dir(e), sdir)] = (uid, suid)
+        return self._listed_ids.get(tuple(rel.split('/')[:2]), (None, None))
+
+    def _id(self, folder, what, within):
+        key = (folder, what, within)
+        if key not in self._ids:
+            for series, study, patient_id in self._indexed(folder):
+                if study.startswith('x2-'):
+                    self._ids.setdefault((folder, 'study', patient_id or ''), study)
+                if series.startswith('x2-'):
+                    self._ids.setdefault((folder, 'series', study), series)
+        if key not in self._ids:
+            sig = self._signature(folder)
+            uid = f"x2-{what}-" + hvc._hash(f"{sig}|{within}", 24)
+            if self._elsewhere(uid, what, folder):
+                # The same files twice in one registered folder: two studies,
+                # as it was, rather than one with every image double.
+                uid = f"x2-{what}-" + hvc._hash(f"{sig}|{within}|{folder}", 24)
+            self._ids[key] = uid
+            self._used[uid] = folder
+        return self._ids[key]
+
+    def _indexed(self, folder):
+        """(series, study, patient ID) of the indexed files directly in folder."""
+        lo, hi = (folder + '/', folder + '0') if folder else ('', '\U0010ffff')   # '0' follows '/'
+        return self._conn.execute(
+            "SELECT DISTINCT f.series_uid, se.study_uid, st.patient_id FROM file f "
+            "JOIN series se ON se.series_uid = f.series_uid "
+            "JOIN study st ON st.study_uid = se.study_uid "
+            "WHERE f.root_id=? AND f.relpath>? AND f.relpath<? "
+            "AND instr(substr(f.relpath, ?), '/')=0 ORDER BY f.series_uid",
+            (self._root_id, lo, hi, len(lo) + 1)).fetchall()
+
+    def _elsewhere(self, uid, what, folder):
+        if self._used.get(uid, folder) != folder:
+            return True
+        col = 'se.study_uid' if what == 'study' else 'f.series_uid'
+        rel = self._conn.execute(
+            "SELECT MIN(f.relpath) FROM file f JOIN series se ON se.series_uid = f.series_uid "
+            f"WHERE f.root_id=? AND {col}=?", (self._root_id, uid)).fetchone()[0]
+        return rel is not None and rel.rpartition('/')[0] != folder
+
+    def _signature(self, folder):
+        """Number and sizes of the folder's files, and the content of the
+        first, the middle and the last one.  Not the first alone: stripped
+        data sets start with blank slices that are the same in every case."""
+        if self._folders is None:
+            self._folders = {}
+            for rel in sorted(self._found):
+                self._folders.setdefault(rel.rpartition('/')[0], []).append(rel)
+        rels = self._folders.get(folder, [])
+        sha = hashlib.sha1(repr([self._found[r][0] for r in rels]).encode())
+        for k in sorted({0, len(rels) // 2, len(rels) - 1} if rels else ()):
+            try:
+                with open(_abs(self._root, rels[k]), 'rb') as f:
+                    sha.update(hashlib.sha1(f.read(8 << 20)).digest())
+            except OSError:
+                sha.update(b'?')
+        return sha.hexdigest()
 
 
 # ─────────────────────────────────────────────────────────────
@@ -399,11 +513,15 @@ def _moved_with(home, rel, path, samples):
     return path if outside else cand
 
 
-def _overlaps(path, others):
-    """Whether `path` is one of `others`, inside one, or around one."""
+def _overlaps(path, kind, others):
+    """Whether a root of this kind at `path` would share files with one of
+    `others` [(path, kind)]: the same folder, or one inside the other.  Only a
+    collection may lie inside a registered folder."""
     p = os.path.normcase(path)
-    return any(p == os.path.normcase(o) or _is_inside(path, o) or _is_inside(o, path)
-               for o in others)
+    return any(p == os.path.normcase(o)
+               or _is_inside(path, o) and not (kind == 'collection' and okind != 'collection')
+               or _is_inside(o, path) and okind != 'collection'
+               for o, okind in others)
 
 
 _SAMPLES_SQL = ("SELECT relpath, size FROM file WHERE root_id=? AND series_uid IS NOT NULL "
@@ -420,6 +538,7 @@ class Library:
         self.db_path = str(db_path)
         self._local = threading.local()
         self._online = {}                 # root id -> bool, as last seen
+        self._manifest_lock = threading.RLock()     # one writer of collection.json at a time
         self._home = os.path.dirname(_norm_path(self.db_path))
         folder = os.path.dirname(self.db_path)
         if folder:
@@ -519,10 +638,10 @@ class Library:
         folders at where they are now.  Nothing is read from disk unless a
         stored path and its relative path disagree."""
         conn = self._conn()
-        rows = conn.execute("SELECT id, path, rel FROM root").fetchall()
-        now = {rid: path for rid, path, _rel in rows}
+        rows = conn.execute("SELECT id, path, rel, kind FROM root").fetchall()
+        now = {rid: (path, kind) for rid, path, _rel, kind in rows}
         updates = []
-        for rid, path, rel in rows:
+        for rid, path, rel, kind in rows:
             if rel is None:                       # not recorded yet
                 updates.append((path, _rel_to(path, self._home), rid))
                 continue
@@ -530,9 +649,9 @@ class Library:
                 continue
             new = _moved_with(self._home, rel, path,
                               conn.execute(_SAMPLES_SQL, (rid,)).fetchall())
-            if new == path or _overlaps(new, [p for r, p in now.items() if r != rid]):
+            if new == path or _overlaps(new, kind, [o for r, o in now.items() if r != rid]):
                 continue        # not moved (or not here yet): the hint stays for next time
-            now[rid] = new
+            now[rid] = (new, kind)
             updates.append((new, rel, rid))
         if updates:
             with conn:
@@ -559,16 +678,18 @@ class Library:
         outcome: 'added'; 'exists' (already registered); 'inside' (it lies
         within a registered folder, whose name is the detail; nothing added);
         'merged' (registered folders inside it were folded into it, detail =
-        how many).  Folders never overlap, so no file is indexed twice."""
+        how many).  Folders never overlap, so no file is indexed twice; a
+        collection inside a folder stays one, and the folder's scan skips it."""
         path = _norm_path(path)
         conn = self._conn()
         inner = []
-        for rid, rpath, rname in conn.execute("SELECT id, path, name FROM root").fetchall():
+        for rid, rkind, rpath, rname in conn.execute(
+                "SELECT id, kind, path, name FROM root").fetchall():
             if os.path.normcase(rpath) == os.path.normcase(path):
                 return rid, 'exists', rname
-            if _is_inside(path, rpath):
+            if _is_inside(path, rpath) and not (kind == 'collection' and rkind != 'collection'):
                 return rid, 'inside', rname
-            if _is_inside(rpath, path):
+            if _is_inside(rpath, path) and rkind != 'collection':
                 inner.append((rid, rpath))
         if not name:
             name = os.path.basename(path) or path
@@ -602,6 +723,8 @@ class Library:
             conn.execute("DELETE FROM file WHERE root_id=?", (root_id,))
             conn.execute("DELETE FROM study_root WHERE root_id=?", (root_id,))
             conn.execute("DELETE FROM root WHERE id=?", (root_id,))
+            conn.execute("DELETE FROM meta WHERE key IN (?, ?)",
+                         (f"manifest:{root_id}", f"entries:{root_id}"))
             self._prune(conn)
         self._online.pop(root_id, None)
 
@@ -635,11 +758,11 @@ class Library:
                'files': 0, 'read': 0, 'added': 0, 'removed': 0, 'seconds': 0.0,
                'pool_error': None}
         conn = self._conn()
-        row = conn.execute("SELECT path FROM root WHERE id=?", (root_id,)).fetchone()
+        row = conn.execute("SELECT path, kind FROM root WHERE id=?", (root_id,)).fetchone()
         if row is None:
             res['missing'] = True
             return res
-        root_path = row[0]
+        root_path, is_collection = row[0], row[1] == 'collection'
         online = os.path.isdir(root_path)
         self._online[root_id] = online
         if not online:
@@ -650,7 +773,9 @@ class Library:
         is_cancelled = cancel.is_set if cancel is not None else (lambda: False)
         if progress:
             progress(0, 0, False)
-        found = _walk_candidates(root_path, is_cancelled)
+        found = _walk_candidates(root_path, is_cancelled, {
+            os.path.normcase(p) for (p,) in conn.execute(
+                "SELECT path FROM root WHERE kind='collection'") if _is_inside(p, root_path)})
         if is_cancelled():
             res['cancelled'] = True
             return res
@@ -658,8 +783,15 @@ class Library:
         known = {rel: (fid, size, mt) for fid, rel, size, mt in conn.execute(
             "SELECT id, relpath, size, mtime_ns FROM file WHERE root_id=?", (root_id,))}
         gone = [known[rel][0] for rel in known if rel not in found]
+        # Files indexed up to v4.3 with an ID made from the folder's path are
+        # read once more, for one that survives a move.
+        old_ids = {} if is_collection else dict(conn.execute(
+            "SELECT f.relpath, se.study_uid FROM file f "
+            "JOIN series se ON se.series_uid = f.series_uid WHERE f.root_id=? "
+            "AND (f.series_uid LIKE 'x-series-%' OR se.study_uid LIKE 'x-study-%')", (root_id,)))
         todo = sorted(rel for rel, sig in found.items()
-                      if rel not in known or known[rel][1:] != sig)
+                      if rel not in known or known[rel][1:] != sig or rel in old_ids)
+        synthetic = _SyntheticIds(conn, root_id, root_path, found, is_collection)
         res['files'], res['removed'] = len(found), len(gone)
 
         if gone:
@@ -691,6 +823,10 @@ class Library:
                 if r is None:
                     files.append((root_id, rel, size, mt, None, None, None))
                     continue
+                if not (r['study_uid'] and r['series_uid']):
+                    synthetic.fill_in(rel, r)
+                if rel in old_ids and old_ids[rel] != r['study_uid']:
+                    synthetic.renamed[old_ids[rel]] = r['study_uid']
                 if r['study_uid'] not in seen_studies:
                     seen_studies.add(r['study_uid'])
                     studies.append((r['study_uid'], r['patient_name'], r['patient_id'],
@@ -703,7 +839,7 @@ class Library:
                                    r['series_desc'], r['modality'], r['body_part']))
                 files.append((root_id, rel, size, mt, r['sop_uid'], r['series_uid'],
                               r['instance_number']))
-                res['added'] += 1
+                res['added'] += rel not in old_ids
             done += len(recs)
             since_notify += len(recs)
             committed = False
@@ -720,10 +856,14 @@ class Library:
         res['cancelled'] = is_cancelled()
         flush()
         with conn:
+            for old, new in synthetic.renamed.items():
+                self._move_user_entry(conn, old, new)
             self._summarise_root(conn, root_id)
             self._prune(conn)
             if not res['cancelled']:
                 conn.execute("UPDATE root SET last_scan=? WHERE id=?", (time.time(), root_id))
+        if is_collection and not res['cancelled']:
+            self.sync_collection(root_id)
         res['seconds'] = time.monotonic() - t0
         return res
 
@@ -895,6 +1035,266 @@ class Library:
                 "status=CASE WHEN status=? THEN ? ELSE status END",
                 (study_uid, STATUS_ACTIVE, time.time(), STATUS_UNREAD, STATUS_ACTIVE))
 
+    # ── small settings ────────────────────────────────────────
+    def setting(self, key, default=''):
+        row = self._conn().execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return default if row is None else row[0]
+
+    def set_setting(self, key, value):
+        conn = self._conn()
+        with conn:
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", (key, str(value)))
+
+    # ── collections ───────────────────────────────────────────
+    def create_collection(self, name, home, ctype='general'):
+        """Make an empty collection, a new folder below `home` -> its root id.
+
+        Raises FileExistsError when a folder of that name is in use, ValueError
+        for a name no folder can have or a place inside another collection,
+        OSError when the folder cannot be made."""
+        name = str(name).strip()
+        folder_name = hvc.collection_dir_name(name)
+        if not folder_name:
+            raise ValueError("name")
+        folder = os.path.join(_norm_path(home), folder_name)
+        for (path,) in self._conn().execute("SELECT path FROM root WHERE kind='collection'"):
+            if _is_inside(folder, path):
+                raise ValueError("inside a collection")
+        if os.path.lexists(folder) and not (os.path.isdir(folder) and not os.listdir(folder)):
+            raise FileExistsError(errno.EEXIST, "folder exists")
+        os.makedirs(folder, exist_ok=True)
+        digest = hvc.save_manifest(folder, hvc.new_manifest(name, ctype))
+        rid, _outcome, _detail = self.add_root(folder, kind='collection', name=name, ctype=ctype)
+        self._online[rid] = True
+        self.set_setting(f"manifest:{rid}", digest)
+        return rid
+
+    def adopt_collection(self, folder):
+        """List a collection that exists on disk (made on another PC, or taken
+        off the list before) -> as add_root.  Its entries come in with the scan."""
+        man, _digest = hvc.load_manifest(folder)
+        if man is None:
+            raise ValueError("not a collection")
+        name = str(man.get('name') or '').strip() or os.path.basename(_norm_path(folder))
+        ctype = str(man.get('type') or 'general')
+        rid, outcome, detail = self.add_root(folder, kind='collection', name=name, ctype=ctype)
+        if outcome == 'exists':
+            conn = self._conn()
+            with conn:            # it had been registered as an ordinary folder
+                if conn.execute("UPDATE root SET kind='collection', name=?, ctype=? "
+                                "WHERE id=? AND kind<>'collection'", (name, ctype, rid)).rowcount:
+                    outcome, detail = 'added', 0
+        return rid, outcome, detail
+
+    def folders_around(self, path):
+        """Registered folders that `path` lies in: they need a scan when a
+        collection there comes or goes."""
+        path = _norm_path(path)
+        return [rid for rid, p in self._conn().execute(
+            "SELECT id, path FROM root WHERE kind<>'collection'") if _is_inside(path, p)]
+
+    def _collection_path(self, root_id):
+        row = self._conn().execute("SELECT path FROM root WHERE id=? AND kind='collection'",
+                                   (root_id,)).fetchone()
+        if row is None:
+            raise ValueError("not a collection")
+        return row[0]
+
+    def copy_plan(self, root_id, study_uid, source_id):
+        """What copying a study from the folder `source_id` into a collection
+        takes (for hv_collection.copy_studies), or None if it has no files there."""
+        target, source = self._collection_path(root_id), self.root_path(source_id)
+        conn = self._conn()
+        info = conn.execute("SELECT patient_name, patient_id, study_date FROM study "
+                            "WHERE study_uid=?", (study_uid,)).fetchone()
+        if source is None or info is None:
+            return None
+        files, series, seen = [], {}, set()
+        for rel, size, sop, suid, number, desc in conn.execute(
+                "SELECT f.relpath, f.size, f.sop_uid, se.series_uid, se.number, se.description "
+                "FROM file f JOIN series se ON se.series_uid = f.series_uid "
+                "WHERE se.study_uid=? AND f.root_id=? "
+                "ORDER BY se.number IS NULL, se.number, se.series_uid, "
+                "         f.instance_number IS NULL, f.instance_number, f.relpath",
+                (study_uid, source_id)):
+            if sop and sop in seen:
+                continue
+            seen.add(sop)
+            sdir = hvc.series_dir_name(number, desc, suid)
+            if _synthetic(suid) or _synthetic(study_uid):
+                series[sdir] = suid
+            files.append({'path': _abs(source, rel), 'size': size, 'sop': sop, 'dir': sdir})
+        if not files:
+            return None
+        have = conn.execute(
+            "SELECT f.sop_uid, f.relpath FROM file f JOIN series se ON se.series_uid = f.series_uid "
+            "WHERE se.study_uid=? AND f.root_id=? AND f.sop_uid IS NOT NULL",
+            (study_uid, root_id)).fetchall()
+        folder = ''
+        try:
+            man, _digest = hvc.load_manifest(target)
+            folder = hvc.entry_dir((man or {'studies': {}})['studies'].get(study_uid) or {})
+        except (OSError, ValueError):
+            pass
+        return {'study_uid': study_uid, 'files': files, 'series': series,
+                'dir': folder or hvc.study_dir_name(*info, study_uid),
+                'have': [(sop, _abs(target, rel)) for sop, rel in have]}
+
+    def register_copy(self, root_id, plan):
+        """Enter a study in collection.json before its files arrive."""
+        folder = self._collection_path(root_id)
+        with self._manifest_lock:
+            man, digest = self._load_or_replace(folder, root_id)
+            entry = man['studies'].setdefault(
+                plan['study_uid'], {'added': time.strftime('%Y-%m-%dT%H:%M:%S')})
+            entry['dir'] = plan['dir']
+            if plan['series']:
+                entry['series'] = {**(entry.get('series') or {}), **plan['series']}
+            mine = digest == self.setting(f"manifest:{root_id}")
+            written = hvc.save_manifest(folder, man)
+            if mine:            # else sync_collection still has to take in what others wrote
+                self.set_setting(f"manifest:{root_id}", written)
+
+    def _load_or_replace(self, folder, root_id):
+        """collection.json, or a new one where there is none to go by."""
+        try:
+            man, digest = hvc.load_manifest(folder)
+        except hvc.DamagedManifest:
+            hvc.set_manifest_aside(folder)
+            man, digest = None, ''
+        if man is None:
+            name, ctype = self._conn().execute(
+                "SELECT name, ctype FROM root WHERE id=?", (root_id,)).fetchone()
+            man = hvc.new_manifest(name, ctype or 'general')
+        return man, digest
+
+    def sync_collection(self, root_id):
+        """Bring collection.json and this library into step -> whether it worked.
+
+        What someone else wrote there (another PC, the collection's life
+        before it was listed here) is taken in first; then the file gets what
+        this library knows.  It is only written when that differs.
+        A collection that cannot be reached catches up at its next scan."""
+        conn = self._conn()
+        try:
+            folder = self._collection_path(root_id)
+            if not os.path.isdir(folder):
+                return False
+            with self._manifest_lock:
+                man, digest = self._load_or_replace(folder, root_id)
+                if digest and digest != self.setting(f"manifest:{root_id}"):
+                    self._take_in(root_id, man)
+                    # Also when the file cannot be written below: a tag removed
+                    # here must not come back at every scan.
+                    self._agree(root_id, man, digest)
+                before = json.dumps(man, sort_keys=True)
+                man['name'] = conn.execute("SELECT name FROM root WHERE id=?",
+                                           (root_id,)).fetchone()[0]
+                listed = dict(conn.execute(
+                    "SELECT study_uid, subdir FROM study_root WHERE root_id=?", (root_id,)))
+                for uid, sub in listed.items():
+                    entry = man['studies'].setdefault(
+                        uid, {'added': time.strftime('%Y-%m-%dT%H:%M:%S')})
+                    if not hvc.entry_dir(entry) and sub:
+                        entry['dir'] = sub.split('/')[0]
+                    user = conn.execute(
+                        "SELECT status, flagged, comment, tags, opened_at FROM study_user "
+                        "WHERE study_uid=?", (uid,)).fetchone()
+                    if user is not None:
+                        hvc.user_to_entry(entry, user)
+                for uid in [u for u in man['studies'] if u not in listed]:
+                    sub = hvc.entry_dir(man['studies'][uid])
+                    if not sub or not os.path.isdir(os.path.join(folder, sub)):
+                        del man['studies'][uid]          # its copy is gone
+                if not digest or json.dumps(man, sort_keys=True) != before:
+                    self._agree(root_id, man, hvc.save_manifest(folder, man))
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def _agree(self, root_id, man, digest):
+        """Remember collection.json as it is now: the next change to it, or
+        here, is told from what was the same on both sides."""
+        base = {'name': man.get('name'),
+                'studies': {uid: hvc.entry_to_user(e) for uid, e in man['studies'].items()
+                            if hvc.has_user_part(e)}}
+        conn = self._conn()
+        with conn:
+            conn.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", [
+                (f"manifest:{root_id}", digest),
+                (f"entries:{root_id}", json.dumps(base, ensure_ascii=False))])
+
+    def _take_in(self, root_id, man):
+        """Bring in what was changed in collection.json since _agree."""
+        base = json.loads(self.setting(f"entries:{root_id}", '{}'))
+        known = base.get('studies', {})
+        conn = self._conn()
+        with conn:
+            for uid, entry in man['studies'].items():
+                if not hvc.has_user_part(entry):
+                    continue
+                row = conn.execute("SELECT status, flagged, comment, tags, opened_at "
+                                   "FROM study_user WHERE study_uid=?", (uid,)).fetchone()
+                mine = row or hvc.NO_ENTRY
+                new = hvc.merge_user(known.get(uid), mine, hvc.entry_to_user(entry))
+                if new != mine:
+                    conn.execute("INSERT OR REPLACE INTO study_user(study_uid, status, flagged, "
+                                 "comment, tags, opened_at) VALUES(?, ?, ?, ?, ?, ?)", (uid,) + new)
+            name = str(man.get('name') or '').strip()
+            if name and name != base.get('name'):
+                conn.execute("UPDATE root SET name=? WHERE id=?", (name, root_id))
+
+    def trash_list(self, root_id, study_uid):
+        """What to send to the recycle bin to take a study out of a collection:
+        its folder when nothing else is in it, otherwise its files one by one."""
+        folder = self._collection_path(root_id)
+        conn = self._conn()
+        rels = {rel for (rel,) in conn.execute(
+            "SELECT f.relpath FROM file f JOIN series se ON se.series_uid = f.series_uid "
+            "WHERE f.root_id=? AND se.study_uid=?", (root_id, study_uid))}
+        row = conn.execute("SELECT subdir FROM study_root WHERE root_id=? AND study_uid=?",
+                           (root_id, study_uid)).fetchone()
+        sub = row[0] if row else ''
+        if sub:
+            top = _abs(folder, sub)
+            on_disk = {os.path.relpath(os.path.join(d, n), folder).replace(os.sep, '/')
+                       for d, _dirs, names in os.walk(top) for n in names
+                       if not hvc.is_clutter(n)}
+            if on_disk <= rels:
+                return [top] if os.path.isdir(top) else []
+        return [p for p in (_abs(folder, rel) for rel in sorted(rels)) if os.path.lexists(p)]
+
+    def forget_copy(self, root_id, study_uid):
+        """Drop a study's rows for a collection once its files are gone."""
+        folder = self._collection_path(root_id)
+        conn = self._conn()
+        row = conn.execute("SELECT subdir FROM study_root WHERE root_id=? AND study_uid=?",
+                           (root_id, study_uid)).fetchone()
+        with conn:
+            conn.execute("DELETE FROM file WHERE root_id=? AND series_uid IN "
+                         "(SELECT series_uid FROM series WHERE study_uid=?)", (root_id, study_uid))
+            self._summarise_root(conn, root_id)
+            self._prune(conn)
+        sub = row[0] if row else ''
+        while sub:                                # folders this leaves empty
+            try:
+                os.rmdir(_abs(folder, sub))
+            except FileNotFoundError:
+                pass
+            except OSError:
+                break
+            sub = sub.rpartition('/')[0]
+        try:
+            with self._manifest_lock:
+                man, digest = hvc.load_manifest(folder)
+                if man is not None and man['studies'].pop(study_uid, None) is not None:
+                    mine = digest == self.setting(f"manifest:{root_id}")
+                    written = hvc.save_manifest(folder, man)
+                    if mine:
+                        self.set_setting(f"manifest:{root_id}", written)
+        except (OSError, ValueError):
+            pass
+
     # ── export / import ───────────────────────────────────────
     def export_to(self, dest_path):
         """Write a copy of the whole library (folder list, index, user entries)
@@ -1022,34 +1422,46 @@ class Library:
             self._summarise_root(conn, root_id)
 
     def _merge_user_entries(self, src):
-        """Bring in status, star, memo and tags.  Where both sides have an
-        entry: the further status, a star from either, both tag lists, and the
-        memo already here unless it is empty."""
+        rows = src.execute("SELECT study_uid, status, flagged, comment, tags, opened_at "
+                           "FROM study_user").fetchall()
         conn = self._conn()
-        changed = 0
         with conn:
-            for uid, status, flagged, comment, tags, opened in src.execute(
-                    "SELECT study_uid, status, flagged, comment, tags, opened_at "
-                    "FROM study_user").fetchall():
-                comment, tags = comment or '', tags or ''
-                cur = conn.execute(
-                    "SELECT status, flagged, comment, tags, opened_at FROM study_user "
-                    "WHERE study_uid=?", (uid,)).fetchone()
-                if cur is None:
-                    new = (status or 0, flagged or 0, comment, tags, opened)
-                else:
-                    both = [t.strip() for t in (cur[3] + ',' + tags).split(',')]
-                    new = (max(cur[0], status or 0), max(cur[1], flagged or 0),
-                           cur[2] or comment,
-                           ', '.join(dict.fromkeys(t for t in both if t)),
-                           max((t for t in (cur[4], opened) if t is not None), default=None))
-                    if new == tuple(cur):
-                        continue
-                conn.execute(
-                    "INSERT OR REPLACE INTO study_user(study_uid, status, flagged, comment, "
-                    "tags, opened_at) VALUES(?, ?, ?, ?, ?, ?)", (uid,) + new)
-                changed += 1
+            return self._merge_entries(conn, rows)
+
+    @staticmethod
+    def _merge_entries(conn, rows):
+        """Bring in status, star, memo and tags -> number of studies changed.
+        Where both sides have an entry: the further status, a star from
+        either, both tag lists, and the memo already here unless it is empty."""
+        changed = 0
+        for uid, status, flagged, comment, tags, opened in rows:
+            comment, tags = comment or '', tags or ''
+            cur = conn.execute(
+                "SELECT status, flagged, comment, tags, opened_at FROM study_user "
+                "WHERE study_uid=?", (uid,)).fetchone()
+            if cur is None:
+                new = (status or 0, flagged or 0, comment, tags, opened)
+            else:
+                both = [t.strip() for t in (cur[3] + ',' + tags).split(',')]
+                new = (max(cur[0], status or 0), max(cur[1], flagged or 0),
+                       cur[2] or comment,
+                       ', '.join(dict.fromkeys(t for t in both if t)),
+                       max((t for t in (cur[4], opened) if t is not None), default=None))
+                if new == tuple(cur):
+                    continue
+            conn.execute(
+                "INSERT OR REPLACE INTO study_user(study_uid, status, flagged, comment, "
+                "tags, opened_at) VALUES(?, ?, ?, ?, ?, ?)", (uid,) + new)
+            changed += 1
         return changed
+
+    @classmethod
+    def _move_user_entry(cls, conn, old_uid, new_uid):
+        row = conn.execute("SELECT status, flagged, comment, tags, opened_at FROM study_user "
+                           "WHERE study_uid=?", (old_uid,)).fetchone()
+        if row is not None and old_uid != new_uid:
+            cls._merge_entries(conn, [(new_uid,) + tuple(row)])
+            conn.execute("DELETE FROM study_user WHERE study_uid=?", (old_uid,))
 
     # ── maintenance ───────────────────────────────────────────
     def clear_index(self):
@@ -1068,6 +1480,7 @@ class Library:
         with conn:
             for t in _INDEX_TABLES + ('root', 'study_user'):
                 conn.execute(f"DELETE FROM {t}")
+            conn.execute("DELETE FROM meta WHERE key<>'schema_version'")
         self._online.clear()
         try:
             conn.execute("VACUUM")

@@ -4517,6 +4517,7 @@ class DicomViewer(QMainWindow):
                 get_executor=_get_pool, discard_executor=_discard_pool_if, log=_log,
                 export_dir=_program_dir())
             self.library_page.open_files.connect(self._open_from_library)
+            self.library_page.copies_leaving.connect(self._close_sources)
             self.library_page.message.connect(
                 lambda m: self.statusBar().showMessage(m, 8000))
             self._stack.addWidget(self.library_page)
@@ -5760,6 +5761,14 @@ class DicomViewer(QMainWindow):
                       and self._stack.currentWidget() is self.library_page)
         self._select_tab('library' if on_library else self._session)
         self._update_tab_strip()
+
+    def _close_sources(self, sources):
+        """Close the tabs of studies whose files are about to be deleted (taken
+        out of a collection): slices not read yet could not be shown any more."""
+        for session in [s for s in self._sessions if s.source in sources]:
+            self._close_session(session)
+        for key in sources:
+            _header_cache.pop(key, None)
 
     def _tab_menu(self, pos):
         i = self._tabs.tabAt(pos)

@@ -1,0 +1,430 @@
+"""Tests for collections on the library page.  Runs without a display."""
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from datetime import date, timedelta
+from unittest import mock
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+try:
+    from PyQt6.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl
+    from PyQt6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox
+    import hv_library_ui
+    from hv_library_ui import LibraryPage, _NewCollectionDialog
+    HAVE_QT = True
+except ImportError:
+    HAVE_QT = False
+import hv_collection as hvc                         # noqa: E402
+from hv_library import Library                      # noqa: E402
+from make_dicom import write_study                  # noqa: E402
+
+
+@unittest.skipUnless(HAVE_QT, "PyQt6 is not installed")
+class CollectionPageTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication(sys.argv[:1])
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='hvcui-')
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.data = os.path.join(self.tmp, 'reading')
+        self.home = os.path.join(self.tmp, 'HwangViewer Library')
+        day = lambda n: (date.today() - timedelta(days=n)).strftime('%Y%m%d')
+        self.kim, self.kim_series = write_study(
+            os.path.join(self.data, 'kim'), series=[(2, 'T2', 3), (9, 'Arterial', 4)],
+            patient_name='김영희', patient_id='P1', modality='MR', study_date=day(0))
+        self.lee, _ = write_study(os.path.join(self.data, 'lee'), series=[(2, 'Lung', 5)],
+                                  patient_name='이철수', patient_id='P2', study_date=day(3))
+        self.lib = Library(os.path.join(self.tmp, 'db', 'library.db'))
+        self.messages, self.opened, self.warnings, self.trashed, self.logged = [], [], [], [], []
+        strings = hv_library_ui.STRINGS['en']
+        self.page = LibraryPage(self.lib, lambda k: strings.get(k, k),
+                                os.path.join(self.tmp, 'thumbs'), log=self.logged.append)
+        self.page._warn = self.warnings.append
+        self.page._trash = self.trash              # never the real recycle bin
+        self.page.message.connect(self.messages.append)
+        self.page.open_files.connect(lambda *a: self.opened.append(a))
+        self.page.resize(1400, 900)
+        self.page.show()
+        self.addCleanup(self._close)
+        self.page.add_folders([self.data])
+        self.wait()
+        self.src = self.lib.roots()[0]['id']
+
+    def _close(self):
+        self.page.shutdown()
+        self.page.close()
+        self.page.deleteLater()
+        self.pump(0.05)
+        self.lib.close()
+
+    def trash(self, path):
+        bin_dir = os.path.join(self.tmp, 'bin', str(len(self.trashed)))
+        os.makedirs(bin_dir)
+        shutil.move(path, bin_dir)
+        self.trashed.append(path)
+        return True
+
+    def pump(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            self.app.processEvents()
+            time.sleep(0.005)
+
+    def wait(self):
+        self.pump(0.05)
+        end = time.time() + 30
+        while (self.page.scanner.busy() or self.page.copier.busy()) and time.time() < end:
+            self.pump(0.02)
+            if not (self.page.scanner.busy() or self.page.copier.busy()):
+                self.pump(0.1)               # a finished copy starts a scan
+        self.pump(0.1)
+
+    def make(self, name='HCC'):
+        rid, problem = self.page.new_collection(name, self.home)
+        self.assertEqual(problem, '')
+        return rid
+
+    def show(self, rid):
+        item = self.item(rid)
+        self.page.tree.setCurrentItem(item)
+        self.pump(0.15)
+
+    def item(self, rid):
+        tree = self.page.tree
+        for i in range(tree.topLevelItemCount()):
+            top = tree.topLevelItem(i)
+            for k in range(top.childCount()):
+                if top.child(k).data(0, Qt.ItemDataRole.UserRole) == ('root', rid):
+                    return top.child(k)
+        self.fail('not in the tree')
+
+    def shown(self):
+        proxy = self.page.proxy
+        return [self.page._row_at(proxy.index(i, 0))['study_uid']
+                for i in range(proxy.rowCount())]
+
+    def select(self, uid):
+        src = self.page.model.index(self.page.model.row_of(uid), 0)
+        self.page.table.selectRow(self.page.proxy.mapFromSource(src).row())
+        self.pump(0.12)
+
+    def manifest(self, rid):
+        with open(os.path.join(self.lib.root_path(rid), 'collection.json'), encoding='utf-8') as f:
+            return json.load(f)
+
+    # ── making and filling ────────────────────────────────────
+    def test_make_fill_look_and_open(self):
+        rid = self.make()
+        entry = self.item(rid)
+        self.assertEqual(entry.parent().text(0), 'Collections')
+        self.assertEqual((entry.text(0), entry.text(1)), ('HCC', '0'))
+        self.show(rid)
+        self.assertEqual(self.page.stack.currentIndex(), 2)
+        self.assertIn('Drag studies', self.page.note.text())
+
+        self.page.add_to_collection([self.kim, self.lee], rid)
+        self.wait()
+        self.assertEqual(self.warnings, [])
+        self.assertIn("Copied to 'HCC'  —  12 new files, 0 already there", self.messages[-1])
+        self.assertFalse(self.page.scan_box.isVisible())
+        self.assertEqual(self.shown(), [self.kim, self.lee])
+        self.assertEqual(self.item(rid).text(1), '2')
+        self.assertEqual(self.item(rid).childCount(), 0)       # not our per-study folders
+        row = self.page.model.rows[self.page.model.row_of(self.kim)]
+        self.assertEqual(set(row['loc_text'].split(', ')), {'reading › kim', 'HCC'})
+
+        # Opened from the collection: its own copies.
+        self.select(self.kim)
+        self.page.open_current()
+        paths, key, _series = self.opened[-1]
+        self.assertEqual(len(paths), 7)
+        self.assertTrue(all(p.startswith(self.home + os.sep) for p in paths))
+        self.assertEqual(key, f'study:{self.kim}@{rid}')
+
+        self.page.add_to_collection([self.kim], rid)             # its only other place is the source
+        self.wait()
+        self.assertIn('0 new files, 7 already there', self.messages[-1])
+        self.assertFalse([m for m in self.logged if 'HCC' in m or self.tmp in m])   # counts only
+
+    def test_dialog_checks_name_and_place(self):
+        with mock.patch.object(hvc, 'synced_folder', return_value=True):
+            dlg = _NewCollectionDialog(self.page._tr, self.home, lambda *a: '', self.page)
+            self.assertIn('cloud', dlg.problem.text())
+        made = []
+
+        def create(name, home):
+            rid, problem = self.page.new_collection(name, home)
+            made.append(rid)
+            return problem
+        dlg = _NewCollectionDialog(self.page._tr, self.home, create, self.page)
+        self.assertEqual(dlg.problem.text(), '')
+        self.assertFalse(dlg.ok.isEnabled())
+        dlg.name.setText('???')
+        self.assertFalse(dlg.ok.isEnabled())
+        os.makedirs(os.path.join(self.home, 'taken', 'x'))
+        dlg.name.setText('taken')
+        dlg.accept()
+        self.assertIn('already a folder', dlg.problem.text())
+        self.assertEqual(dlg.result(), 0)                       # still open
+        dlg.name.setText('증례: 간')
+        dlg.accept()
+        self.assertEqual(dlg.result(), 1)
+        self.assertEqual(self.page._roots[made[-1]]['name'], '증례: 간')
+        self.assertEqual(self.page._collection_home(), self.home)     # remembered
+
+    def test_default_place_is_not_a_synced_one(self):
+        cloud = os.path.join(self.tmp, 'OneDrive - Hospital', 'Documents')
+        with mock.patch.object(hv_library_ui.QStandardPaths, 'writableLocation',
+                               return_value=cloud):
+            self.assertFalse(hvc.synced_folder(hv_library_ui._default_collection_home()))
+        plain = os.path.join(self.tmp, 'Documents')
+        with mock.patch.object(hv_library_ui.QStandardPaths, 'writableLocation',
+                               return_value=plain):
+            self.assertEqual(hv_library_ui._default_collection_home(),
+                             os.path.join(plain, 'HwangViewer Library'))
+
+    def test_new_collection_from_the_study_menu_takes_the_selection(self):
+        def fill(dlg):
+            dlg.home = self.home
+            dlg.name.setText('from menu')
+            dlg.accept()
+            return dlg.result()
+        with mock.patch.object(_NewCollectionDialog, 'exec', fill):
+            self.page.new_collection_dialog([self.lee])
+        self.wait()
+        rid = next(r['id'] for r in self.lib.roots() if r['name'] == 'from menu')
+        self.show(rid)
+        self.assertEqual(self.shown(), [self.lee])
+
+    def test_menu_entries(self):
+        a, b = self.make('a & b'), self.make('b')
+        self.page.add_to_collection([self.kim], a)
+        self.wait()
+        self.select(self.kim)
+        targets, out = self.page._collection_actions(QMenu(self.page))
+        self.assertEqual([(x.text(), t) for x, t in targets.items()],
+                         [('a && b', a), ('b', b), ('New collection…', None)])
+        self.assertIsNone(out)                                  # a folder is shown, not a collection
+        self.show(a)
+        targets, out = self.page._collection_actions(QMenu(self.page))
+        self.assertEqual([x.isEnabled() for x in targets], [False, True, True])
+        self.assertTrue(out.isEnabled())
+
+    # ── drag and drop ─────────────────────────────────────────
+    def drag(self, mime, pos, kind):
+        args = (Qt.DropAction.CopyAction | Qt.DropAction.MoveAction, mime,
+                Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        ev = kind(QPointF(pos) if kind is QDropEvent else pos, *args)
+        ev.ignore()
+        {QDragEnterEvent: self.page.tree.dragEnterEvent, QDragMoveEvent: self.page.tree.dragMoveEvent,
+         QDropEvent: self.page.tree.dropEvent}[kind](ev)
+        return ev
+
+    def test_studies_are_dropped_on_a_collection(self):
+        rid = self.make()
+        table, tree = self.page.table, self.page.tree
+        table.selectAll()
+        mime = self.page.proxy.mimeData(table.selectionModel().selectedIndexes())
+        on_it = tree.visualItemRect(self.item(rid)).center()
+        on_folder = tree.visualItemRect(self.item(self.src)).center()
+
+        self.assertTrue(self.drag(mime, on_it, QDragEnterEvent).isAccepted())
+        self.assertFalse(self.drag(mime, on_folder, QDragMoveEvent).isAccepted())
+        self.assertFalse(self.drag(mime, on_folder, QDropEvent).isAccepted())
+        self.assertTrue(self.drag(mime, on_it, QDragMoveEvent).isAccepted())
+        self.assertEqual(tree._target, rid)
+        self.page.reload()                                      # a scan rebuilds the tree meanwhile
+        tree.grab()                                             # ...and it is drawn
+        self.assertEqual(self.drag(mime, on_it, QDropEvent).dropAction(), Qt.DropAction.CopyAction)
+        self.assertIsNone(tree._target)
+        self.wait()
+        self.show(rid)
+        self.assertEqual(self.shown(), [self.kim, self.lee])
+
+        # Folders from Explorer still belong to the page.
+        files = QMimeData()
+        files.setUrls([QUrl.fromLocalFile(self.data)])
+        self.assertFalse(self.drag(files, on_it, QDragEnterEvent).isAccepted())
+
+    # ── what the user enters ──────────────────────────────────
+    def test_entries_reach_the_collection_and_its_name_follows(self):
+        rid = self.make()
+        self.page.add_to_collection([self.kim], rid)
+        self.wait()
+        self.select(self.kim)
+        self.page._sync_timer.setInterval(50)
+        QTest.keyClicks(self.page.memo, 'S8 HCC')
+        self.page._flush_edits()
+        self.page._on_star_clicked(True)
+        self.pump(0.4)
+        entry = self.manifest(rid)['studies'][self.kim]
+        self.assertEqual((entry['memo'], entry['flagged']), ('S8 HCC', True))
+
+        # Still pending when the window closes: written then.
+        self.page._sync_timer.setInterval(60000)
+        self.page._on_status_clicked(2)
+        self.assertNotEqual(self.manifest(rid)['studies'][self.kim]['status'], 'done')
+        self.page.shutdown()
+        self.assertEqual(self.manifest(rid)['studies'][self.kim]['status'], 'done')
+
+    # ── taking out and deleting ───────────────────────────────
+    def test_take_out_sends_only_the_copies_to_the_bin(self):
+        rid = self.make()
+        self.page.add_to_collection([self.kim, self.lee], rid)
+        self.wait()
+        self.show(rid)
+        folder = self.lib.root_path(rid)
+        copies = os.path.dirname(self.lib.study_files(self.kim, rid)[0])
+        leaving = []
+        self.page.copies_leaving.connect(
+            lambda keys: leaving.append((keys, os.path.isdir(copies))))
+        self.assertTrue(self.page.take_out(rid, [self.kim]))
+        self.assertEqual(leaving, [([f'study:{self.kim}@{rid}'], True)])     # told before they go
+        self.assertEqual(self.shown(), [self.lee])
+        self.assertEqual(len(self.trashed), 1)
+        self.assertTrue(self.trashed[0].startswith(folder + os.sep))
+        self.assertEqual(len(os.listdir(folder)), 2)            # the other study, collection.json
+        self.assertTrue(os.path.isfile(os.path.join(self.data, 'kim', 'S002', 'IM0001.dcm')))
+        self.wait()
+        self.assertEqual(self.shown(), [self.lee])
+
+        self.page._trash = lambda path: False                   # a drive without a recycle bin
+        self.assertFalse(self.page.take_out(rid, [self.lee]))
+        self.assertEqual(len(self.warnings), 1)
+        self.wait()
+        self.assertEqual(self.shown(), [self.lee])              # nothing lost, still listed
+
+    def test_confirmation_says_when_it_is_the_last_copy(self):
+        rid = self.make()
+        self.page.add_to_collection([self.kim], rid)
+        self.wait()
+        asked = []
+        with mock.patch.object(QMessageBox, 'question', side_effect=lambda *a: (
+                asked.append(a[2]), QMessageBox.StandardButton.Cancel)[1]):
+            self.page.take_out_dialog(rid, [self.kim])
+            os.rename(os.path.join(self.data, 'kim'), os.path.join(self.tmp, 'gone'))
+            self.page.take_out_dialog(rid, [self.kim])          # deleted, not scanned since
+            os.rename(os.path.join(self.tmp, 'gone'), os.path.join(self.data, 'kim'))
+            self.page.remove_folder(self.src)
+            self.page.take_out_dialog(rid, [self.kim])
+        self.assertEqual(['last copy' in a for a in asked if 'Take' in a or 'collection' in a],
+                         [False, True, True])
+        self.assertEqual(self.trashed, [])                      # cancelled
+
+    def test_delete_and_unlist(self):
+        a, b = self.make('a'), self.make('b')
+        for rid in (a, b):
+            self.page.add_to_collection([self.kim], rid)
+        self.wait()
+        path_a, path_b = self.lib.root_path(a), self.lib.root_path(b)
+        self.assertTrue(self.page.delete_collection(a))
+        self.assertEqual(self.trashed, [path_a])
+        self.assertFalse(self.page.delete_collection(self.src))  # a registered folder: never
+        self.page._trash = lambda path: False
+        self.assertFalse(self.page.delete_collection(b))
+        self.assertIn(b, self.page._roots)
+        self.wait()
+        self.page.remove_folder(b)                               # off the list, still on disk
+        self.assertTrue(os.path.isfile(os.path.join(path_b, 'collection.json')))
+        self.assertEqual([r['id'] for r in self.lib.roots()], [self.src])
+
+        # Dropping the folder that holds the collections brings them back.
+        self.page.add_folders([self.home])
+        self.wait()
+        self.assertEqual([(r['name'], r['kind']) for r in self.lib.roots()],
+                         [('b', 'collection'), ('reading', 'folder')])
+        self.assertEqual(len(self.page.model.rows[self.page.model.row_of(self.kim)]['locations']), 2)
+
+    # ── when things go wrong ──────────────────────────────────
+    def test_offline_places(self):
+        rid = self.make()
+        path = self.lib.root_path(rid)
+        os.rename(path, path + '.away')
+        self.page.add_to_collection([self.kim], rid)
+        self.assertIn('offline', self.messages[-1])
+        self.assertFalse(os.path.exists(path))
+        os.rename(path + '.away', path)
+        os.rename(self.data, self.data + '.away')
+        self.page.add_to_collection([self.kim], rid)
+        self.assertIn('not connected', self.messages[-1])
+        self.assertFalse(self.page.copier.busy())
+
+    def test_problems_are_shown_until_read(self):
+        rid = self.make()
+        with mock.patch.object(hvc.shutil, 'disk_usage', return_value=mock.Mock(free=2048)):
+            self.page.add_to_collection([self.kim], rid)
+            self.wait()
+        self.assertIn('free 2 KB', self.warnings[-1])
+        os.remove(os.path.join(self.data, 'kim', 'S002', 'IM0002.dcm'))
+        self.page.add_to_collection([self.kim], rid)
+        self.wait()
+        self.assertIn('1 file(s) could not be read', self.warnings[-1])
+        self.assertIn('6 new files', self.warnings[-1])
+
+    def test_stop_and_busy_collection_is_left_alone(self):
+        rid, other = self.make('one'), self.make('two')
+        gate, started = threading.Event(), threading.Event()
+        real = hvc._copy_file
+
+        def slow(*args):
+            started.set()
+            gate.wait(10)
+            return real(*args)
+        with mock.patch.object(hvc, '_copy_file', slow):
+            self.page.add_to_collection([self.kim], rid)
+            self.page.add_to_collection([self.kim], other)
+            started.wait(5)
+            self.pump(0.05)
+            self.assertIn('Copying: one', self.page.scan_label.text())
+            self.assertFalse(self.page.take_out(rid, [self.kim]))
+            self.assertFalse(self.page.delete_collection(other))   # queued counts too
+            self.page.stop_btn.click()
+            gate.set()
+            self.wait()
+        self.assertEqual(self.warnings, [])
+        self.assertIn('was stopped  —  1 files copied', ' '.join(self.messages))
+        self.assertEqual(len(self.lib.study_files(self.kim, rid)), 1)
+        self.assertEqual(self.lib.study_files(self.kim, other), [])
+        self.page.add_to_collection([self.kim], rid)              # goes on where it stopped
+        self.wait()
+        self.assertEqual(len(self.lib.study_files(self.kim, rid)), 7)
+
+    def test_wipe_leaves_collections_on_disk_with_their_entries(self):
+        rid = self.make()
+        self.page.add_to_collection([self.kim], rid)
+        self.wait()
+        path = self.lib.root_path(rid)
+        self.select(self.kim)
+        QTest.keyClicks(self.page.memo, 'kept')
+        self.page.wipe_all()
+        self.assertEqual(self.lib.roots(), [])
+        self.assertEqual(self.lib.setting('collection_home'), '')
+        self.page.add_folders([path])
+        self.wait()
+        self.assertEqual([r['comment'] for r in self.lib.studies()], ['kept'])
+        self.assertEqual(self.page._viewed_collection(), self.lib.roots()[0]['id'])
+
+    def test_only_collections_and_no_folder(self):
+        self.page.remove_folder(self.src)
+        self.assertEqual(self.page.stack.currentIndex(), 1)
+        rid = self.make()
+        self.assertEqual(self.page.stack.currentIndex(), 1)       # still: add a folder first
+        self.show(rid)
+        self.assertEqual(self.page.stack.currentIndex(), 2)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -514,10 +514,16 @@ class PortableTests(LibraryCase):
 
     def test_moved_folder_never_lands_on_another_folder(self):
         a, b = os.path.join(self.tmp, 'x', 'a'), os.path.join(self.tmp, 'x', 'a', 'b')
-        self.assertTrue(hv_library._overlaps(a, [b]))
-        self.assertTrue(hv_library._overlaps(b, [a]))
-        self.assertTrue(hv_library._overlaps(a.upper() if os.name == 'nt' else a, [a]))
-        self.assertFalse(hv_library._overlaps(a + '2', [a, b]))
+        clash = lambda path, others: hv_library._overlaps(
+            path, 'folder', [(o, 'folder') for o in others])
+        self.assertTrue(clash(a, [b]))
+        self.assertTrue(clash(b, [a]))
+        self.assertTrue(clash(a.upper() if os.name == 'nt' else a, [a]))
+        self.assertFalse(clash(a + '2', [a, b]))
+        # A collection may lie inside a registered folder, not the reverse.
+        self.assertFalse(hv_library._overlaps(b, 'collection', [(a, 'folder')]))
+        self.assertFalse(hv_library._overlaps(a, 'folder', [(b, 'collection')]))
+        self.assertTrue(hv_library._overlaps(b, 'folder', [(a, 'collection')]))
 
     def test_unusable_portable_file_is_left_alone(self):
         path = os.path.join(self.tmp, 'bad', hv_library.PORTABLE_NAME)

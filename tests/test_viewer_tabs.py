@@ -366,6 +366,37 @@ class ViewerTabTests(unittest.TestCase):
         self.pump(0.05)
         return QApplication.activePopupWidget()
 
+    def test_taking_a_study_out_of_a_collection_closes_its_tab(self):
+        page = self.win.library_page
+        page.add_folders([self.a, self.b])
+        self.wait_idle()
+        src = {r['name']: r['id'] for r in page._library.roots()}
+        rid, _problem = page.new_collection('set', os.path.join(self.tmp, 'home'))
+        page.add_to_collection([self.uid_a, self.uid_b], rid)
+        while page.copier.busy():
+            self.pump(0.02)
+        self.wait_idle()
+        page._trash = lambda path: shutil.rmtree(path) or True       # never the real recycle bin
+
+        for view in (('root', rid), ('root', src[os.path.basename(self.a)])):
+            page._view = page.proxy.view = view
+            page._refilter()
+            self.open_study(self.uid_a)
+        page._view = page.proxy.view = ('root', rid)
+        page._refilter()
+        self.open_study(self.uid_b)
+        self.assertEqual(len(self.titles()), 3)       # the copy of a, a itself, the copy of b
+        self.win._show_library(True)
+        page.take_out(rid, [self.uid_a])
+        self.assertEqual([s.source for s in self.win._sessions],
+                         [f'study:{self.uid_a}@{src[os.path.basename(self.a)]}',
+                          f'study:{self.uid_b}@{rid}'])
+        self.assertTrue(self.on_library())
+        page.delete_collection(rid)
+        self.assertEqual(len(self.win._sessions), 1)
+        self.assertTrue(self.on_library())
+        self.assertFalse([k for k in dv._header_cache if k.endswith(f'@{rid}')])
+
     def test_c_asks_to_close_this_patient_or_all_of_them(self):
         win = self.win
         self.assertEqual(win._close_ask_action.shortcut().toString(), 'C')
