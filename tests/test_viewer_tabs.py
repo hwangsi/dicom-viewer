@@ -515,8 +515,13 @@ class ViewerTabTests(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_QT, "PyQt6 is not installed")
 class StringTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Kept: when the application goes, LocaleManager goes with it.
+        cls.app = QApplication.instance() or QApplication(sys.argv[:1])
+
     def test_dialog_buttons_are_in_the_language_of_the_app(self):
-        app = QApplication.instance() or QApplication(sys.argv[:1])
+        app = self.app
         texts = dv._ButtonTexts()
         app.installTranslator(texts)
         self.addCleanup(app.removeTranslator, texts)
