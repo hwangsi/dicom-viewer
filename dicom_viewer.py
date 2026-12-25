@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Hwang Viewer for Radiologic Presentation v4.3.0
+Hwang Viewer for Radiologic Presentation v4.4.0
 ==========================================
 ?ㅼ튂: pip install pydicom pyqt6 numpy pylibjpeg
 
@@ -38,7 +38,7 @@ except ImportError:
     PYDICOM_OK = False
 
 APP_NAME    = "HwangViewer"
-APP_VERSION = "4.3.0"
+APP_VERSION = "4.4.0"
 
 
 # ─────────────────────────────────────────────────────────────
@@ -294,7 +294,8 @@ try:
         QDialog, QTextBrowser, QDialogButtonBox, QStackedWidget, QTabBar
     )
     from PyQt6.QtCore import (
-        Qt, QObject, pyqtSignal, QSize, QEvent, QRect, QPoint, QTimer, QSignalBlocker
+        Qt, QObject, pyqtSignal, QSize, QEvent, QRect, QPoint, QTimer, QSignalBlocker,
+        QTranslator
     )
     from PyQt6.QtGui import (
         QImage, QPixmap, QPainter, QPen, QColor,
@@ -717,6 +718,10 @@ _TRANSLATIONS = {
         'tab_close_all':        "모든 탭 닫기",
         'tab_close_one':        "이 환자만 닫기",
         'tab_close_every':      "모든 환자 닫기 ({n})",
+        'btn_ok':               "확인",
+        'btn_yes':              "예(&Y)",
+        'btn_no':               "아니요(&N)",
+        'btn_cancel':           "취소",
         'tab_limit_title':      "열린 탭이 많습니다",
         'tab_limit_body':       "스터디 탭은 {n}개까지 열 수 있습니다.\n\n가장 오래 보지 않은 탭을 닫고 열까요?\n{name}",
         'status_tab_switched':  "이미 열려 있는 탭으로 이동했습니다: {name}",
@@ -775,6 +780,10 @@ _TRANSLATIONS = {
         'tab_close_all':        "Close all tabs",
         'tab_close_one':        "Close this patient only",
         'tab_close_every':      "Close all patients ({n})",
+        'btn_ok':               "OK",
+        'btn_yes':              "&Yes",
+        'btn_no':               "&No",
+        'btn_cancel':           "Cancel",
         'tab_limit_title':      "Many tabs are open",
         'tab_limit_body':       "Up to {n} study tabs can be open.\n\nClose the tab you have not looked at for the longest and open this one?\n{name}",
         'status_tab_switched':  "Already open: switched to its tab ({name})",
@@ -833,6 +842,10 @@ _TRANSLATIONS = {
         'tab_close_all':        "Cerrar todas las pestañas",
         'tab_close_one':        "Cerrar solo este paciente",
         'tab_close_every':      "Cerrar todos los pacientes ({n})",
+        'btn_ok':               "Aceptar",
+        'btn_yes':              "&Sí",
+        'btn_no':               "&No",
+        'btn_cancel':           "Cancelar",
         'tab_limit_title':      "Hay muchas pestañas abiertas",
         'tab_limit_body':       "Se pueden abrir hasta {n} pestañas de estudios.\n\n¿Cerrar la pestaña que lleva más tiempo sin verse y abrir esta?\n{name}",
         'status_tab_switched':  "Ya estaba abierto: se cambió a su pestaña ({name})",
@@ -891,6 +904,10 @@ _TRANSLATIONS = {
         'tab_close_all':        "すべてのタブを閉じる",
         'tab_close_one':        "この患者だけ閉じる",
         'tab_close_every':      "すべての患者を閉じる ({n})",
+        'btn_ok':               "OK",
+        'btn_yes':              "はい(&Y)",
+        'btn_no':               "いいえ(&N)",
+        'btn_cancel':           "キャンセル",
         'tab_limit_title':      "開いているタブが多すぎます",
         'tab_limit_body':       "検査タブは {n} 個まで開けます。\n\n最も長く表示していないタブを閉じて開きますか？\n{name}",
         'status_tab_switched':  "すでに開いているタブに切り替えました: {name}",
@@ -949,6 +966,10 @@ _TRANSLATIONS = {
         'tab_close_all':        "关闭所有标签页",
         'tab_close_one':        "仅关闭此患者",
         'tab_close_every':      "关闭所有患者 ({n})",
+        'btn_ok':               "确定",
+        'btn_yes':              "是(&Y)",
+        'btn_no':               "否(&N)",
+        'btn_cancel':           "取消",
         'tab_limit_title':      "打开的标签页过多",
         'tab_limit_body':       "最多可打开 {n} 个检查标签页。\n\n是否关闭最久未查看的标签页并打开此检查？\n{name}",
         'status_tab_switched':  "已切换到已打开的标签页：{name}",
@@ -1018,6 +1039,17 @@ class LocaleManager(QObject):
 
 def tr(key):
     return LocaleManager.instance().tr(key)
+
+
+class _ButtonTexts(QTranslator):
+    """OK / Yes / No / Cancel in message boxes and input dialogs.  Qt asks the
+    installed translators each time it makes such a button, so the language
+    chosen in the menu applies at once and to every dialog."""
+    _KEYS = {'OK': 'btn_ok', '&Yes': 'btn_yes', '&No': 'btn_no', 'Cancel': 'btn_cancel'}
+
+    def translate(self, context, source, disambiguation=None, n=-1):
+        key = self._KEYS.get(source) if context == 'QPlatformTheme' else None
+        return tr(key) if key else None        # None: Qt's own text
 
 
 def build_overlay(ds, idx, total):
@@ -6299,6 +6331,8 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("Hwang Viewer for Radiologic Presentation")
     app.setStyle("Fusion")
+    button_texts = _ButtonTexts(app)
+    app.installTranslator(button_texts)
 
     pal = QPalette()
     pal.setColor(QPalette.ColorRole.Window,          QColor(30,  30,  30))

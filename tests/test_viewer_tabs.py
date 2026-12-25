@@ -515,6 +515,27 @@ class ViewerTabTests(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_QT, "PyQt6 is not installed")
 class StringTests(unittest.TestCase):
+    def test_dialog_buttons_are_in_the_language_of_the_app(self):
+        app = QApplication.instance() or QApplication(sys.argv[:1])
+        texts = dv._ButtonTexts()
+        app.installTranslator(texts)
+        self.addCleanup(app.removeTranslator, texts)
+        loc = dv.LocaleManager.instance()
+        self.addCleanup(setattr, loc, '_lang', loc._lang)
+        B = QMessageBox.StandardButton
+        shown = {}
+        for lang in dv._TRANSLATIONS:
+            loc._lang = lang
+            box = QMessageBox(QMessageBox.Icon.Question, 't', 'q', B.Ok | B.Yes | B.No | B.Cancel)
+            shown[lang] = [box.button(b).text() for b in (B.Ok, B.Yes, B.No, B.Cancel)]
+            box.deleteLater()
+        self.assertEqual(shown['ko'], ['확인', '예(&Y)', '아니요(&N)', '취소'])
+        self.assertEqual(shown['en'], ['OK', '&Yes', '&No', 'Cancel'])
+        self.assertEqual([len(set(v)) for v in shown.values()], [4] * 5)
+        # Everything else keeps Qt's text.
+        self.assertEqual(app.translate('QPlatformTheme', 'Save'), 'Save')
+        self.assertEqual(app.translate('Other', 'Cancel'), 'Cancel')
+
     def test_every_language_has_the_tab_strings(self):
         ref = {k for k in dv._TRANSLATIONS['ko'] if k.startswith('tab_')}
         self.assertIn('tab_limit_body', ref)
