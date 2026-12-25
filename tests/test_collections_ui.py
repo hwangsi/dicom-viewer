@@ -31,6 +31,7 @@ except ImportError:
     HAVE_QT = False
 import hv_anonymize as hva                          # noqa: E402
 import hv_collection as hvc                         # noqa: E402
+import hv_xlsx                                      # noqa: E402
 from hv_library import Library                      # noqa: E402
 from make_dicom import write_study                  # noqa: E402
 
@@ -45,7 +46,9 @@ def cells(path):
     for row in sheet.iter(f'{ns}row'):
         line = [''] * width
         for c in row:
-            line[ord(c.get('r')[0]) - 65] = c.find(f'{ns}is/{ns}t').text
+            number = c.find(f'{ns}v')
+            line[ord(c.get('r')[0]) - 65] = (c.find(f'{ns}is/{ns}t').text if number is None
+                                             else int(number.text))
         out.append(line)
     return out
 
@@ -426,6 +429,108 @@ class CollectionPageTests(unittest.TestCase):
             self.assertEqual(ask.call_count, len(answers))
             self.assertTrue(ask.call_args_list[0].args[2].endswith('.xlsx'))
             self.assertEqual([c.args for c in save.call_args_list], [(rid, saved)] if saved else [])
+
+    def test_list_of_studies(self):
+        rid, _ = self.page.new_collection('Trial', self.home, purpose='research')
+        self.page.add_to_collection([self.kim, self.lee], rid)
+        self.wait()
+        lib = self.lib
+        lib.set_fields(rid, [self.kim], {'subject': 'S-10', 'decision': 'include', 'reason': 'motion'})
+        lib.set_fields(rid, [self.lee], {'subject': 'S-9', 'decision': 'exclude', 'reason': 'motion',
+                                         'group': '=1+1', 'title': 'of another purpose'})
+        lib.set_comment(self.kim, '- 2 cm\n@S8')
+        lib.set_tags(self.kim, 'HCC, LR-4')
+        lib.set_flagged([self.kim], True)
+        self.page.reload()
+        table, book = (os.path.join(self.tmp, n) for n in ('list.csv', 'list.xlsx'))
+        for path in (table, book):
+            self.assertTrue(self.page.save_list(rid, path))
+            self.assertIn('names and IDs', self.messages[-1])
+        head, lee, kim = cells(book)
+        self.assertEqual(head, [
+            'Patient', 'ID', 'Sex', 'Age', 'Date', 'Modality', 'Description', 'Accession No.', 'Series',
+            'Images', 'Subject no.', 'Group', 'Timepoint', 'Inclusion', 'Reason', 'Status', '★',
+            'Tags', 'Memo', 'Study UID'])
+        lee, kim = dict(zip(head, lee)), dict(zip(head, kim))              # S-9 before S-10
+        self.assertEqual([lee[k] for k in ('Patient', 'ID', 'Subject no.', 'Inclusion', 'Reason')],
+                         ['이철수', 'P2', 'S-9', 'Excluded', 'motion'])
+        self.assertEqual([kim[k] for k in ('Patient', 'Subject no.', 'Inclusion', 'Reason', '★')],
+                         ['김영희', 'S-10', 'Included', '', '★'])            # the reason is not shown then
+        self.assertEqual((kim['Tags'], kim['Memo'], kim['Study UID']), ('HCC, LR-4', '- 2 cm\n@S8', self.kim))
+        self.assertEqual(kim['Date'], date.today().isoformat())
+        row = self.page.model.rows[self.page.model.row_of(self.kim)]
+        self.assertEqual((kim['Series'], kim['Images']), (row['n_series'], row['n_images']))
+        self.assertEqual(kim['Age'], int(row['age']))                      # to calculate with
+        # the same in the other file, but for what Excel would take for a formula
+        with open(table, encoding='utf-8-sig', newline='') as f:
+            rows = list(csv.reader(f))
+        same = [[str(v) for v in r] for r in cells(book)]
+        self.assertEqual([rows[1][11], rows[2][18]], ["'=1+1", "'- 2 cm\n@S8"])
+        rows[1][11], rows[2][18] = same[1][11], same[2][18]
+        self.assertEqual(rows, same)
+
+    def test_list_of_deidentified_studies(self):
+        rid, _ = self.page.new_collection('copies', self.home, ('HCC', hva.SHIFT), 'teaching')
+        self.page.add_to_collection([self.kim, self.lee], rid)
+        self.wait()
+        uid = self.lib.linking_table(rid)[0][-1]
+        self.lib.set_fields(rid, [uid], {'title': 'Liver mass', 'level': 'advanced'})
+        self.page.reload()
+        path = os.path.join(self.lib.root_path(rid), 'list.xlsx')            # goes with the folder
+        self.assertTrue(self.page.save_list(rid, path))
+        self.assertNotIn('names', self.messages[-1])
+        head, one, two = cells(path)
+        self.assertEqual(head[:3] + head[7:10], ['Patient', 'Sex', 'Age', 'Images', 'Title', 'History'])
+        self.assertFalse({'ID', 'Accession No.', 'Subject no.'} & set(head))
+        self.assertEqual((one[0], one[8], dict(zip(head, one))['Level']), ('HCC-001', 'Liver mass', 'Advanced'))
+        self.assertEqual((two[0], two[8]), ('HCC-002', ''))
+        self.assertNotIn('김영희', str(one))
+        self.page.set_purpose(rid, 'research')
+        self.assertTrue(self.page.save_list(rid, path))
+        self.assertEqual(cells(path)[0][8:10], ['Group', 'Timepoint'])       # the number is the patient's
+        # one with names in it does not
+        plain, _ = self.page.new_collection('plain', self.home)
+        self.page.add_to_collection([self.kim], plain)
+        self.wait()
+        inside = os.path.join(self.lib.root_path(rid), 'names.xlsx')
+        self.assertFalse(self.page.save_list(plain, inside))
+        self.assertFalse(os.path.exists(inside))
+        self.assertIn('names', self.warnings[-1])
+        self.assertTrue(self.page.save_list(plain, os.path.join(self.lib.root_path(plain), 'names.xlsx')))
+
+    def test_list_asked_for_from_the_menu(self):
+        plain = self.make('Liver')
+        self.page.add_to_collection([self.kim], plain)
+        self.wait()
+        anon = self.make_anonymous('copies')
+        self.page.add_to_collection([self.kim], anon)
+        self.wait()
+        path = os.path.join(self.tmp, 'OneDrive', 'x.xlsx')
+        os.makedirs(os.path.dirname(path))
+        for rid, asked in ((plain, 1), (anon, 0)):                     # no names, nothing to ask
+            choose = lambda menu, _pos: next(                                    # noqa: E731
+                a for a in menu.actions() if a.text() == 'Save list of studies…')
+            no = hv_library_ui.QMessageBox.StandardButton.Cancel
+            with mock.patch.object(hv_library_ui.QMenu, 'exec', choose), \
+                    mock.patch.object(hvc, 'synced_folder', lambda p: 'OneDrive' in p), \
+                    mock.patch.object(hv_library_ui.QFileDialog, 'getSaveFileName',
+                                      return_value=(path, "Excel (*.xlsx)")) as ask, \
+                    mock.patch.object(hv_library_ui.QMessageBox, 'question', return_value=no) as question:
+                self.page._source_menu(self.page.tree.visualItemRect(self.item(rid)).center())
+            self.assertTrue(ask.call_args.args[2].endswith(
+                f"{self.page._roots[rid]['name']} studies.xlsx"))
+            self.assertEqual(question.call_count, asked)
+            self.assertEqual(os.path.exists(path), not asked)
+
+    def test_cells_of_tables(self):
+        for text in ('=1+1', '+82', '-a', '@x', '\tx', '- 2 cm'):
+            self.assertEqual(hv_xlsx.csv_cell(text), text if text == '+82' else "'" + text)
+        for value in ('', 'a=b', '-5', '-1.5', '+3,5', 'P-1', 7, -7):
+            self.assertEqual(hv_xlsx.csv_cell(value), value)
+        path = os.path.join(self.tmp, 'x.xlsx')
+        with open(path, 'wb') as f:
+            f.write(hv_xlsx.workbook([['a', 'b', 'c'], [0, '7', None], [12, 'x' * 40000, '\x01<&\n']]))
+        self.assertEqual(cells(path), [['a', 'b', 'c'], [0, '7', ''], [12, 'x' * 32767, '<&\n']])
 
     def test_nothing_is_added_without_the_linking_table(self):
         rid = self.make_anonymous()

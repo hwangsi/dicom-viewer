@@ -2,7 +2,7 @@
 
 Excel guesses when it opens a CSV file: the patient ID 00123456 becomes
 123456, a 16-digit accession number 2.03E+15.  In a workbook each cell says
-that it is text.
+whether it is text.
 
 Standard library only, no Qt.
 """
@@ -18,6 +18,9 @@ _MAIN = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
 _REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
 _PKG = 'http://schemas.openxmlformats.org/package/2006'
 _TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.'
+_LONGEST = 32767          # characters in a cell; Excel calls a file with more of them damaged
+_FORMULA = ('=', '+', '-', '@', '\t', '\r')
+_NUMBER  = re.compile(r'[+-]?\d+([.,]\d+)?')
 _NOT_XML = re.compile('[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]')
 
 _PARTS = {
@@ -67,21 +70,36 @@ def _column(n):
     return name
 
 
-def _width(text):
-    """Of a text in a column, in characters; Korean, Chinese and Japanese ones count twice."""
-    return sum(2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in text)
+def _width(value):
+    """Of a cell in a column, in characters; Korean, Chinese and Japanese ones count twice."""
+    return max(sum(2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in line)
+               for line in str(value).split('\n'))
+
+
+def _cell(at, value, heading):
+    if isinstance(value, int):
+        return f'<c r="{at}" s="0"><v>{value}</v></c>'
+    return (f'<c r="{at}" s="{2 if heading else 1}" t="inlineStr">'
+            f'<is><t xml:space="preserve">{escape(value)}</t></is></c>')
+
+
+def csv_cell(value):
+    """Excel runs what looks like a formula in a CSV file, and some of what is
+    in a table was typed on another PC: an apostrophe makes it plain text."""
+    if isinstance(value, str) and value[:1] in _FORMULA and not _NUMBER.fullmatch(value):
+        return "'" + value
+    return value
 
 
 def workbook(rows):
-    """The .xlsx file, as bytes, of rows of text.  The first row is the heading."""
-    rows = [[_NOT_XML.sub('', '' if v is None else str(v)) for v in row] for row in rows]
+    """The .xlsx file, as bytes, of rows of text and whole numbers.  The first
+    row is the heading."""
+    rows = [[v if isinstance(v, int) else
+             _NOT_XML.sub('', '' if v is None else str(v))[:_LONGEST] for v in row] for row in rows]
     n_columns = max(map(len, rows))
     lines = []
     for r, row in enumerate(rows, 1):
-        cells = ''.join(
-            f'<c r="{_column(c)}{r}" s="{2 if r == 1 else 1}" t="inlineStr">'
-            f'<is><t xml:space="preserve">{escape(v)}</t></is></c>'
-            for c, v in enumerate(row) if v)
+        cells = ''.join(_cell(f'{_column(c)}{r}', v, r == 1) for c, v in enumerate(row) if v != '')
         lines.append(f'<row r="{r}">{cells}</row>')
     widths = [max(_width(row[c]) for row in rows if c < len(row)) for c in range(n_columns)]
     cols = ''.join(f'<col min="{c}" max="{c}" width="{min(max(w, 6), 70) + 2}" customWidth="1"/>'
