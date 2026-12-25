@@ -16,18 +16,27 @@ No Qt and no database here (hv_library keeps the index).
 
 import errno
 import hashlib
+import itertools
 import json
 import os
 import re
+import secrets
 import shutil
 import time
 import unicodedata
 
 MANIFEST = 'collection.json'
 _FORMAT  = 'hwangviewer-collection'
+# Collections that only take de-identified copies.  Under another format name,
+# because v4.4.0 would copy originals into any collection it recognises; this
+# one it takes for an ordinary folder, which it only reads.
+_FORMAT_ANONYMOUS = 'hwangviewer-anonymized-collection'
 _VERSION = 1
 
 _PART         = '.hv-copy-'            # half-written copies; a dot file is never indexed
+RUN           = secrets.token_hex(2)   # in the names of those this run of the program writes
+_part_no      = itertools.count()
+_HELD_WAITS   = (0.05, 0.1, 0.2, 0.4, 0.8)     # s, between tries when another program has a file open
 _CHUNK        = 1 << 20
 _SPACE_MARGIN = 200 * 1024 * 1024      # left free on the disk a collection is on
 
@@ -94,8 +103,15 @@ class DamagedManifest(ValueError):
     pass
 
 
+def set_of(ctype):
+    """The set id of an anonymised collection ('anonymized:<id>'), else ''."""
+    kind, _sep, set_id = str(ctype or '').partition(':')
+    return set_id if kind == 'anonymized' else ''
+
+
 def new_manifest(name, ctype='general'):
-    return {'format': _FORMAT, 'version': _VERSION, 'name': name, 'type': ctype,
+    return {'format': _FORMAT_ANONYMOUS if set_of(ctype) else _FORMAT,
+            'version': _VERSION, 'name': name, 'type': ctype,
             'created': time.strftime('%Y-%m-%dT%H:%M:%S'), 'studies': {}}
 
 
@@ -112,7 +128,8 @@ def load_manifest(folder):
         return None, ''
     try:
         data = json.loads(raw.decode('utf-8-sig'))
-        if data['format'] != _FORMAT:
+        anonymous = bool(set_of(data.get('type')))
+        if data['format'] != (_FORMAT_ANONYMOUS if anonymous else _FORMAT):
             raise ValueError
         studies = data.setdefault('studies', {})
         if not isinstance(studies, dict) or not all(
@@ -127,15 +144,15 @@ def save_manifest(folder, data):
     """Replace collection.json in one step -> digest of what was written."""
     raw = json.dumps(data, ensure_ascii=False, indent=1).encode('utf-8')
     path = os.path.join(folder, MANIFEST)
-    tmp = os.path.join(folder, f"{_PART}{os.getpid()}.json")
+    tmp = os.path.join(folder, f"{_PART}{RUN}.json")
     try:
         with open(tmp, 'wb') as f:
             f.write(raw)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        when_free(os.replace, tmp, path)
     except OSError:
-        _remove_quietly(tmp)
+        remove_quietly(tmp)             # or the next one written takes its place
         raise
     return hashlib.sha1(raw).hexdigest()
 
@@ -248,11 +265,71 @@ def merge_user(base, mine, theirs):
 # ─────────────────────────────────────────────────────────────
 #  Copying
 # ─────────────────────────────────────────────────────────────
-def _remove_quietly(path):
+def remove_quietly(path):
     try:
         os.remove(path)
     except OSError:
         pass
+
+
+def when_free(act, *args):
+    """act(*args), tried again for a second and a half while access is refused.
+
+    On Windows a file cannot be renamed, read or deleted while another program
+    has it open and does not allow that; virus scanners, backup and sync
+    clients open files that have just been written, for a moment."""
+    for pause in _HELD_WAITS:
+        try:
+            return act(*args)
+        except PermissionError:
+            time.sleep(pause)
+    return act(*args)
+
+
+def part_name(folder, run=RUN):
+    """Where a file is written before it gets its name.  run: RUN of the
+    program itself; its worker processes have another one of their own.
+    Hardly longer than the final name: Windows counts the whole path."""
+    return os.path.join(folder, f"{_PART}{run}{os.getpid():x}-{next(_part_no):x}.part")
+
+
+def drop_parts(folder):
+    """Delete what this run of the program left half-written in `folder`
+    -> the paths of what another program does not let go."""
+    left = [os.path.join(d, n) for d, _subdirs, files in os.walk(folder) for n in files
+            if n.startswith(_PART + RUN)]
+    for pause in (*_HELD_WAITS, 0):
+        for path in left:
+            remove_quietly(path)
+        left = [p for p in left if os.path.exists(p)]
+        if not left:
+            break
+        time.sleep(pause)
+    return left
+
+
+def is_part(name):
+    return name.startswith(_PART)
+
+
+def drop_leftover(path, over=False):
+    """Delete a half-written copy.  Unless it is known that the writing is over
+    it has to be a day old: another PC may be copying into the folder."""
+    try:
+        if is_part(os.path.basename(path)) and (
+                over or time.time() - os.path.getmtime(path) > 86400):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def drop_empty_dirs(folder):
+    """Remove `folder` and the folders in it as far as they are empty."""
+    for d, _subdirs, _files in os.walk(folder, topdown=False):
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
 
 
 class _SourceError(Exception):
@@ -266,7 +343,7 @@ def _copy_file(src, folder, name):
     The copy is written under a temporary name and renamed when it is
     complete: a file with its final name is always whole.  Attributes are not
     copied, or files from a CD would come out read-only."""
-    tmp = os.path.join(folder, f"{_PART}{os.getpid()}.part")
+    tmp = part_name(folder)
     sha = hashlib.sha1()
     size = 0
     try:
@@ -294,16 +371,16 @@ def _copy_file(src, folder, name):
         final = os.path.join(folder, name or sha.hexdigest()[:20] + '.dcm')
         if os.path.exists(final):
             return False
-        os.replace(tmp, final)
+        when_free(os.replace, tmp, final)
         return True
     finally:
-        _remove_quietly(tmp)
+        remove_quietly(tmp)
 
 
 def is_clutter(name):
     """Files that come and go without anyone putting them there."""
     return (name.lower() in ('desktop.ini', 'thumbs.db', '.ds_store')
-            or name.startswith(_PART))
+            or is_part(name))
 
 
 def _present(plan, folder):
@@ -313,49 +390,71 @@ def _present(plan, folder):
     names = set()
     for d, _subdirs, files in os.walk(folder):
         names.update(files)
-        for n in files:                 # left by a crash; a fresh one is another PC's copy
-            if n.startswith(_PART):
-                path = os.path.join(d, n)
-                try:
-                    if time.time() - os.path.getmtime(path) > 86400:
-                        os.remove(path)
-                except OSError:
-                    pass
+        for n in files:
+            if is_part(n):
+                drop_leftover(os.path.join(d, n), over=n.startswith(_PART + RUN))
     return names, {sop for sop, path in plan['have'] if os.path.exists(path)}
+
+
+def new_result():
+    """What a copy job reports.  'error' is None, 'space' or the text of what
+    stopped it; 'left' the half-written files that could not be deleted."""
+    return {'new': 0, 'old': 0, 'failed': 0, 'cancelled': False, 'error': None,
+            'need': 0, 'free': 0, 'left': []}
+
+
+def missing_files(root, plans, res, is_cancelled):
+    """-> [(plan, those of its files that are not in the collection yet)]."""
+    todo = []
+    for plan in plans:
+        if is_cancelled():
+            res['cancelled'] = True
+            break
+        names, sops = (_present(plan, os.path.join(root, plan['dir'])) if plan['dir']
+                       else ((), ()))
+        files = [f for f in plan['files']
+                 if not (f['sop'] and (f['sop'] in sops or file_name(f['sop']) in names))]
+        res['old'] += len(plan['files']) - len(files)
+        res['need'] += sum(f['size'] or 0 for f in files)
+        todo.append((plan, files))
+    return todo
+
+
+def has_room(root, res, total):
+    res['free'] = shutil.disk_usage(root).free
+    if total and res['need'] + _SPACE_MARGIN > res['free']:
+        res['error'] = 'space'
+    return not res['error']
+
+
+def stop_reason(exc):
+    """What stopped a copy on the collection's side: disk full, write-protected,
+    unplugged.  strerror only: the exception's own text holds the path, and
+    with it the patient's name."""
+    return ('space' if exc.errno in (errno.ENOSPC, getattr(errno, 'EDQUOT', -1))
+            else exc.strerror or type(exc).__name__)
 
 
 def copy_studies(root, plans, register, is_cancelled=lambda: False, progress=None):
     """Copy the planned studies (Library.copy_plan) into the collection `root`.
 
     register(plan) is called before a study's first file is written, to enter
-    it in collection.json.  Returns counts; 'error' is None, 'space' or the
-    text of what stopped the copy.  What was copied until then stays, and
-    copying the same studies again completes them."""
-    res = {'new': 0, 'old': 0, 'failed': 0, 'cancelled': False, 'error': None,
-           'need': 0, 'free': 0}
-    todo = []                                     # (plan, files to copy)
-    for plan in plans:
-        names, sops = _present(plan, os.path.join(root, plan['dir']))
-        files = [f for f in plan['files']
-                 if not (f['sop'] and (f['sop'] in sops or file_name(f['sop']) in names))]
-        res['old'] += len(plan['files']) - len(files)
-        res['need'] += sum(f['size'] or 0 for f in files)
-        todo.append((plan, files))
-        if is_cancelled():
-            res['cancelled'] = True
-            return res
+    it in collection.json.  Returns new_result() filled in.  What was copied
+    until an error stays, and copying the same studies again completes them."""
+    res = new_result()
+    folders = []
+    todo = missing_files(root, plans, res, is_cancelled)
     total = sum(len(files) for _p, files in todo)
     done = 0
     if progress:
         progress(0, total)
     try:
-        res['free'] = shutil.disk_usage(root).free
-        if total and res['need'] + _SPACE_MARGIN > res['free']:
-            res['error'] = 'space'
+        if res['cancelled'] or not has_room(root, res, total):
             return res
         for plan, files in todo:
             if files:           # the folder first: an entry without one is taken for a leftover
-                os.makedirs(os.path.join(root, plan['dir']), exist_ok=True)
+                folders.append(os.path.join(root, plan['dir']))
+                os.makedirs(folders[-1], exist_ok=True)
                 register(plan)
             for f in files:
                 if is_cancelled():
@@ -372,9 +471,8 @@ def copy_studies(root, plans, register, is_cancelled=lambda: False, progress=Non
                 if progress:
                     progress(done, total)
     except OSError as exc:
-        # The collection's side: disk full, write-protected, unplugged.
-        # strerror only: the exception's own text holds the path, and with it
-        # the patient's name.
-        res['error'] = ('space' if exc.errno in (errno.ENOSPC, getattr(errno, 'EDQUOT', -1))
-                        else exc.strerror or type(exc).__name__)
+        res['error'] = stop_reason(exc)
+    finally:
+        for folder in folders:
+            res['left'] += drop_parts(folder)
     return res
