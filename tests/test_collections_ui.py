@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import Future
 from datetime import date, timedelta
 from unittest import mock
 
@@ -54,6 +55,9 @@ class CollectionPageTests(unittest.TestCase):
                                 os.path.join(self.tmp, 'thumbs'), log=self.logged.append)
         self.page._warn = self.warnings.append
         self.page._trash = self.trash              # never the real recycle bin
+        waits = mock.patch.object(hv_library_ui, '_BIN_WAITS', (0.01,))
+        waits.start()
+        self.addCleanup(waits.stop)
         self.page.message.connect(self.messages.append)
         self.page.open_files.connect(lambda *a: self.opened.append(a))
         self.page.resize(1400, 900)
@@ -290,7 +294,7 @@ class CollectionPageTests(unittest.TestCase):
         copies = os.path.dirname(self.lib.study_files(self.kim, rid)[0])
         leaving = []
         self.page.copies_leaving.connect(
-            lambda keys: leaving.append((keys, os.path.isdir(copies))))
+            lambda keys, _reading: leaving.append((keys, os.path.isdir(copies))))
         self.assertTrue(self.page.take_out(rid, [self.kim]))
         self.assertEqual(leaving, [([f'study:{self.kim}@{rid}'], True)])     # told before they go
         self.assertEqual(self.shown(), [self.lee])
@@ -306,6 +310,91 @@ class CollectionPageTests(unittest.TestCase):
         self.assertEqual(len(self.warnings), 1)
         self.wait()
         self.assertEqual(self.shown(), [self.lee])              # nothing lost, still listed
+
+    def test_thumbnails_being_read_are_waited_for(self):
+        big, _ = write_study(os.path.join(self.data, 'big'), patient_name='박민수',
+                             series=[(n, f'S{n}', 1) for n in range(1, 7)])
+        self.page.rescan([self.src])
+        self.wait()
+        rid = self.make()
+        self.page.add_to_collection([big, self.lee], rid)
+        self.wait()
+        self.show(rid)
+        reading, read, tries = [], [], []
+
+        def slow_thumbnail(path):
+            read.append(path)
+            reading.append(path)
+            time.sleep(0.4)
+            reading.remove(path)
+
+        def trash(path):                        # Windows does not move an open file
+            tries.append(path)
+            return not any(p.startswith(path + os.sep) for p in reading) and self.trash(path)
+        self.page._trash = trash
+        with mock.patch.object(hv_library_ui, '_thumbnail_gray8', slow_thumbnail):
+            for moved_on in (False, True):      # still selected; another one selected since
+                shutil.rmtree(os.path.join(self.tmp, 'thumbs'), ignore_errors=True)
+                del read[:], tries[:]
+                self.select(big)
+                while not reading:
+                    self.pump(0.02)
+                if moved_on:
+                    self.select(self.lee)
+                    self.page._show_current()
+                folder = os.path.dirname(os.path.dirname(reading[0]))
+                self.assertTrue(self.page.take_out(rid, [big]))
+                self.assertEqual((tries, self.warnings), ([folder], []))
+                # Two at a time: the other series were not read first.
+                self.assertLessEqual(len([p for p in read if p.startswith(folder)]), 2)
+                self.assertIsNone(QApplication.overrideCursor())
+                self.page.add_to_collection([big], rid)
+                self.wait()
+                while reading:
+                    self.pump(0.02)
+
+    def test_reads_in_the_viewer_are_waited_for_but_not_for_ever(self):
+        rid = self.make()
+        self.page.add_to_collection([self.kim, self.lee], rid)
+        self.wait()
+        futures = [Future(), Future()]
+        for fut in futures:
+            fut.set_running_or_notify_cancel()
+        self.page.copies_leaving.connect(lambda _keys, reading: reading.append(futures[0]))
+        done = []
+        self.page._trash = lambda path: done.append(futures[0].done()) or self.trash(path)
+        threading.Timer(0.3, futures[0].set_result, [None]).start()
+        self.assertTrue(self.page.take_out(rid, [self.kim]))
+        self.assertEqual(done, [True])
+        futures[0] = futures[1]                 # one that hangs
+        start = time.time()
+        with mock.patch.object(hv_library_ui, '_READ_WAIT', 0.1):
+            self.assertTrue(self.page.delete_collection(rid))
+        self.assertLess(time.time() - start, 4)
+        futures[1].set_result(None)
+
+    def test_a_refused_move_is_tried_again_but_not_for_every_study(self):
+        rid = self.make()
+        self.page.add_to_collection([self.kim, self.lee], rid)
+        self.wait()
+        tries = []
+
+        def busy_twice(path):
+            tries.append(path)
+            return len(tries) > 2 and self.trash(path)
+        with mock.patch.object(hv_library_ui, '_BIN_WAITS', (0.01, 0.01, 0.01)):
+            self.page._trash = busy_twice                       # held by another program
+            self.assertTrue(self.page.take_out(rid, [self.kim]))
+            self.assertEqual((len(tries), self.warnings), (3, []))
+
+            self.page.add_to_collection([self.kim], rid)
+            self.wait()
+            del tries[:]
+            self.page._trash = lambda path: tries.append(path)  # a drive without a recycle bin
+            self.assertFalse(self.page.take_out(rid, [self.kim, self.lee]))
+            self.assertEqual(len(tries), 2 + 3)
+            self.assertEqual(len(set(tries)), 2)
+            self.assertEqual(len(self.warnings), 1)
 
     def test_confirmation_says_when_it_is_the_last_copy(self):
         rid = self.make()

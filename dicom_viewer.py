@@ -140,6 +140,7 @@ def _discard_pool_if(pool):
 # Pixel prefetch for smooth scrolling.  Threads are enough here: the pixel
 # decoders (openjpeg, libjpeg, numpy) release the GIL while they work.
 _PREFETCH_POOL = None
+_prefetch_reads = set()     # futures not finished yet, also those no panel wants any more
 
 
 def _prefetch_pool():
@@ -1609,7 +1610,10 @@ class DicomPanel(QWidget):
             for i in wanted:
                 if i in self._pixel_cache or i in self._prefetch:
                     continue
-                self._prefetch[i] = pool.submit(_read_pixel_array, str(self.series[i][0]))
+                fut = pool.submit(_read_pixel_array, str(self.series[i][0]))
+                self._prefetch[i] = fut
+                _prefetch_reads.add(fut)
+                fut.add_done_callback(_prefetch_reads.discard)
         except RuntimeError:   # pool already shut down (app is quitting)
             pass
 
@@ -5762,13 +5766,15 @@ class DicomViewer(QMainWindow):
         self._select_tab('library' if on_library else self._session)
         self._update_tab_strip()
 
-    def _close_sources(self, sources):
+    def _close_sources(self, sources, reading):
         """Close the tabs of studies whose files are about to be deleted (taken
-        out of a collection): slices not read yet could not be shown any more."""
+        out of a collection): slices not read yet could not be shown any more.
+        Adds the reads that are still under way to `reading`."""
         for session in [s for s in self._sessions if s.source in sources]:
             self._close_session(session)
         for key in sources:
             _header_cache.pop(key, None)
+        reading.extend(f for f in _prefetch_reads.copy() if f.running())
 
     def _tab_menu(self, pos):
         i = self._tabs.tabAt(pos)

@@ -16,7 +16,7 @@ import threading
 import time
 import traceback
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as wait_for
 from datetime import date, datetime, timedelta
 
 from PyQt6.QtCore import (
@@ -29,7 +29,7 @@ from PyQt6.QtGui import (
     QDesktopServices, QKeySequence, QShortcut,
 )
 from PyQt6.QtWidgets import (
-    QWidget, QLabel, QHBoxLayout, QVBoxLayout, QLineEdit, QPushButton,
+    QApplication, QWidget, QLabel, QHBoxLayout, QVBoxLayout, QLineEdit, QPushButton,
     QTreeWidget, QTreeWidgetItem, QTableView, QHeaderView, QAbstractItemView,
     QListWidget, QListWidgetItem, QListView, QPlainTextEdit, QSplitter,
     QStackedWidget, QButtonGroup, QMenu, QFileDialog, QMessageBox,
@@ -44,6 +44,8 @@ THUMB_PX        = 144
 _THUMB_KEEP     = 6000     # thumbnail files kept on disk
 _THUMB_TRIM_TO  = 5000
 _OPEN_MANY_MAX  = 6        # studies opened by one Enter on a multiple selection
+_READ_WAIT      = 4.5      # s; Windows calls a window "not responding" after 5
+_BIN_WAITS      = (0.2, 0.4, 0.6)    # s, between tries to move something to the recycle bin
 _STUDIES_MIME   = 'application/x-hwangviewer-studies'    # study UIDs dragged from the list
 _COLLECTIONS_DIR = 'HwangViewer Library'                  # where collections are kept by default
 
@@ -739,13 +741,8 @@ def _fmt_bytes(n):
 def _to_recycle_bin(path):
     """-> whether it worked.  Where there is no recycle bin (network drives)
     Windows would delete for good; Qt refuses instead, and the file stays."""
-    for wait in (0.2, 0.4, None):        # a virus scanner or a thread that was
-        ok = QFile.moveToTrash(path)     # reading ahead may hold a file for a moment
-        if ok[0] if isinstance(ok, tuple) else ok:
-            return True
-        if wait is None or not os.path.lexists(path):
-            return False
-        time.sleep(wait)
+    ok = QFile.moveToTrash(path)
+    return bool(ok[0] if isinstance(ok, tuple) else ok)
 
 
 def _default_collection_home():
@@ -1282,7 +1279,9 @@ class _NewCollectionDialog(QDialog):
 class LibraryPage(QWidget):
     open_files = pyqtSignal(list, str, str)   # file paths, cache key, series uid to show first
     message    = pyqtSignal(str)              # for the main window's status bar
-    copies_leaving = pyqtSignal(list)         # cache keys of studies about to go to the recycle bin
+    # Studies about to go to the recycle bin: (their cache keys, a list that
+    # takes the futures of reads still under way)
+    copies_leaving = pyqtSignal(object, object)
     _thumb_ready = pyqtSignal(int, str, object)
 
     def __init__(self, library, tr, thumbs_dir, get_executor=None,
@@ -2121,9 +2120,8 @@ class LibraryPage(QWidget):
             return                            # same study, nothing changed
         self._series_sig = sig
         self._thumb_gen += 1
-        for fut in self._thumb_jobs:
-            fut.cancel()
-        self._thumb_jobs = []
+        # A read that has begun cannot be stopped: keep track of it (_discard).
+        self._thumb_jobs = [f for f in self._thumb_jobs if not f.cancel() and f.running()]
         self.series.clear()
         if row is None:
             return
@@ -2465,19 +2463,47 @@ class LibraryPage(QWidget):
         self._flush_edits()
         library = self._library
 
-        def work():
+        def work(to_bin):
             ok = True
             for uid in uids:
-                if all(self._trash(p) for p in library.trash_list(rid, uid)):
+                if all(to_bin(p) for p in library.trash_list(rid, uid)):
                     library.forget_copy(rid, uid)
                 else:
                     ok = False
             return ok
-        self.copies_leaving.emit([f"study:{uid}@{rid}" for uid in uids])
-        ok = self._paused(work)
+        return self._discard(rid, uids, work)
+
+    def _discard(self, rid, uids, work):
+        """Run work(to_bin), which sends the copies of these studies to the
+        recycle bin with to_bin(path) -> whether all of them went.
+
+        Windows does not move a file that is open.  Reads of our own are waited
+        for: the thumbnails here, and in the viewer the slices read ahead.  For
+        others (a virus scanner) a refused move is tried again a few times;
+        that time is for all of the studies together, because where there is
+        no recycle bin every one of them is refused."""
+        name = self._root_name(rid)
+        waits = iter(_BIN_WAITS)
+
+        def to_bin(path):
+            while not self._trash(path):
+                pause = next(waits, None)
+                if pause is None or not os.path.lexists(path):
+                    return False
+                time.sleep(pause)
+            return True
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self._set_series(None)            # filled again by reload()
+            reading = list(self._thumb_jobs)
+            self.copies_leaving.emit([f"study:{uid}@{rid}" for uid in uids], reading)
+            wait_for(reading, timeout=_READ_WAIT)
+            ok = self._paused(lambda: work(to_bin))
+        finally:
+            QApplication.restoreOverrideCursor()
         self.reload()
         if not ok:
-            self._warn(self._tr('lib_cl_msg_trash_failed').format(name=self._root_name(rid)))
+            self._warn(self._tr('lib_cl_msg_trash_failed').format(name=name))
             self.rescan([rid])
         return ok
 
@@ -2506,21 +2532,15 @@ class LibraryPage(QWidget):
         if self.copier.busy_with(rid) or not self._is_collection(rid):
             return False
         self._flush_edits()
-        path, name = self._roots[rid]['path'], self._root_name(rid)
+        path = self._roots[rid]['path']
 
-        def work():
-            if not self._trash(path):
+        def work(to_bin):
+            if not to_bin(path):
                 return False
             self._library.remove_root(rid)
             return True
-        self.copies_leaving.emit([f"study:{r['study_uid']}@{rid}" for r in self.model.rows
-                                  if any(x == rid for x, _n in r['locations'])])
-        ok = self._paused(work)
-        self.reload()
-        if not ok:
-            self._warn(self._tr('lib_cl_msg_trash_failed').format(name=name))
-            self.rescan([rid])
-        return ok
+        return self._discard(rid, [r['study_uid'] for r in self.model.rows
+                                   if any(x == rid for x, _n in r['locations'])], work)
 
     # ── folders ───────────────────────────────────────────────
     def _paused(self, fn):
@@ -2590,6 +2610,7 @@ class LibraryPage(QWidget):
         self.rescan()
 
     def shutdown(self):
+        self._select_timer.stop()
         self._flush_edits()
         self.scanner.stop(wait=True, timeout=3.0)
         self.copier.stop(wait=True, timeout=5.0)      # the file in hand; the rest can be added again

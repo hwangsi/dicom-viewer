@@ -397,6 +397,49 @@ class ViewerTabTests(unittest.TestCase):
         self.assertTrue(self.on_library())
         self.assertFalse([k for k in dv._header_cache if k.endswith(f'@{rid}')])
 
+    def test_slices_being_read_ahead_do_not_keep_a_copy_from_the_bin(self):
+        page = self.win.library_page
+        page.add_folders([self.a])
+        self.wait_idle()
+        rid, _problem = page.new_collection('set', os.path.join(self.tmp, 'home'))
+        page.add_to_collection([self.uid_a], rid)
+        while page.copier.busy():
+            self.pump(0.02)
+        self.wait_idle()
+        reading, tries = [], []
+
+        def slow_read(path):
+            reading.append(path)
+            time.sleep(0.5)
+            reading.remove(path)
+
+        def trash(path):                              # Windows does not move an open file
+            tries.append(path)
+            if any(p.startswith(path + os.sep) for p in reading):
+                return False
+            shutil.rmtree(path)
+            return True
+        page._trash = trash
+        for closed_before in (False, True):           # with its tab open, and just closed
+            page._view = page.proxy.view = ('root', rid)
+            page._refilter()
+            self.open_study(self.uid_a)
+            with mock.patch.object(dv, '_read_pixel_array', slow_read):
+                panel = self.win.viewer_grid.panels[0]
+                panel._reset_pixel_cache()
+                panel._schedule_prefetch()
+                self.pump(0.1)
+                self.assertTrue([p for p in reading if os.sep + 'home' + os.sep in p])
+                if closed_before:
+                    self.win._close_session(self.win._session)
+                self.assertTrue(page.take_out(rid, [self.uid_a]))
+            self.assertEqual((len(tries), reading), (1, []))
+            del tries[:]
+            page.add_to_collection([self.uid_a], rid)
+            while page.copier.busy():
+                self.pump(0.02)
+            self.wait_idle()
+
     def test_c_asks_to_close_this_patient_or_all_of_them(self):
         win = self.win
         self.assertEqual(win._close_ask_action.shortcut().toString(), 'C')
