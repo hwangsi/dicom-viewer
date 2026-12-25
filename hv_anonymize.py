@@ -780,7 +780,7 @@ def anonymize_studies(root, plans, start, undo, run, is_cancelled=lambda: False,
                         if progress:
                             progress(done, total)
             finally:
-                hvc.drop_parts(job['folder'])
+                res['left'] += hvc.drop_parts(job['folder'])
                 hvc.drop_empty_dirs(job['folder'])
                 if seen == len(items) and not copied:
                     undo(plan)

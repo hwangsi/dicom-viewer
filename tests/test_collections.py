@@ -255,6 +255,44 @@ class CopyTests(CollectionCase):
         self.copy(self.cid, self.kim, self.src)
         self.assertEqual(self.parts(folder), [os.path.basename(theirs)])
 
+    def test_what_was_still_held_goes_later(self):
+        """The copy stops, and the program is closed before the file is let go."""
+        def refuse(real):
+            def act(path, *rest):
+                if path.endswith('.part'):
+                    raise PermissionError(13, 'Access is denied')
+                return real(path, *rest)
+            return act
+        for cid in (self.cid, self.lib.create_anonymous('anon', self.home, 'HCC')):
+            folder = self.lib.root_path(cid)
+            with mock.patch.object(hvc, '_HELD_WAITS', (0.001,)), \
+                    mock.patch.object(os, 'replace', refuse(os.replace)), \
+                    mock.patch.object(os, 'remove', refuse(os.remove)):
+                res = self.lib.copy_into(cid, [self.lib.copy_plan(cid, self.kim, self.src)])
+                self.assertEqual((res['new'], res['error'], len(res['left'])),
+                                 (0, 'Access is denied', 1))
+                self.lib.scan_root(cid)
+            self.assertEqual(len(self.parts(folder)), 1)
+            with mock.patch.object(hvc, 'RUN', 'zzzz'):         # the next run of the program
+                self.library('library').scan_root(cid)
+            self.assertEqual(self.parts(folder), [])
+            self.assertEqual(self.lib.setting(f'parts:{cid}'), '[]')
+
+    def test_scanning_clears_old_leftovers_in_collections_only(self):
+        self.copy(self.cid, self.kim, self.src)
+        folder = self.lib.root_path(self.cid)
+        study = os.path.join(folder, next(os.walk(folder))[1][0])
+        for place in (folder, study, self.data):
+            for run, age in (('aaaa', 0), ('bbbb', 100000)):
+                path = hvc.part_name(place, run)
+                with open(path, 'wb') as f:
+                    f.write(b'x')
+                os.utime(path, (time.time() - age,) * 2)
+        self.lib.scan_root(self.cid)
+        self.lib.scan_root(self.src)
+        self.assertEqual([n[9:13] for n in self.parts(folder)], ['aaaa', 'aaaa'])
+        self.assertEqual(len(self.parts(self.data)), 2)         # not ours to touch
+
     def test_taking_a_study_out(self):
         self.copy(self.cid, self.kim, self.src)
         self.copy(self.cid, self.lee, self.src)

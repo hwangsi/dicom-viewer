@@ -294,7 +294,8 @@ def part_name(folder, run=RUN):
 
 
 def drop_parts(folder):
-    """Delete what this run of the program left half-written in `folder`."""
+    """Delete what this run of the program left half-written in `folder`
+    -> the paths of what another program does not let go."""
     left = [os.path.join(d, n) for d, _subdirs, files in os.walk(folder) for n in files
             if n.startswith(_PART + RUN)]
     for pause in (*_HELD_WAITS, 0):
@@ -302,16 +303,21 @@ def drop_parts(folder):
             remove_quietly(path)
         left = [p for p in left if os.path.exists(p)]
         if not left:
-            return
+            break
         time.sleep(pause)
+    return left
 
 
-def _drop_leftover(folder, name):
-    """Delete a half-written copy found before copying starts, unless it may be
-    another PC's copy in progress: not ours, and less than a day old."""
-    path = os.path.join(folder, name)
+def is_part(name):
+    return name.startswith(_PART)
+
+
+def drop_leftover(path, over=False):
+    """Delete a half-written copy.  Unless it is known that the writing is over
+    it has to be a day old: another PC may be copying into the folder."""
     try:
-        if name.startswith(_PART + RUN) or time.time() - os.path.getmtime(path) > 86400:
+        if is_part(os.path.basename(path)) and (
+                over or time.time() - os.path.getmtime(path) > 86400):
             os.remove(path)
     except OSError:
         pass
@@ -374,7 +380,7 @@ def _copy_file(src, folder, name):
 def is_clutter(name):
     """Files that come and go without anyone putting them there."""
     return (name.lower() in ('desktop.ini', 'thumbs.db', '.ds_store')
-            or name.startswith(_PART))
+            or is_part(name))
 
 
 def _present(plan, folder):
@@ -385,16 +391,16 @@ def _present(plan, folder):
     for d, _subdirs, files in os.walk(folder):
         names.update(files)
         for n in files:
-            if n.startswith(_PART):
-                _drop_leftover(d, n)
+            if is_part(n):
+                drop_leftover(os.path.join(d, n), over=n.startswith(_PART + RUN))
     return names, {sop for sop, path in plan['have'] if os.path.exists(path)}
 
 
 def new_result():
     """What a copy job reports.  'error' is None, 'space' or the text of what
-    stopped it."""
+    stopped it; 'left' the half-written files that could not be deleted."""
     return {'new': 0, 'old': 0, 'failed': 0, 'cancelled': False, 'error': None,
-            'need': 0, 'free': 0}
+            'need': 0, 'free': 0, 'left': []}
 
 
 def missing_files(root, plans, res, is_cancelled):
@@ -468,5 +474,5 @@ def copy_studies(root, plans, register, is_cancelled=lambda: False, progress=Non
         res['error'] = stop_reason(exc)
     finally:
         for folder in folders:
-            drop_parts(folder)
+            res['left'] += drop_parts(folder)
     return res

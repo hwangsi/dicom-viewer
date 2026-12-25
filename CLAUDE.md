@@ -1,7 +1,7 @@
 # Hwang Viewer — Claude Code Context
 
 ## 현재 버전
-v4.4.0 (2026-12-25) — 스터디 라이브러리 2단계(컬렉션)가 들어온 버전. 1단계(스터디 목록, 폴더 계층, 내보내기/가져오기)와 뷰어 스터디 탭은 v4.3.0. 3단계(연구·교육) 중 익명화 사본이 `anonymize` 브랜치에 들어와 있고 아직 릴리스하지 않음
+v4.4.0 (2026-12-25) — 스터디 라이브러리 2단계(컬렉션)가 들어온 버전. 1단계(스터디 목록, 폴더 계층, 내보내기/가져오기)와 뷰어 스터디 탭은 v4.3.0. 3단계(연구·교육) 중 익명화 사본이 `main`에 들어와 있고 아직 릴리스하지 않음 (v4.4.0에는 없음)
 
 ## 파일
 - `dicom_viewer.py` : 메인 창과 뷰어 (6379 lines). `__main__`으로 실행되므로 다른 모듈이 여기서 import할 수 없음
@@ -116,15 +116,15 @@ v4.4.0 (2026-12-25) — 스터디 라이브러리 2단계(컬렉션)가 들어�
 
 | 클래스 | 위치 | 역할 |
 |--------|------|------|
-| `Library` | hv_library.py:617 | SQLite 색인: 폴더 등록, 스캔, 스터디·시리즈 조회, 상태/메모/태그 |
-| `_SyntheticIds` | hv_library.py:380 | UID 없는 파일의 스터디·시리즈 ID (폴더 내용 기반) |
-| `LibraryScanner` | hv_library_ui.py:1001 | 백그라운드 스캔 스레드 (등록 폴더를 차례로 색인, Qt 시그널로 진행 보고) |
-| `CollectionCopier` | hv_library_ui.py:1088 | 컬렉션으로 복사하는 백그라운드 스레드 (작업을 차례로, 진행·중지) |
-| `_SourceTree` | hv_library_ui.py:1325 | 왼쪽 트리: 스터디를 컬렉션 위에 드롭 |
-| `_NewCollectionDialog` | hv_library_ui.py:1388 | 새 컬렉션 (이름, 저장 위치, 익명화 여부·번호 앞글자·날짜 처리, 클라우드 동기화 경고) |
-| `_LeftOutDialog` | hv_library_ui.py:1547 | 익명화 사본에서 빠진 영상과 이유 목록 |
-| `_StudyModel` / `_StudyProxy` | hv_library_ui.py:1165 / 1280 | 스터디 표 모델, 검색·기간·모달리티·보기 필터와 정렬 |
-| `LibraryPage` | hv_library_ui.py:1586 | 라이브러리 화면 (소스 트리, 검색, 스터디 표, 시리즈 썸네일, 상세) |
+| `Library` | hv_library.py:620 | SQLite 색인: 폴더 등록, 스캔, 스터디·시리즈 조회, 상태/메모/태그 |
+| `_SyntheticIds` | hv_library.py:383 | UID 없는 파일의 스터디·시리즈 ID (폴더 내용 기반) |
+| `LibraryScanner` | hv_library_ui.py:1006 | 백그라운드 스캔 스레드 (등록 폴더를 차례로 색인, Qt 시그널로 진행 보고) |
+| `CollectionCopier` | hv_library_ui.py:1093 | 컬렉션으로 복사하는 백그라운드 스레드 (작업을 차례로, 진행·중지) |
+| `_SourceTree` | hv_library_ui.py:1330 | 왼쪽 트리: 스터디를 컬렉션 위에 드롭 |
+| `_NewCollectionDialog` | hv_library_ui.py:1393 | 새 컬렉션 (이름, 저장 위치, 익명화 여부·번호 앞글자·날짜 처리, 클라우드 동기화 경고) |
+| `_LeftOutDialog` | hv_library_ui.py:1552 | 익명화 사본에서 빠진 영상과 이유 목록 |
+| `_StudyModel` / `_StudyProxy` | hv_library_ui.py:1170 / 1285 | 스터디 표 모델, 검색·기간·모달리티·보기 필터와 정렬 |
+| `LibraryPage` | hv_library_ui.py:1591 | 라이브러리 화면 (소스 트리, 검색, 스터디 표, 시리즈 썸네일, 상세) |
 
 ## 주요 함수 위치
 
@@ -154,22 +154,22 @@ v4.4.0 (2026-12-25) — 스터디 라이브러리 2단계(컬렉션)가 들어�
 | `DicomViewer._open_from_library()` / `start_library()` | 5845 / 5872 | 라이브러리에서 스터디 열기 / 시작 시 화면 선택 + 백그라운드 재스캔 |
 | `DicomViewer._open_dropped()` | 6306 | 드롭: 폴더 여러 개면 탭 하나씩, 아니면 첫 항목 |
 | `read_index_record()` | hv_library.py:212 | 워커용 색인 레코드 읽기 (필요한 태그만) |
-| `_common_dir()` | hv_library.py:489 | 정렬상 첫·끝 경로로 스터디의 공통 폴더 계산 |
-| `Library.add_root()` / `scan_root()` | hv_library.py:758 / 832 | 폴더 등록 (겹침 처리) / 증분 스캔 |
-| `Library.studies()` / `study_files()` | hv_library.py:979 / 1064 | 목록용 스터디 행 / 열 파일 목록 (SOP UID 중복 제거) |
-| `Library.create_collection()` / `adopt_collection()` | hv_library.py:1132 / 1177 | 새 컬렉션 / 디스크에 있는 컬렉션 등록 |
-| `Library.copy_plan()` / `register_copy()` | hv_library.py:1208 / 1371 | 복사할 파일과 자리 정하기 / 복사 전에 `collection.json`에 등록 |
-| `Library.sync_collection()` | hv_library.py:1399 | `collection.json` ↔ 색인 맞추기 (3-way) |
-| `Library.trash_list()` / `forget_copy()` | hv_library.py:1475 / 1495 | 빼기: 휴지통으로 보낼 것 / 색인·`collection.json`에서 지우기 |
-| `Library.create_anonymous()` / `start_anonymous()` / `undo_anonymous()` | hv_library.py:1155 / 1296 / 1338 | 익명화 컬렉션 만들기 / 스터디에 번호·날짜 이동·폴더 배정 / 끝까지 봤는데 넣을 것이 없을 때 되돌리기 |
-| `Library.copy_into()` / `linking_table()` | hv_library.py:1265 / 1355 | 복사 실행 (컬렉션 종류에 맞게) / 연결표 행 |
+| `_common_dir()` | hv_library.py:492 | 정렬상 첫·끝 경로로 스터디의 공통 폴더 계산 |
+| `Library.add_root()` / `scan_root()` | hv_library.py:761 / 835 | 폴더 등록 (겹침 처리) / 증분 스캔 |
+| `Library.studies()` / `study_files()` | hv_library.py:985 / 1070 | 목록용 스터디 행 / 열 파일 목록 (SOP UID 중복 제거) |
+| `Library.create_collection()` / `adopt_collection()` | hv_library.py:1138 / 1183 | 새 컬렉션 / 디스크에 있는 컬렉션 등록 |
+| `Library.copy_plan()` / `register_copy()` | hv_library.py:1214 / 1396 | 복사할 파일과 자리 정하기 / 복사 전에 `collection.json`에 등록 |
+| `Library.sync_collection()` | hv_library.py:1424 | `collection.json` ↔ 색인 맞추기 (3-way) |
+| `Library.trash_list()` / `forget_copy()` | hv_library.py:1500 / 1520 | 빼기: 휴지통으로 보낼 것 / 색인·`collection.json`에서 지우기 |
+| `Library.create_anonymous()` / `start_anonymous()` / `undo_anonymous()` | hv_library.py:1161 / 1321 / 1363 | 익명화 컬렉션 만들기 / 스터디에 번호·날짜 이동·폴더 배정 / 끝까지 봤는데 넣을 것이 없을 때 되돌리기 |
+| `Library.copy_into()` / `linking_table()` | hv_library.py:1271 / 1380 | 복사 실행 (컬렉션 종류에 맞게) / 연결표 행 |
 | `anonymize_files()` / `anonymize_studies()` | hv_anonymize.py:713 / 730 | 워커 작업 하나 / 복사 작업 전체 |
 | `why_not()` / `anonymize()` / `_passes()` | hv_anonymize.py:314 / 572 / 611 | 빼야 할 영상인지 / 데이터셋 익명화 / 쓴 파일 다시 검사 |
-| `LibraryPage.save_linking_table()` | hv_library_ui.py:2809 | 연결표 저장 (`.xlsx` 또는 CSV) |
-| `LibraryPage.add_to_collection()` / `take_out()` / `delete_collection()` | hv_library_ui.py:2694 / 2869 / 2940 | 컬렉션에 복사 / 빼기 / 삭제 |
+| `LibraryPage.save_linking_table()` | hv_library_ui.py:2814 | 연결표 저장 (`.xlsx` 또는 CSV) |
+| `LibraryPage.add_to_collection()` / `take_out()` / `delete_collection()` | hv_library_ui.py:2699 / 2877 / 2948 | 컬렉션에 복사 / 빼기 / 삭제 |
 | `DicomViewer._close_sources()` | 5801 | 휴지통으로 갈 사본을 열어 둔 탭 닫기 |
-| `_dir_tree()` / `LibraryPage._attach_dirs()` | hv_library_ui.py:881 / 2090 | 하위 폴더 트리 만들기 / 펼칠 때만 항목 생성 |
-| `LibraryPage.reload()` / `open_selected()` / `add_folders()` | hv_library_ui.py:2003 / 2518 / 2971 | 목록 새로고침 / 선택 스터디 열기(여러 개면 탭 하나씩) / 폴더 등록 + 스캔 |
+| `_dir_tree()` / `LibraryPage._attach_dirs()` | hv_library_ui.py:886 / 2095 | 하위 폴더 트리 만들기 / 펼칠 때만 항목 생성 |
+| `LibraryPage.reload()` / `open_selected()` / `add_folders()` | hv_library_ui.py:2008 / 2523 / 2979 | 목록 새로고침 / 선택 스터디 열기(여러 개면 탭 하나씩) / 폴더 등록 + 스캔 |
 
 ## 뷰어 탭 (여러 스터디 동시에 열기)
 
@@ -233,7 +233,7 @@ v4.4.0 (2026-12-25) — 스터디 라이브러리 2단계(컬렉션)가 들어�
 - DB: `root` 행 (`kind='collection'`, `ctype='general'`; 익명화 사본은 아래). 보기 키는 폴더와 같은 `('root', id)`이고, 열기·스캔·검색은 폴더와 같은 경로를 탄다. 스키마 버전은 2 그대로
 - 등록 폴더 **안에** 컬렉션이 있어도 된다: 그 폴더의 스캔은 컬렉션 폴더를 건너뛴다 (`leave_out`). 컬렉션을 품는 상위 폴더를 등록해도 흡수하지 않는다 (`_overlaps(path, kind, others)`)
 - 복사 (`copy_studies`, `CollectionCopier` 스레드): 임시 이름(`.hv-copy-<RUN><pid>-<순번>.part`)으로 쓰고 다 쓴 뒤 이름을 바꾼다 → 제 이름을 가진 파일은 항상 온전하다. 파일 이름이 SOP UID에서 나오므로 중복은 디스크에서 이름과 색인의 SOP UID로 거른다. 원본 읽기 오류는 그 파일만 실패로 세고, 컬렉션 쪽 쓰기 오류는 복사를 멈춘다. 여유 공간 200 MB를 남긴다. 끝나면 그 컬렉션만 스캔
-  - Windows에서는 다른 프로그램(백신, 백업, 동기화)이 방금 쓴 파일을 열고 있으면 이름 바꾸기가 거부된다. `when_free`가 약 1.5초까지 다시 시도한다. 그래도 안 되면 복사를 멈추고, 남은 `.part`는 `drop_parts`가 지운다. `RUN`은 이번 실행의 표시로, 워커에는 `job['run']`으로 넘긴다 (워커가 import한 모듈의 `RUN`은 다른 값). 다른 실행의 `.part`는 다른 PC가 복사 중일 수 있어 하루가 지난 것만 지운다
+  - Windows에서는 다른 프로그램(백신, 백업, 동기화)이 방금 쓴 파일을 열고 있으면 이름 바꾸기가 거부된다. `when_free`가 약 1.5초까지 다시 시도한다. 그래도 안 되면 복사를 멈추고, 남은 `.part`는 `drop_parts`가 지운다. `RUN`은 이번 실행의 표시로, 워커에는 `job['run']`으로 넘긴다 (워커가 import한 모듈의 `RUN`은 다른 값). 그때까지도 잡혀 있어 못 지운 것은 `meta`의 `parts:<id>`에 적어 두었다가 다음 스캔에서 지운다(프로그램을 껐다 켠 뒤에도). 그 밖의 `.part`는 다른 PC가 복사 중일 수 있어 하루가 지난 것만 지운다. 컬렉션이 아닌 등록 폴더에서는 아무것도 지우지 않는다
   - 오류 문구에 `strerror`만 쓴다. 예외 문자열에는 경로(환자 이름)가 들어 있다
   - 스터디 폴더 만들기 → `register_copy` → 파일 순서를 지킬 것. 폴더 없는 항목은 `sync_collection`이 지운다. UID 없는 스터디의 ID는 `collection.json`의 `series` 표에만 있다
 - `collection.json` 동기화 (`sync_collection`): 스캔이 끝날 때, 입력 1.2초 뒤, 종료할 때. `meta`의 `manifest:<id>`(마지막으로 맞춘 파일의 sha1)와 `entries:<id>`(그때의 내용)를 기준으로 어느 쪽이 바뀌었는지 판단한다 (`merge_user`: 바뀐 쪽을 따르고, 둘 다 바뀌었으면 메모는 둘 다, 태그는 합치되 어느 쪽이든 지운 것은 뺀다). 파일은 내용이 달라질 때만 쓴다

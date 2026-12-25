@@ -252,7 +252,7 @@ def read_index_records(path_strs):
 # ─────────────────────────────────────────────────────────────
 #  Folder walk and batched reading
 # ─────────────────────────────────────────────────────────────
-def _walk_candidates(root, is_cancelled, leave_out=()):
+def _walk_candidates(root, is_cancelled, leave_out=(), parts=None):
     """{relpath: (size, mtime_ns)} of the files under root worth a header read.
 
     Same rules as opening a folder in the viewer (skip dot files and the
@@ -260,7 +260,8 @@ def _walk_candidates(root, is_cancelled, leave_out=()):
     directory: a registered folder holds many studies and some of them may use
     extension-less file names.  size and mtime come from the directory listing,
     so an unchanged tree costs no per-file system call on Windows.
-    leave_out: folders (normcase'd paths) that are indexed on their own."""
+    leave_out: folders (normcase'd paths) that are indexed on their own.
+    parts: a list that gets the paths of half-written copies."""
     out = {}
     stack = [(root, '')]
     while stack:
@@ -273,6 +274,8 @@ def _walk_candidates(root, is_cancelled, leave_out=()):
                 for e in it:
                     name = e.name
                     if name.startswith('.'):
+                        if parts is not None and hvc.is_part(name):
+                            parts.append(e.path)
                         continue
                     sub = f"{rel}/{name}" if rel else name
                     try:
@@ -806,8 +809,8 @@ class Library:
             conn.execute("DELETE FROM file WHERE root_id=?", (root_id,))
             conn.execute("DELETE FROM study_root WHERE root_id=?", (root_id,))
             conn.execute("DELETE FROM root WHERE id=?", (root_id,))
-            conn.execute("DELETE FROM meta WHERE key IN (?, ?)",
-                         (f"manifest:{root_id}", f"entries:{root_id}"))
+            conn.execute("DELETE FROM meta WHERE key IN (?, ?, ?)",
+                         (f"manifest:{root_id}", f"entries:{root_id}", f"parts:{root_id}"))
             self._prune(conn)
         self._online.pop(root_id, None)
 
@@ -856,12 +859,15 @@ class Library:
         is_cancelled = cancel.is_set if cancel is not None else (lambda: False)
         if progress:
             progress(0, 0, False)
+        parts = [] if is_collection else None        # nothing is ever deleted in a folder
         found = _walk_candidates(root_path, is_cancelled, {
             os.path.normcase(p) for (p,) in conn.execute(
-                "SELECT path FROM root WHERE kind<>'folder'") if _is_inside(p, root_path)})
+                "SELECT path FROM root WHERE kind<>'folder'") if _is_inside(p, root_path)}, parts)
         if is_cancelled():
             res['cancelled'] = True
             return res
+        if is_collection:
+            self._drop_parts(root_id, root_path, parts)
 
         known = {rel: (fid, size, mt) for fid, rel, size, mt in conn.execute(
             "SELECT id, relpath, size, mtime_ns FROM file WHERE root_id=?", (root_id,))}
@@ -1267,16 +1273,35 @@ class Library:
         """Copy studies into a collection as copy_plan laid it out -> the result
         of hv_collection.copy_studies or hv_anonymize.anonymize_studies."""
         folder = self._collection_path(root_id)
-        if self._anon_key(root_id) is None:
-            return hvc.copy_studies(folder, plans, lambda p: self.register_copy(root_id, p),
-                                    is_cancelled, progress)
 
         def run(work, items, stop):
             return _read_in_batches(items, get_executor, discard_executor, stop,
                                     work=work, size=_ANON_BATCH, settle=True)
-        return hva.anonymize_studies(
-            folder, plans, lambda p: self.start_anonymous(root_id, p),
-            lambda p: self.undo_anonymous(root_id, p), run, is_cancelled, progress)
+        if self._anon_key(root_id) is None:
+            res = hvc.copy_studies(folder, plans, lambda p: self.register_copy(root_id, p),
+                                   is_cancelled, progress)
+        else:
+            res = hva.anonymize_studies(
+                folder, plans, lambda p: self.start_anonymous(root_id, p),
+                lambda p: self.undo_anonymous(root_id, p), run, is_cancelled, progress)
+        if res['left']:
+            known = json.loads(self.setting(f"parts:{root_id}", '[]'))
+            self.set_setting(f"parts:{root_id}", json.dumps(
+                known + [os.path.relpath(p, folder) for p in res['left']]))
+        return res
+
+    def _drop_parts(self, root_id, folder, found):
+        """Delete half-written copies in a collection: those a copy job of this
+        library had to leave behind, in this run of the program or an earlier
+        one, and whatever else of the kind is a day old."""
+        known = json.loads(self.setting(f"parts:{root_id}", '[]'))
+        for rel in known:
+            hvc.drop_leftover(os.path.join(folder, rel), over=True)
+        for path in found:
+            hvc.drop_leftover(path)
+        left = [rel for rel in known if os.path.exists(os.path.join(folder, rel))]
+        if left != known:
+            self.set_setting(f"parts:{root_id}", json.dumps(left))
 
     # ── de-identified copies ──────────────────────────────────
     def _anon_key(self, root_id):

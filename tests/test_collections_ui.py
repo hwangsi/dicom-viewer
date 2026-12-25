@@ -388,6 +388,11 @@ class CollectionPageTests(unittest.TestCase):
         self.assertIn('inside', self.warnings[-1])
         self.assertFalse(self.page.save_linking_table(rid, os.path.join(self.tmp, 'no', 'x.csv')))
         self.assertNotIn(self.tmp, self.warnings[-1])
+        os.chmod(path, 0o444)                                   # as good as open in Excel
+        self.addCleanup(os.chmod, path, 0o644)
+        self.assertFalse(self.page.save_linking_table(rid, path))
+        self.assertIn('close it', self.warnings[-1])
+        self.assertGreater(os.path.getsize(path), 100)
 
     def test_linking_table_for_excel(self):
         rid = self.make_anonymous('간암')

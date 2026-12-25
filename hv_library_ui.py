@@ -204,6 +204,7 @@ STRINGS = {
         'lib_an_table_done':  "연결표를 저장했습니다. 환자 이름과 등록번호가 들어 있으니 익명화한 폴더와 함께 보내지 마세요: {path}",
         'lib_an_table_inside':"익명화 컬렉션 폴더 안에는 연결표를 저장할 수 없습니다. 폴더를 건네면 어느 번호가 누구인지도 함께 넘어갑니다. 다른 위치를 고르세요.",
         'lib_an_table_synced':"클라우드와 동기화되는 폴더입니다. 환자 이름과 등록번호가 외부 서버로 올라갈 수 있습니다. 그래도 저장할까요?",
+        'lib_an_table_open':  "연결표를 저장하지 못했습니다. 이 파일이 Excel 같은 다른 프로그램에 열려 있으면 닫고 다시 저장하세요. 열려 있지 않으면 저장할 수 있는 다른 위치를 고르세요.",
         'lib_an_table_failed':"연결표를 저장하지 못했습니다: {error}",
         'lib_an_nokey':       "'{name}'은(는) 다른 라이브러리에서 만든 익명화 컬렉션입니다. 여기에는 연결표가 없어서, 검사를 추가하면 같은 환자가 다른 번호를 받을 수 있습니다.\n\n컬렉션을 만든 PC에서 '⋯ → 라이브러리 내보내기…'로 저장한 파일을 '⋯ → 라이브러리 가져오기…'로 가져오면 추가할 수 있습니다.",
         'lib_an_left_title':  "넣지 않은 영상",
@@ -353,6 +354,7 @@ STRINGS = {
         'lib_an_table_done':  "Linking table saved. It holds names and patient IDs; do not send it along with the de-identified folder: {path}",
         'lib_an_table_inside':"The linking table cannot be saved inside a de-identified collection: whoever gets the folder would also learn which number is which patient. Choose another place.",
         'lib_an_table_synced':"This folder is synced with a cloud service. Patient names and IDs could be uploaded to an outside server. Save it anyway?",
+        'lib_an_table_open':  "The linking table could not be saved. If the file is open in Excel or another program, close it there and save again. If it is not, choose a place you can write to.",
         'lib_an_table_failed':"The linking table could not be saved: {error}",
         'lib_an_nokey':       "'{name}' is a de-identified collection made in another library. Its linking table is not here, so a patient could get a second number if studies were added.\n\nOn the PC it was made on, use '⋯ → Export library…', then '⋯ → Import library…' here with that file.",
         'lib_an_left_title':  "Images left out",
@@ -502,6 +504,7 @@ STRINGS = {
         'lib_an_table_done':  "Tabla guardada. Contiene nombres e ID de pacientes; no la envíe junto con la carpeta anonimizada: {path}",
         'lib_an_table_inside':"La tabla no se puede guardar dentro de una colección anonimizada: quien reciba la carpeta sabría qué número es cada paciente. Elija otra ubicación.",
         'lib_an_table_synced':"Esta carpeta se sincroniza con la nube. Los nombres e ID de pacientes podrían subirse a un servidor externo. ¿Guardar de todos modos?",
+        'lib_an_table_open':  "No se pudo guardar la tabla. Si el archivo está abierto en Excel u otro programa, ciérrelo y guarde de nuevo. Si no lo está, elija otra ubicación en la que pueda escribir.",
         'lib_an_table_failed':"No se pudo guardar la tabla: {error}",
         'lib_an_nokey':       "'{name}' es una colección anonimizada creada en otra biblioteca. Su tabla de correspondencia no está aquí, así que un paciente podría recibir un segundo número al añadir estudios.\n\nEn el PC donde se creó, use '⋯ → Exportar biblioteca…' y después importe aquí ese archivo con '⋯ → Importar biblioteca…'.",
         'lib_an_left_title':  "Imágenes no incluidas",
@@ -651,6 +654,7 @@ STRINGS = {
         'lib_an_table_done':  "対応表を保存しました。氏名と患者 ID が含まれるため、匿名化したフォルダと一緒に送らないでください: {path}",
         'lib_an_table_inside':"匿名化コレクションのフォルダの中には対応表を保存できません。フォルダを渡すと、どの番号が誰なのかも伝わってしまいます。別の場所を選んでください。",
         'lib_an_table_synced':"クラウドと同期されるフォルダです。患者の氏名と ID が外部サーバーに送られる可能性があります。それでも保存しますか？",
+        'lib_an_table_open':  "対応表を保存できませんでした。ファイルが Excel などで開かれている場合は、閉じてからもう一度保存してください。開いていない場合は、書き込みできる別の場所を選んでください。",
         'lib_an_table_failed':"対応表を保存できませんでした: {error}",
         'lib_an_nokey':       "「{name}」は別のライブラリで作られた匿名化コレクションです。ここには対応表がないため、検査を追加すると同じ患者に別の番号が付く可能性があります。\n\n作成した PC で「⋯ → ライブラリを書き出す…」で保存したファイルを、ここで「⋯ → ライブラリを読み込む…」で読み込むと追加できます。",
         'lib_an_left_title':  "入れなかった画像",
@@ -800,6 +804,7 @@ STRINGS = {
         'lib_an_table_done':  "对照表已保存。其中含有患者姓名和 ID，请勿与匿名化文件夹一起发送: {path}",
         'lib_an_table_inside':"对照表不能保存在匿名合集的文件夹内：收到文件夹的人会知道每个编号是谁。请选择其他位置。",
         'lib_an_table_synced':"此文件夹会与云服务同步，患者姓名和 ID 可能被上传到外部服务器。仍要保存吗？",
+        'lib_an_table_open':  "无法保存对照表。如果该文件正在 Excel 等程序中打开，请先关闭再保存；如果没有打开，请选择其他可写入的位置。",
         'lib_an_table_failed':"无法保存对照表: {error}",
         'lib_an_nokey':       "“{name}”是在另一个资料库中创建的匿名合集。这里没有它的对照表，添加检查时同一患者可能得到另一个编号。\n\n请在创建它的电脑上用“⋯ → 导出资料库…”保存文件，再在这里用“⋯ → 导入资料库…”导入，之后即可添加。",
         'lib_an_left_title':  "未放入的图像",
@@ -2827,6 +2832,9 @@ class LibraryPage(QWidget):
                     csv.writer(f).writerows(rows)
         except NoLinkingKey:
             self._warn(tr('lib_an_nokey').format(name=self._root_name(rid)))
+            return False
+        except PermissionError:
+            self._warn(tr('lib_an_table_open'))
             return False
         except OSError as exc:
             self._warn(tr('lib_an_table_failed').format(
