@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Hwang Viewer for Radiologic Presentation v4.2.1
+Hwang Viewer for Radiologic Presentation v4.3.0
 ==========================================
 ?ㅼ튂: pip install pydicom pyqt6 numpy pylibjpeg
 
@@ -28,6 +28,7 @@ import traceback
 import numpy as np
 from pathlib import Path
 from datetime import datetime
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
 
 try:
@@ -37,150 +38,18 @@ except ImportError:
     PYDICOM_OK = False
 
 APP_NAME    = "HwangViewer"
-APP_VERSION = "4.2.1"
+APP_VERSION = "4.3.0"
 
 
 # ─────────────────────────────────────────────────────────────
-#  DICOM I/O helpers
-#  Top-level and Qt-free: they run inside ProcessPoolExecutor workers
-#  (must be picklable) and inside the prefetch threads.
+#  DICOM I/O helpers live in hv_dicom.py (Qt-free, shared with the study
+#  library).  Imported here, above the freeze_support() call, so the names
+#  the pool workers and prefetch threads use are unchanged.
 # ─────────────────────────────────────────────────────────────
-_MEDIA_STORAGE_DIRECTORY = '1.2.840.10008.1.3.10'   # DICOMDIR SOP Class
-
-
-def _is_image_header(ds):
-    """True for a real DICOM image header.
-
-    dcmread(force=True) "succeeds" on almost any file, so without this check the
-    viewer.exe / *.dll / autorun.inf / html files that PACS CDs and USB exports
-    ship with end up as a bogus 'unknown' series.  DICOMDIR is rejected too.
-    """
-    sop = str(getattr(ds, 'SOPClassUID', '') or '')
-    if not sop:
-        meta = getattr(ds, 'file_meta', None)
-        if meta is not None:
-            sop = str(getattr(meta, 'MediaStorageSOPClassUID', '') or '')
-    if sop == _MEDIA_STORAGE_DIRECTORY:
-        return False
-    if getattr(ds, 'SeriesInstanceUID', None):
-        return True
-    return 'Rows' in ds and 'Columns' in ds
-
-
-def _read_dicom_header(path_str: str):
-    """Header-only read of one file -> (path_str, ds) or None."""
-    try:
-        ds = pydicom.dcmread(path_str, stop_before_pixels=True, force=True)
-        if not _is_image_header(ds):
-            return None
-        _ = str(getattr(ds, 'SeriesInstanceUID', None) or '')
-        return (path_str, ds)
-    except Exception:
-        return None
-
-
-def _read_dicom_headers(path_strs):
-    """Batch of header reads -> (n_attempted, [(path_str, ds), ...]).
-
-    One task per batch instead of per file keeps the inter-process round trips
-    (expensive on Windows) low."""
-    out = []
-    for s in path_strs:
-        r = _read_dicom_header(s)
-        if r:
-            out.append(r)
-    return len(path_strs), out
-
-
-def _read_pixel_array(path_str: str):
-    """Decode one file -> float32 array with RescaleSlope/Intercept applied, or None."""
-    try:
-        ds  = pydicom.dcmread(path_str, force=True)
-        arr = ds.pixel_array.astype(np.float32)
-        slope     = float(getattr(ds, 'RescaleSlope',     1))
-        intercept = float(getattr(ds, 'RescaleIntercept', 0))
-        return arr * slope + intercept
-    except Exception:
-        return None
-
-
-def _thumbnail_gray8(path_str: str):
-    """Thumbnail source for one slice -> (w, h, Grayscale8 bytes) or None.
-
-    Runs in a worker process, so it stops at raw bytes; the QPixmap is built on
-    the GUI thread (_gray8_to_pixmap)."""
-    arr = _read_pixel_array(path_str)
-    if arr is None:
-        return None
-    try:
-        # multi-channel / multi-frame: same reduction as DicomPanel._render
-        if arr.ndim == 3:
-            if arr.shape[2] in (3, 4):
-                arr = (arr[..., 0] * 0.299
-                       + arr[..., 1] * 0.587
-                       + arr[..., 2] * 0.114)
-            else:
-                arr = arr[arr.shape[0] // 2]
-        elif arr.ndim == 4:
-            f0 = arr[arr.shape[0] // 2]
-            if f0.ndim == 3 and f0.shape[2] in (3, 4):
-                arr = (f0[..., 0] * 0.299
-                       + f0[..., 1] * 0.587
-                       + f0[..., 2] * 0.114)
-            else:
-                arr = f0[f0.shape[0] // 2] if f0.ndim == 3 else f0
-        elif arr.ndim != 2:
-            return None
-
-        # auto W/L (5-95 percentile)
-        p5, p95 = np.percentile(arr, [5, 95])
-        wl = (p5 + p95) / 2.0
-        ww = max(1.0, float(p95 - p5))
-        lo = wl - ww / 2.0
-        hi = wl + ww / 2.0
-        arr8 = ((np.clip(arr, lo, hi) - lo) / (hi - lo) * 255).astype(np.uint8)
-        arr8 = np.ascontiguousarray(arr8)
-        h, w = arr8.shape
-        return (w, h, arr8.tobytes())
-    except Exception:
-        return None
-
-
-# Files that are never DICOM.  Skipping them up front matters on PACS CDs/USB
-# exports, which carry a whole Windows viewer program next to the images.
-_NON_DICOM_EXTS = frozenset({
-    '.exe', '.dll', '.ocx', '.sys', '.msi', '.cab', '.inf', '.ini', '.cfg',
-    '.config', '.manifest', '.bat', '.cmd', '.ps1', '.vbs', '.lnk', '.reg',
-    '.htm', '.html', '.xhtml', '.js', '.css', '.xml', '.xsl', '.xslt', '.json',
-    '.txt', '.log', '.rtf', '.pdf', '.doc', '.docx', '.chm', '.hlp', '.md',
-    '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.ico', '.tif', '.tiff', '.svg',
-    '.zip', '.7z', '.rar', '.gz', '.db', '.mdb', '.sqlite', '.jar', '.class',
-    '.mp4', '.avi', '.wmv', '.wav', '.mp3', '.swf', '.py', '.pyc',
-})
-# DICOMDIR is only an index (and can be several MB to parse); the rest is OS clutter.
-_NON_DICOM_NAMES = frozenset({'dicomdir', 'thumbs.db', 'desktop.ini', 'autorun.inf'})
-
-
-def _collect_dicom_candidates(p: Path):
-    """Files to header-scan under p.
-
-    *.dcm files win if there are any, otherwise every file that is not obviously
-    something else.  Extensions are compared case-insensitively in a single walk:
-    the old rglob("*.dcm") + rglob("*.DCM") matched every file twice on Windows,
-    whose glob ignores case, doubling the scan and every slice in the stack."""
-    if p.is_file():
-        return [p]
-    dcm, other = [], []
-    for root, _dirs, files in os.walk(p):
-        for name in files:
-            if name.startswith('.'):
-                continue
-            ext = os.path.splitext(name)[1].lower()
-            if ext == '.dcm':
-                dcm.append(Path(root, name))
-            elif ext not in _NON_DICOM_EXTS and name.lower() not in _NON_DICOM_NAMES:
-                other.append(Path(root, name))
-    return sorted(dcm) if dcm else sorted(other)
+from hv_dicom import (
+    _read_dicom_header, _read_dicom_headers, _read_pixel_array,
+    _thumbnail_gray8, _collect_dicom_candidates, _tag, _fmt_date,
+)
 
 
 # ── Worker pool, started ahead of time ──────────────────────
@@ -259,6 +128,15 @@ def _discard_pool():
             pass
 
 
+def _discard_pool_if(pool):
+    """Discard the workers only if `pool` is still the one in use.
+
+    The library scanner calls this from its own thread when a batch fails; by
+    then the GUI thread may already have replaced the pool for a load."""
+    if pool is not None and pool is _POOL:
+        _discard_pool()
+
+
 # Pixel prefetch for smooth scrolling.  Threads are enough here: the pixel
 # decoders (openjpeg, libjpeg, numpy) release the GIL while they work.
 _PREFETCH_POOL = None
@@ -291,6 +169,47 @@ def _app_data_dir():
     if base:
         return Path(base) / APP_NAME
     return Path.home() / f".{APP_NAME.lower()}"
+
+
+def _local_data_dir():
+    """%LOCALAPPDATA%\\HwangViewer: the study index and the thumbnail cache.
+
+    Not %APPDATA%: on domain PCs that folder is often redirected to a network
+    share, where an SQLite database can get corrupted, and a cache that a
+    rescan rebuilds should not roam with the profile anyway."""
+    base = os.environ.get('LOCALAPPDATA')
+    if base:
+        return Path(base) / APP_NAME
+    return _app_data_dir()
+
+
+def _program_dir():
+    """The folder the program is in: the EXE's folder, or this file's when run
+    from source.  A library file there travels with the program."""
+    if getattr(sys, 'frozen', False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def _open_library():
+    """The study index -> (Library, whether a portable file was passed over).
+
+    The portable file next to the program when there is one (exported there,
+    or carried on a USB drive), else the per-user one.  A portable file that
+    cannot be opened (write-protected drive, in use, not an index) is left
+    exactly as it is."""
+    portable = _program_dir() / PORTABLE_NAME
+    skipped = False
+    if portable.is_file():
+        try:
+            lib = Library(portable, set_aside=False)
+            _log("[LIBRARY] using the library file next to the program")
+            return lib, False
+        except Exception:
+            skipped = True
+            _log("[LIBRARY] the library file next to the program could not be opened:\n"
+                 + traceback.format_exc())
+    return Library(_local_data_dir() / 'library.db'), skipped
 
 
 _LOG_MAX_BYTES = 1_000_000
@@ -358,7 +277,11 @@ def _install_crash_logging():
         pass
 
 
-_header_cache: dict = {}  # {resolved folder path: (n_files, [(Path, ds), ...])}
+# {folder path or 'study:<uid>@<root>': (n_files, [(Path, ds), ...])}, most recent last.
+# Bounded: with the library a session opens many studies, and each entry
+# holds every header of one of them.
+_header_cache: OrderedDict = OrderedDict()
+_HEADER_CACHE_MAX = 6
 
 try:
     from PyQt6.QtWidgets import (
@@ -367,13 +290,17 @@ try:
         QListWidget, QFileDialog, QMessageBox, QInputDialog,
         QToolBar, QToolButton, QMenu, QProgressBar,
         QListWidgetItem, QPushButton,
-        QDialog, QTextBrowser, QDialogButtonBox
+        QDialog, QTextBrowser, QDialogButtonBox, QStackedWidget, QTabBar
     )
-    from PyQt6.QtCore import Qt, QObject, pyqtSignal, QSize, QEvent, QRect, QPoint, QTimer
+    from PyQt6.QtCore import (
+        Qt, QObject, pyqtSignal, QSize, QEvent, QRect, QPoint, QTimer, QSignalBlocker
+    )
     from PyQt6.QtGui import (
         QImage, QPixmap, QPainter, QPen, QColor,
         QFont, QFontMetrics, QPalette, QAction, QKeySequence, QCursor, QIcon
     )
+    from hv_library import Library, PORTABLE_NAME, _person_name
+    from hv_library_ui import LibraryPage, STRINGS as _LIBRARY_STRINGS
     PYQT_OK = True
 except ImportError:
     PYQT_OK = False
@@ -436,6 +363,10 @@ _SHORTCUTS_HTML = {
 </table>
 <h3>🖼️ Display</h3>
 <table cellpadding='4'>
+<tr><td><b>W</b></td><td>라이브러리 ↔ 뷰어 전환</td></tr>
+<tr><td><b>Ctrl+W</b></td><td>현재 스터디 탭 닫기</td></tr>
+<tr><td><b>C</b></td><td>닫기 선택: 다시 C(또는 Enter) = 이 환자만, A = 모든 환자, Esc = 취소</td></tr>
+<tr><td><b>Ctrl+Tab</b></td><td>다음 탭 (Ctrl+Shift+Tab: 이전 탭)</td></tr>
 <tr><td><b>T</b></td><td>표시 3단계 전환<br><span style='color:#888;'>태그+annotation → annotation만 → 모두 숨김</span></td></tr>
 <tr><td><b>R</b></td><td>활성 패널 W/L 리셋 (zoom/pan은 유지)</td></tr>
 <tr><td><b>Ctrl+G</b></td><td>Reset Position — 모든 패널의 Gap / Zoom / Pan / W/L 리셋</td></tr>
@@ -506,6 +437,10 @@ Smooth: 1px per 4px mouse</span></td></tr>
 </table>
 <h3>🖼️ Display</h3>
 <table cellpadding='4'>
+<tr><td><b>W</b></td><td>Switch between the library and the viewer</td></tr>
+<tr><td><b>Ctrl+W</b></td><td>Close the current study tab</td></tr>
+<tr><td><b>C</b></td><td>Close…: C again (or Enter) = this patient only, A = all patients, Esc = cancel</td></tr>
+<tr><td><b>Ctrl+Tab</b></td><td>Next tab (Ctrl+Shift+Tab: previous tab)</td></tr>
 <tr><td><b>T</b></td><td>3-step display cycle<br><span style='color:#888;'>Tags+annotations → annotations only → hide both</span></td></tr>
 <tr><td><b>R</b></td><td>Reset W/L of active panel (zoom/pan preserved)</td></tr>
 <tr><td><b>Ctrl+G</b></td><td>Reset Position — all panels Gap / Zoom / Pan / W/L</td></tr>
@@ -566,6 +501,10 @@ Suave: 1px por cada 4px de ratón</span></td></tr>
 </table>
 <h3>🖼️ Display</h3>
 <table cellpadding='4'>
+<tr><td><b>W</b></td><td>Cambiar entre la biblioteca y el visor</td></tr>
+<tr><td><b>Ctrl+W</b></td><td>Cerrar la pestaña del estudio actual</td></tr>
+<tr><td><b>C</b></td><td>Cerrar…: C otra vez (o Enter) = solo este paciente, A = todos, Esc = cancelar</td></tr>
+<tr><td><b>Ctrl+Tab</b></td><td>Pestaña siguiente (Ctrl+Shift+Tab: anterior)</td></tr>
 <tr><td><b>T</b></td><td>Superposición DICOM ON/OFF (incluye WL/WW)</td></tr>
 <tr><td><b>R</b></td><td>Reset W/L del panel activo (zoom/pan preservados)</td></tr>
 <tr><td><b>Ctrl+G</b></td><td>Reset Position — todos los paneles Gap / Zoom / Pan / W/L</td></tr>
@@ -628,6 +567,10 @@ Suave: 1px por cada 4px de ratón</span></td></tr>
 </table>
 <h3>🖼️ Display</h3>
 <table cellpadding='4'>
+<tr><td><b>W</b></td><td>ライブラリ ↔ ビューア切り替え</td></tr>
+<tr><td><b>Ctrl+W</b></td><td>現在の検査タブを閉じる</td></tr>
+<tr><td><b>C</b></td><td>閉じる対象を選択: もう一度 C (または Enter) = この患者だけ、A = すべての患者、Esc = キャンセル</td></tr>
+<tr><td><b>Ctrl+Tab</b></td><td>次のタブ (Ctrl+Shift+Tab: 前のタブ)</td></tr>
 <tr><td><b>T</b></td><td>DICOMタグオーバーレイ ON/OFF (WL/WW含む)</td></tr>
 <tr><td><b>R</b></td><td>アクティブパネルのW/Lリセット (zoom/pan保持)</td></tr>
 <tr><td><b>Ctrl+G</b></td><td>Reset Position — 全パネルのGap / Zoom / Pan / W/L</td></tr>
@@ -690,6 +633,10 @@ Suave: 1px por cada 4px de ratón</span></td></tr>
 </table>
 <h3>🖼️ Display</h3>
 <table cellpadding='4'>
+<tr><td><b>W</b></td><td>在资料库与查看器之间切换</td></tr>
+<tr><td><b>Ctrl+W</b></td><td>关闭当前检查标签页</td></tr>
+<tr><td><b>C</b></td><td>选择关闭范围：再按 C（或 Enter）= 仅此患者，A = 所有患者，Esc = 取消</td></tr>
+<tr><td><b>Ctrl+Tab</b></td><td>下一个标签页（Ctrl+Shift+Tab：上一个）</td></tr>
 <tr><td><b>T</b></td><td>DICOM标签叠加 ON/OFF (含WL/WW)</td></tr>
 <tr><td><b>R</b></td><td>重置活动面板W/L (保留zoom/pan)</td></tr>
 <tr><td><b>Ctrl+G</b></td><td>Reset Position — 所有面板的Gap / Zoom / Pan / W/L</td></tr>
@@ -760,6 +707,19 @@ _TRANSLATIONS = {
         'dlg_offset_y_label':   "세로 이동량 (픽셀)\n\n양수 = 패널이 바깥쪽으로 (갭 증가)\n음수 = 패널이 안쪽으로 (오버랩)\n0    = 격자 정렬\n\n범위: -2000 ~ 2000",
         'about_desc':           "강의 자료(PPT) 제작을 위한 가볍고 빠른 DICOM 뷰어",
         'status_error_logged':  "⚠  오류가 발생해 기록했습니다: {path}",
+        'tab_library':          "📚 라이브러리",
+        'tab_viewer':           "뷰어",
+        'tab_patients':         "{name} ({n}명)",
+        'tab_close':            "탭 닫기",
+        'tab_close_tip':        "탭 닫기 (Ctrl+W)",
+        'tab_close_others':     "다른 탭 모두 닫기",
+        'tab_close_all':        "모든 탭 닫기",
+        'tab_close_one':        "이 환자만 닫기",
+        'tab_close_every':      "모든 환자 닫기 ({n})",
+        'tab_limit_title':      "열린 탭이 많습니다",
+        'tab_limit_body':       "스터디 탭은 {n}개까지 열 수 있습니다.\n\n가장 오래 보지 않은 탭을 닫고 열까요?\n{name}",
+        'status_tab_switched':  "이미 열려 있는 탭으로 이동했습니다: {name}",
+        'status_loading_busy':  "불러오는 중입니다. 끝난 뒤에 다시 열어 주세요.",
     },
     'en': {
         'panel_placeholder':    "Double-click in series list\nor drop file / folder here",
@@ -805,6 +765,19 @@ _TRANSLATIONS = {
         'dlg_offset_y_label':   "Vertical offset (pixels)\n\nPositive = panels outward (gap increase)\nNegative = panels inward (overlap)\n0        = grid alignment\n\nRange: -2000 ~ 2000",
         'about_desc':           "A lightweight, fast DICOM viewer for creating lecture slides",
         'status_error_logged':  "⚠  An error occurred and was logged: {path}",
+        'tab_library':          "📚 Library",
+        'tab_viewer':           "Viewer",
+        'tab_patients':         "{name} ({n} patients)",
+        'tab_close':            "Close tab",
+        'tab_close_tip':        "Close tab (Ctrl+W)",
+        'tab_close_others':     "Close other tabs",
+        'tab_close_all':        "Close all tabs",
+        'tab_close_one':        "Close this patient only",
+        'tab_close_every':      "Close all patients ({n})",
+        'tab_limit_title':      "Many tabs are open",
+        'tab_limit_body':       "Up to {n} study tabs can be open.\n\nClose the tab you have not looked at for the longest and open this one?\n{name}",
+        'status_tab_switched':  "Already open: switched to its tab ({name})",
+        'status_loading_busy':  "Still loading. Open it again when this has finished.",
     },
     'es': {
         'panel_placeholder':    "Doble clic en la lista de series\no arrastre archivo/carpeta aquí",
@@ -850,6 +823,19 @@ _TRANSLATIONS = {
         'dlg_offset_y_label':   "Desplazamiento vertical (píxeles)\n\nPositivo = paneles hacia afuera (aumenta espacio)\nNegativo = paneles hacia adentro (superposición)\n0        = alineación de cuadrícula\n\nRango: -2000 ~ 2000",
         'about_desc':           "Visor DICOM ligero y rápido para crear materiales de clase",
         'status_error_logged':  "⚠  Se produjo un error y se registró en: {path}",
+        'tab_library':          "📚 Biblioteca",
+        'tab_viewer':           "Visor",
+        'tab_patients':         "{name} ({n} pacientes)",
+        'tab_close':            "Cerrar pestaña",
+        'tab_close_tip':        "Cerrar pestaña (Ctrl+W)",
+        'tab_close_others':     "Cerrar las demás pestañas",
+        'tab_close_all':        "Cerrar todas las pestañas",
+        'tab_close_one':        "Cerrar solo este paciente",
+        'tab_close_every':      "Cerrar todos los pacientes ({n})",
+        'tab_limit_title':      "Hay muchas pestañas abiertas",
+        'tab_limit_body':       "Se pueden abrir hasta {n} pestañas de estudios.\n\n¿Cerrar la pestaña que lleva más tiempo sin verse y abrir esta?\n{name}",
+        'status_tab_switched':  "Ya estaba abierto: se cambió a su pestaña ({name})",
+        'status_loading_busy':  "Aún se está cargando. Ábralo de nuevo cuando termine.",
     },
     'ja': {
         'panel_placeholder':    "シリーズ一覧でダブルクリック\nまたはファイル/フォルダをドロップ",
@@ -895,6 +881,19 @@ _TRANSLATIONS = {
         'dlg_offset_y_label':   "垂直移動量 (ピクセル)\n\n正の値 = パネルを外側に (ギャップ増加)\n負の値 = パネルを内側に (オーバーラップ)\n0      = グリッド整列\n\n範囲: -2000 ~ 2000",
         'about_desc':           "講義スライド作成のための軽量・高速DICOMビューア",
         'status_error_logged':  "⚠  エラーが発生し、記録しました: {path}",
+        'tab_library':          "📚 ライブラリ",
+        'tab_viewer':           "ビューア",
+        'tab_patients':         "{name}（{n}名）",
+        'tab_close':            "タブを閉じる",
+        'tab_close_tip':        "タブを閉じる (Ctrl+W)",
+        'tab_close_others':     "他のタブをすべて閉じる",
+        'tab_close_all':        "すべてのタブを閉じる",
+        'tab_close_one':        "この患者だけ閉じる",
+        'tab_close_every':      "すべての患者を閉じる ({n})",
+        'tab_limit_title':      "開いているタブが多すぎます",
+        'tab_limit_body':       "検査タブは {n} 個まで開けます。\n\n最も長く表示していないタブを閉じて開きますか？\n{name}",
+        'status_tab_switched':  "すでに開いているタブに切り替えました: {name}",
+        'status_loading_busy':  "読み込み中です。完了してからもう一度開いてください。",
     },
     'zh': {
         'panel_placeholder':    "双击系列列表\n或将文件/文件夹拖放至此",
@@ -940,8 +939,25 @@ _TRANSLATIONS = {
         'dlg_offset_y_label':   "垂直偏移量（像素）\n\n正值 = 面板向外（增大间距）\n负值 = 面板向内（重叠）\n0    = 网格对齐\n\n范围: -2000 ~ 2000",
         'about_desc':           "用于制作讲义幻灯片的轻量级快速DICOM查看器",
         'status_error_logged':  "⚠  发生错误，已记录到: {path}",
+        'tab_library':          "📚 资料库",
+        'tab_viewer':           "查看器",
+        'tab_patients':         "{name}（{n} 位患者）",
+        'tab_close':            "关闭标签页",
+        'tab_close_tip':        "关闭标签页 (Ctrl+W)",
+        'tab_close_others':     "关闭其他标签页",
+        'tab_close_all':        "关闭所有标签页",
+        'tab_close_one':        "仅关闭此患者",
+        'tab_close_every':      "关闭所有患者 ({n})",
+        'tab_limit_title':      "打开的标签页过多",
+        'tab_limit_body':       "最多可打开 {n} 个检查标签页。\n\n是否关闭最久未查看的标签页并打开此检查？\n{name}",
+        'status_tab_switched':  "已切换到已打开的标签页：{name}",
+        'status_loading_busy':  "正在加载，请在完成后重新打开。",
     },
 }
+
+if PYQT_OK:
+    for _lang, _strings in _LIBRARY_STRINGS.items():
+        _TRANSLATIONS.setdefault(_lang, {}).update(_strings)
 
 
 def _read_settings():
@@ -1001,84 +1017,6 @@ class LocaleManager(QObject):
 
 def tr(key):
     return LocaleManager.instance().tr(key)
-
-
-def _dicom_text(value, default=''):
-    s = str(value).strip()
-    if not s:
-        return default
-
-    candidates = [s]
-    # Recover Korean text if pydicom had to decode bytes with a fallback charset.
-    for src_enc in ('latin1', 'cp1252'):
-        try:
-            raw = s.encode(src_enc)
-        except Exception:
-            continue
-        for dst_enc in ('cp949', 'euc-kr', 'utf-8'):
-            try:
-                cand = raw.decode(dst_enc).strip()
-            except Exception:
-                continue
-            if cand and cand not in candidates:
-                candidates.append(cand)
-
-    def score(text):
-        bad = text.count('\ufffd') * 8 + text.count('?') * 3
-        bad += sum(1 for ch in text if ord(ch) < 32 and ch not in '\t\n\r')
-        has_hangul = any('\uac00' <= ch <= '\ud7a3' for ch in text)
-        return (bad, 0 if has_hangul else 1)
-
-    return min(candidates, key=score) or default
-
-
-def _decode_dicom_bytes(raw, default=''):
-    if isinstance(raw, str):
-        return _dicom_text(raw, default)
-    if not isinstance(raw, (bytes, bytearray)):
-        return default
-    for enc in ('utf-8', 'cp949', 'euc-kr', 'latin1'):
-        try:
-            text = bytes(raw).decode(enc).strip()
-        except Exception:
-            continue
-        if text:
-            return _dicom_text(text, default)
-    return default
-
-
-# ?????????????????????????????????????????????????????????????
-#  ?ы띁: DICOM ?쒓렇 ??臾몄옄??
-# ?????????????????????????????????????????????????????????????
-def _tag(ds, attr, default=''):
-    try:
-        raw_text = ''
-        if hasattr(ds, 'data_element'):
-            elem = ds.data_element(attr)
-            if elem is not None:
-                raw_value = elem.value
-                if hasattr(raw_value, 'original_string'):
-                    raw_text = _decode_dicom_bytes(raw_value.original_string, default)
-                elif isinstance(raw_value, (bytes, bytearray)):
-                    raw_text = _decode_dicom_bytes(raw_value, default)
-        v = getattr(ds, attr, default)
-        if v is None:
-            return raw_text or default
-        if isinstance(v, (list, tuple)) or v.__class__.__name__ == 'MultiValue':
-            v = v[0]
-        text = _dicom_text(v, default)
-        if raw_text and (text == default or text.count('?') > raw_text.count('?')):
-            return raw_text
-        return text
-    except Exception:
-        return default
-
-
-def _fmt_date(raw):
-    try:
-        return datetime.strptime(raw, '%Y%m%d').strftime('%Y-%m-%d')
-    except Exception:
-        return raw
 
 
 def build_overlay(ds, idx, total):
@@ -1659,8 +1597,8 @@ class DicomPanel(QWidget):
     def _schedule_prefetch(self):
         """Read neighbouring slices in background threads so the next scroll
         step comes from memory instead of disk + decoder."""
-        if not self.series:
-            return
+        if not self.series or not self.isVisible():
+            return                 # nothing to read ahead for a tab in the background
         wanted = self._prefetch_targets()
         self._last_render_idx = self.idx
         keep = set(wanted)
@@ -3221,9 +3159,7 @@ class DicomPanel(QWidget):
     def dropEvent(self, event):
         urls = event.mimeData().urls()
         if urls:
-            win = self.window()
-            win._activate_panel(self)
-            win._load_path(urls[0].toLocalFile())
+            self.window()._open_dropped([u.toLocalFile() for u in urls])
 
 
 # ?????????????????????????????????????????????????????????????
@@ -4385,6 +4321,118 @@ class LoadingWindow(QWidget):
 # ?????????????????????????????????????????????????????????????
 #  硫붿씤 ?덈룄??
 # ?????????????????????????????????????????????????????????????
+_MAX_STUDY_TABS = 10      # open studies; each keeps its headers and panels in memory
+
+
+class _StudyTabBar(QTabBar):
+    """The tabs above the pages: the library, then one per open study."""
+    close_requested = pyqtSignal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setExpanding(False)
+        self.setDrawBase(False)
+        self.setUsesScrollButtons(True)
+        self.setElideMode(Qt.TextElideMode.ElideRight)
+        # No keyboard focus: the arrow keys belong to the active panel.
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.MiddleButton:
+            i = self.tabAt(event.position().toPoint())
+            if i >= 0:
+                self.close_requested.emit(i)
+                return
+        super().mouseReleaseEvent(event)
+
+
+class _KeyMenu(QMenu):
+    """A popup whose items also answer to one plain key each, shown next to
+    the item.  Qt's own menu mnemonics need '&' in the text and are switched
+    off on macOS."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._by_key = {}
+
+    def add_item(self, text, key, slot):
+        action = self.addAction(f"{text}\t{QKeySequence(key).toString()}")
+        action.triggered.connect(slot)
+        self._by_key[key] = action
+        return action
+
+    def keyPressEvent(self, event):
+        action = self._by_key.get(event.key())
+        plain = not (event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier)
+        if action is None or not plain:
+            super().keyPressEvent(event)
+            return
+        event.accept()
+        if action.isEnabled():
+            self.close()
+            action.trigger()
+
+
+class _ViewerSession:
+    """One viewer tab: a series sidebar and a panel grid of its own, so that
+    everything set up in them (layout, W/L, zoom, annotations, b-value filter,
+    sync groups) is still there when the user comes back to the tab."""
+
+    def __init__(self):
+        self.source      = None     # what is loaded: a path or the library's key; None = empty tab
+        self.n_files     = 0
+        self.title       = ''
+        self.tip         = ''
+        self.last_used   = 0.0
+        self.layout_chosen = False  # the user picked the layout (it was not chosen by series count)
+        self.series_list = []
+        self.series_page = 0
+
+        self.page = QWidget()
+        hbox = QHBoxLayout(self.page)
+        hbox.setSpacing(4)
+        hbox.setContentsMargins(4, 4, 4, 4)
+        self.sidebar      = SeriesSidebar()
+        self.grid         = ViewerGrid()
+        self.sync_manager = GroupSyncManager()
+        self.grid.sync_manager = self.sync_manager
+        # Register the panel(s) already created by ViewerGrid's initial set_layout call
+        for p in self.grid.panels:
+            p.setup_sync(self.sync_manager)
+        hbox.addWidget(self.sidebar)
+        hbox.addWidget(self.grid, 1)
+
+    def inherit_view(self, other):
+        """A new tab starts with the overlay settings of the tab the user was
+        looking at, and with its layout if the user picked that layout.  A
+        layout that was chosen to fit the other study's series count is not
+        carried over: this study gets one that fits its own."""
+        grid, old = self.grid, other.grid
+        if other.layout_chosen and old._mode != '1x1':
+            grid.set_layout(old._mode)
+            self.layout_chosen = True
+        tags, annotations = old.overlay_state()
+        for p in grid.panels:
+            p.show_tags, p.show_annotations = tags, annotations
+        if old.cross_link_state():
+            grid.set_cross_link(True)
+
+    def release_pixels(self):
+        """Free decoded slices while the tab is in the background.  What is on
+        screen stays; a slice is decoded again when the user scrolls to it."""
+        for p in self.grid.panels:
+            p._reset_pixel_cache()
+
+    def dispose(self):
+        for p in list(self.grid.panels):
+            p.clear()
+            self.sync_manager.unregister(p)
+        self.series_list = []
+        self.sidebar.clear_all()
+        self.page.setParent(None)
+        self.page.deleteLater()
+
+
 class DicomViewer(QMainWindow):
     def __init__(self, loading_window=None):
         super().__init__()
@@ -4392,8 +4440,6 @@ class DicomViewer(QMainWindow):
         self._loading_show("Starting Hwang Viewer", 5, 100)
         self.setWindowTitle(f"Hwang Viewer for Radiologic Presentation v{APP_VERSION}")
         self.setAcceptDrops(True)
-        self._series_list = []
-        self._series_page = 0      # ?꾩옱 ?섏씠吏 (0-based)
         self._pan_mode    = False
         self._annotation_tool = 'none'
         self._annotation_actions = {}
@@ -4413,25 +4459,79 @@ class DicomViewer(QMainWindow):
         self._loading_show("Ready", 100, 100)
         self._loading_hide()
 
+    # The viewer state lives in the current tab.  The rest of this class keeps
+    # the names it used when there was a single viewer.
+    viewer_grid  = property(lambda self: self._session.grid)
+    sidebar      = property(lambda self: self._session.sidebar)
+    sync_manager = property(lambda self: self._session.sync_manager)
+
+    @property
+    def _series_list(self):
+        return self._session.series_list
+
+    @_series_list.setter
+    def _series_list(self, value):
+        self._session.series_list = value
+
+    @property
+    def _series_page(self):
+        return self._session.series_page
+
+    @_series_page.setter
+    def _series_page(self, value):
+        self._session.series_page = value
+
     def _build_ui(self):
+        # One window, several pages: the study library and a viewer page per
+        # open study.  The tab bar above them switches; W toggles library/viewer.
         central = QWidget()
+        vbox = QVBoxLayout(central)
+        vbox.setContentsMargins(0, 0, 0, 0)
+        vbox.setSpacing(0)
+        self._tabs = _StudyTabBar()
+        self._tabs.currentChanged.connect(self._on_tab_changed)
+        self._tabs.close_requested.connect(self._close_tab)
+        self._tabs.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._tabs.customContextMenuRequested.connect(self._tab_menu)
+        strip = QWidget()
+        strip.setObjectName('tabStrip')
+        strip.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        strip_box = QHBoxLayout(strip)
+        strip_box.setContentsMargins(6, 0, 6, 0)
+        strip_box.addWidget(self._tabs, 1)
+        self._tab_strip = strip
+        self._stack = QStackedWidget()
+        vbox.addWidget(strip)
+        vbox.addWidget(self._stack, 1)
         self.setCentralWidget(central)
 
-        hbox = QHBoxLayout(central)
-        hbox.setSpacing(4)
-        hbox.setContentsMargins(4, 4, 4, 4)
+        self._sessions = []        # viewer tabs, in tab order
+        self._session  = None      # the one the viewer page shows
+        self._loading  = False     # a load is running (it pumps events)
 
-        self.sidebar      = SeriesSidebar()
-        self.viewer_grid  = ViewerGrid()
-        self.sync_manager = GroupSyncManager()
-        self.viewer_grid.sync_manager = self.sync_manager
-        # Register the panel(s) already created by ViewerGrid's initial set_layout call
-        for p in self.viewer_grid.panels:
-            p.setup_sync(self.sync_manager)
-        self.sidebar.series_double_clicked.connect(self._on_series_double_click)
+        self.library_page = None
+        try:
+            library, self._portable_skipped = _open_library()
+            self.library_page = LibraryPage(
+                library, tr, _local_data_dir() / 'thumbs',
+                get_executor=_get_pool, discard_executor=_discard_pool_if, log=_log,
+                export_dir=_program_dir())
+            self.library_page.open_files.connect(self._open_from_library)
+            self.library_page.message.connect(
+                lambda m: self.statusBar().showMessage(m, 8000))
+            self._stack.addWidget(self.library_page)
+            with QSignalBlocker(self._tabs):
+                self._tabs.setTabData(self._tabs.addTab(tr('tab_library')), 'library')
+        except Exception:
+            # The viewer works without the library (e.g. the data folder is
+            # not writable): note why and carry on.
+            self.library_page = None
+            _log("[LIBRARY] unavailable:\n" + traceback.format_exc())
 
-        hbox.addWidget(self.sidebar)
-        hbox.addWidget(self.viewer_grid, 1)
+        self._session = self._new_session()        # an empty viewer tab
+        self._stack.setCurrentWidget(self._session.page)
+        self._select_tab(self._session)
+        self._update_tab_strip()
 
         # statusBar 醫뚯륫???곴뎄 progress bar (?됱냼???④?)
         self._progress = QProgressBar()
@@ -4449,15 +4549,16 @@ class DicomViewer(QMainWindow):
         mb = self.menuBar()
 
         fm = mb.addMenu("File")
-        self._act(fm, "Open File...",    "Ctrl+O",       self.open_file)
-        self._act(fm, "Open Folder...",  "Ctrl+Shift+O", self.open_folder)
+        # Actions that stay enabled while the library page is shown.
+        keep = [self._act(fm, "Open File...",    "Ctrl+O",       self.open_file),
+                self._act(fm, "Open Folder...",  "Ctrl+Shift+O", self.open_folder)]
         fm.addSeparator()
         self._act(fm, "Save Img...",    "Ctrl+S",       self.save_active)
         self._act(fm, "Save Scr...",    "Ctrl+Shift+S", self.save_all)
         fm.addSeparator()
         self._act(fm, "Save Area...", "Ctrl+Alt+S", self.save_area)
         fm.addSeparator()
-        self._act(fm, "Quit", "Ctrl+Q", self.close)
+        keep.append(self._act(fm, "Quit", "Ctrl+Q", self.close))
 
         em = mb.addMenu("Edit")
         self._act(em, "Copy Img",     "Ctrl+C",       self.copy_active)
@@ -4467,6 +4568,20 @@ class DicomViewer(QMainWindow):
         self._act(em, "Save Area...", "Ctrl+Alt+S", self.save_area)
 
         vm = mb.addMenu("View")
+        self._library_action = self._act(vm, "Library / Viewer", "W", self.toggle_library)
+        self._library_action.setEnabled(self.library_page is not None)
+        keep.append(self._library_action)
+        keep.append(self._act(vm, "Close Tab", "Ctrl+W", self._close_current_tab))
+        # Not in `keep`: on the library page the letter belongs to the search box.
+        self._close_ask_action = self._act(vm, "Close Patient / All...", "C", self._ask_close_tabs)
+        a_next = self._act(vm, "Next Tab", "", lambda: self._step_tab(1))
+        a_next.setShortcuts([QKeySequence("Ctrl+Tab"), QKeySequence("Ctrl+PgDown")])
+        a_prev = self._act(vm, "Previous Tab", "", lambda: self._step_tab(-1))
+        # Shift+Tab reaches Qt as Backtab on some platforms: list both.
+        a_prev.setShortcuts([QKeySequence("Ctrl+Shift+Tab"), QKeySequence("Ctrl+Shift+Backtab"),
+                             QKeySequence("Ctrl+PgUp")])
+        keep += [a_next, a_prev]
+        vm.addSeparator()
         # ?? Layout ?쒕툕硫붾돱 (1횞1 ~ 3횞3 9醫? ???????????????
         lm = vm.addMenu("Layout")
         self._act(lm, "1 x 1",  "Ctrl+1", lambda: self._change_layout('1x1'))
@@ -4498,6 +4613,8 @@ class DicomViewer(QMainWindow):
         am.addSeparator()
         am.addAction(self._clear_annotation_action)
         am.addAction(self._clear_all_annotation_action)
+        self._viewer_menus = (fm, em, vm, am)
+        self._always_actions = keep
 
         hm = mb.addMenu("Help")
         self._act(hm, "Keyboard & Mouse Shortcuts...", "F1", self._show_shortcuts)
@@ -4686,8 +4803,15 @@ class DicomViewer(QMainWindow):
     def retranslate(self):
         self._act_img_offset.setText(tr('menu_img_offset'))
         self._update_lang_marks()
-        self.sidebar.retranslate()
+        for session in self._sessions:
+            session.sidebar.retranslate()
+            self._refresh_tab(session)
+        i = self._tab_index('library')
+        if i >= 0:
+            self._tabs.setTabText(i, tr('tab_library'))
         self.viewer_grid.update()
+        if self.library_page is not None:
+            self.library_page.retranslate()
 
     def _loading_show(self, label, value=0, total=100):
         if getattr(self, '_loading_window', None):
@@ -4842,9 +4966,13 @@ class DicomViewer(QMainWindow):
         self._page_action = act("  Series  -  ")
 
         # ?? Flat ordered list of ALL toolbar items ????????????????
-        self._all_tb_actions = [
-            act("📁 File",         self.open_file),
-            act("📁 Folder",       self.open_folder),
+        tb_file   = act("📁 File",   self.open_file)
+        tb_folder = act("📁 Folder", self.open_folder)
+        tb_lib    = act("📚 Library", self.toggle_library)
+        self._always_actions += [tb_file, tb_folder, tb_lib]
+        self._all_tb_actions = ([tb_lib, sep()] if self.library_page is not None else []) + [
+            tb_file,
+            tb_folder,
             sep(),
             self._layout_action,
             act("⊞ Fill",          self._fill_grid_with_series),
@@ -4933,11 +5061,28 @@ class DicomViewer(QMainWindow):
             QMenuBar::item:selected {{ background:#333; }}
             QMenu       {{ background:#2a2a2a;color:#ccc;border:1px solid #444;font-size:{fs_u}px; }}
             QMenu::item:selected {{ background:#004a8f; }}
+            QMenu::item:disabled {{ color:#666; }}
             QToolBar    {{ background:#1e1e1e;border-bottom:1px solid #333;
                           spacing:{sp}px;padding:{tbp}px; }}
             QToolButton {{ color:#ccc;padding:{pv}px {ph}px;border-radius:4px;font-size:{fs}px; }}
             QToolButton:hover   {{ background:#333; }}
             QToolButton:pressed {{ background:#004a8f; }}
+            QToolButton:disabled {{ color:#5a5a5a; }}
+            QWidget#tabStrip {{ background:#161616; border-bottom:1px solid #333; }}
+            QTabBar::tab {{
+                background:#1c1c1c; color:#9a9a9a;
+                border:1px solid #2c2c2c; border-bottom:none;
+                border-top-left-radius:5px; border-top-right-radius:5px;
+                padding:{pv + 3}px {ph + 8}px; margin:4px 2px 0px 0px;
+                font-size:{fs_u}px; max-width:{round(260 * sc)}px;
+            }}
+            QTabBar::tab:selected {{ background:#004a8f; color:#fff; border-color:#004a8f; }}
+            QTabBar::tab:hover:!selected {{ background:#2a2a2a; color:#ddd; }}
+            QToolButton#tabClose {{
+                color:#b0b0b0; padding:0px 4px; margin-left:6px;
+                border-radius:3px; font-size:{fs_u}px;
+            }}
+            QToolButton#tabClose:hover {{ background:#b33636; color:#fff; }}
             QProgressBar {{
                 background:#222; color:#ddd; border:1px solid #333;
                 border-radius:3px; text-align:center; font-size:{fs_p}px;
@@ -5185,6 +5330,10 @@ class DicomViewer(QMainWindow):
             self._load_path(path)
 
     def _load_path(self, path):
+        """Open a file or a folder (everything under it) in a viewer tab."""
+        if self._loading:
+            self.statusBar().showMessage(tr('status_loading_busy'), 5000)
+            return False
         self._loading_show("Scanning DICOM files", 0, 100)
         self.statusBar().showMessage(tr('status_scanning').format(path=path))
         QApplication.processEvents()
@@ -5196,9 +5345,40 @@ class DicomViewer(QMainWindow):
             self._loading_hide()
             self.statusBar().showMessage(tr('status_no_dicom_found'))
             QMessageBox.warning(self, tr('dlg_error_title'), tr('dlg_no_dicom'))
-            return
+            return False
+        source = str(p.resolve())
+        return self._load_candidates(candidates, source if p.is_dir() else None, source)
 
+    def _load_candidates(self, candidates, cache_key=None, source=None):
+        """Stages 1-4 for a list of files -> True if they are on screen.
+
+        Opening a folder passes everything found under it; the library passes
+        the files of one study.  cache_key names the entry in the header cache.
+        source (default: cache_key) says what is being opened, so that opening
+        it again goes to its tab instead of loading a second copy."""
+        if self._loading:
+            # The stages below pump events.  A second open arriving meanwhile
+            # would switch tabs under the first one.
+            self.statusBar().showMessage(tr('status_loading_busy'), 5000)
+            return False
+        self._loading = True
+        try:
+            return self._load_into_tab(candidates, cache_key, source or cache_key
+                                       or f"files:{time.monotonic_ns()}")
+        finally:
+            self._loading = False
+
+    def _load_into_tab(self, candidates, cache_key, source):
         total = len(candidates)
+        open_tab = self._session_by_source(source)
+        if open_tab is not None and open_tab.n_files == total:
+            # Already open and unchanged: show its tab as the user left it.
+            self._activate_session(open_tab)
+            self._show_library(False)
+            self._loading_hide()
+            self.statusBar().showMessage(
+                tr('status_tab_switched').format(name=open_tab.title), 5000)
+            return True
         self._progress_show("Header scan", 0, total)
         self.statusBar().showMessage(tr('status_header_scan').format(total=total))
 
@@ -5207,7 +5387,6 @@ class DicomViewer(QMainWindow):
         # ?? 1?④퀎: ?ㅻ뜑 蹂묐젹 ?쎄린 (罹먯떆 ?곗꽑) ??????????????????
         _t0       = time.perf_counter()  # ??TIMER: ?ㅻ뜑 ?ㅼ틪 ?쒖옉
         file_headers: list = []
-        cache_key = str(p.resolve()) if p.is_dir() else None
         cache_hit = False
 
         if cache_key and cache_key in _header_cache:
@@ -5215,13 +5394,16 @@ class DicomViewer(QMainWindow):
             if cached_n == total:
                 file_headers = list(cached_headers)
                 cache_hit    = True
+                _header_cache.move_to_end(cache_key)
             else:
-                del _header_cache[cache_key]   # ?뚯씪 ??蹂寃???罹먯떆 臾댄슚??
+                del _header_cache[cache_key]   # file count changed
 
         if not file_headers:
             file_headers = self._scan_headers(candidates)
             if cache_key and file_headers:
                 _header_cache[cache_key] = (total, list(file_headers))
+                while len(_header_cache) > _HEADER_CACHE_MAX:
+                    _header_cache.popitem(last=False)
 
         _t1 = time.perf_counter()  # ??TIMER: ?ㅻ뜑 ?ㅼ틪 醫낅즺
         _log(f"[TIMER] 1단계 헤더 스캔:     {_t1-_t0:.3f}s  "
@@ -5232,7 +5414,17 @@ class DicomViewer(QMainWindow):
             self._progress_hide()
             self.statusBar().showMessage(tr('status_no_dicom_readable'))
             QMessageBox.warning(self, tr('dlg_error_title'), tr('dlg_no_dicom'))
-            return
+            return False
+
+        # The files are readable: choose the tab they go into and show it.
+        # Until here the user kept looking at whatever was on screen.
+        session = self._tab_for_load(open_tab)
+        if session is None:
+            self._progress_hide()
+            return False
+        session.source, session.n_files = source, total
+        self._activate_session(session)
+        self._show_library(False)
 
         # ?? 2?④퀎: SeriesInstanceUID 湲곗? 洹몃９??????????????????
         _t0 = time.perf_counter()  # ??TIMER: 洹몃９???쒖옉
@@ -5301,9 +5493,350 @@ class DicomViewer(QMainWindow):
         _log(f"[TIMER] 전체 로딩:           {_t1-_t_start:.3f}s  "
               f"(총 {total}개 파일, {len(self._series_list)}개 시리즈)")
 
+        self._name_session(session)
         self._update_page_label()
         self._progress_hide()
         self.statusBar().showMessage(msg + tr('status_multi_hint'))
+        return True
+
+    # ── Library page ───────────────────────────────────────────
+    def toggle_library(self):
+        if self.library_page is not None:
+            self._show_library(self._stack.currentWidget() is not self.library_page)
+
+    def _show_library(self, on):
+        """Show the study list (on) or the current viewer tab."""
+        on = bool(on) and self.library_page is not None
+        was_on = (self.library_page is not None
+                  and self._stack.currentWidget() is self.library_page)
+        page = self.library_page if on else self._session.page
+        changed = self._stack.currentWidget() is not page
+        if changed:
+            self._stack.setCurrentWidget(page)
+        self._select_tab('library' if on else self._session)
+        if on != was_on:
+            # The viewer's single-key shortcuts (T, R, X, P, Space...) must not
+            # act on hidden panels, and those letters should reach the search box.
+            for a in self._viewer_actions():
+                a.setEnabled(not on)
+        if not changed:
+            return
+        if on:
+            self.library_page.focus_list()
+            self.statusBar().showMessage(tr('lib_status_hint'))
+        else:
+            if was_on:
+                self.statusBar().clearMessage()
+            panel = self.viewer_grid.active_panel
+            if panel is not None:
+                panel.setFocus()
+
+    # ── Viewer tabs ────────────────────────────────────────────
+    def _new_session(self):
+        session = _ViewerSession()
+        session.sidebar.series_double_clicked.connect(self._on_series_double_click)
+        self._stack.addWidget(session.page)
+        self._sessions.append(session)
+        with QSignalBlocker(self._tabs):
+            self._tabs.setTabData(self._tabs.addTab(tr('tab_viewer')), session)
+        self._update_tab_strip()
+        return session
+
+    def _update_tab_strip(self):
+        # Without the library there is nothing to switch between until a
+        # second study is open.
+        self._tab_strip.setVisible(self.library_page is not None or len(self._sessions) > 1)
+
+    def _tab_index(self, target):
+        """Index of the library tab ('library') or of a session's tab."""
+        for i in range(self._tabs.count()):
+            data = self._tabs.tabData(i)
+            if data is target or (isinstance(target, str) and data == target):
+                return i
+        return -1
+
+    def _select_tab(self, target):
+        i = self._tab_index(target)
+        if i >= 0 and i != self._tabs.currentIndex():
+            with QSignalBlocker(self._tabs):
+                self._tabs.setCurrentIndex(i)
+
+    def _refresh_tab(self, session):
+        """Title, tooltip and close button of a session's tab."""
+        i = self._tab_index(session)
+        if i < 0:
+            return
+        self._tabs.setTabText(i, session.title or tr('tab_viewer'))
+        self._tabs.setTabToolTip(i, session.tip)
+        side = QTabBar.ButtonPosition.RightSide
+        button = self._tabs.tabButton(i, side)
+        if session.source is None:             # the empty tab cannot be closed
+            if button is not None:
+                self._tabs.setTabButton(i, side, None)
+                button.deleteLater()
+        elif button is None:
+            button = QToolButton()
+            button.setObjectName('tabClose')
+            button.setText("✕")
+            button.setAutoRaise(True)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            button.clicked.connect(lambda _checked=False, s=session: self._close_session(s))
+            self._tabs.setTabButton(i, side, button)
+        if button is not None and session.source is not None:
+            button.setToolTip(tr('tab_close_tip'))
+
+    def _name_session(self, session):
+        """Tab title and tooltip from what was loaded into the session."""
+        firsts = [pairs[0][1] for _label, pairs in session.series_list if pairs]
+        if not firsts:
+            return
+        ds = firsts[0]
+        patients = {(_tag(d, 'PatientID', ''), _tag(d, 'PatientName', '')) for d in firsts}
+        pid = _tag(ds, 'PatientID', '')
+        name = _person_name(_tag(ds, 'PatientName', '')) or pid or 'Anonymous'
+        date = _fmt_date(_tag(ds, 'StudyDate', ''))
+        mods = '/'.join(sorted({_tag(d, 'Modality', '') for d in firsts} - {''}))
+        path = str(session.source) if os.path.exists(str(session.source)) else ''
+        if len(patients) > 1:
+            folder = os.path.basename(path.rstrip('/\\')) or name
+            session.title = tr('tab_patients').format(name=folder, n=len(patients))
+            head = session.title
+        else:
+            session.title = ' · '.join(x for x in (name, mods, date) if x)
+            head = '  '.join(x for x in (name, pid) if x)
+        n_images = sum(len(pairs) for _label, pairs in session.series_list)
+        session.tip = '\n'.join(x for x in (
+            head,
+            '  '.join(x for x in (date, mods, _tag(ds, 'StudyDescription', '')) if x),
+            f"{len(session.series_list)} series, {n_images} images",
+            path) if x)
+        self._refresh_tab(session)
+
+    def _session_by_source(self, source):
+        if not source:
+            return None
+        return next((s for s in self._sessions if s.source == source), None)
+
+    def _tab_for_load(self, reuse=None):
+        """The tab a load goes into: the one already showing that source, else
+        the empty tab, else a new one.  None = the tab limit was reached and
+        the user kept the open tabs."""
+        if reuse is not None:
+            return reuse
+        empty = next((s for s in self._sessions if s.source is None), None)
+        if empty is not None:
+            return empty
+        if not self._make_room_for_tab():
+            return None
+        session = self._new_session()
+        session.inherit_view(self._session)
+        return session
+
+    def _make_room_for_tab(self):
+        """Every open study keeps its headers and panels in memory, so the
+        number of tabs is limited.  At the limit, offer to close the tab that
+        was looked at longest ago."""
+        loaded = [s for s in self._sessions if s.source is not None]
+        if len(loaded) < _MAX_STUDY_TABS:
+            return True
+        oldest = min((s for s in loaded if s is not self._session),
+                     key=lambda s: s.last_used, default=None)
+        if oldest is None:
+            return False
+        answer = QMessageBox.question(
+            self, tr('tab_limit_title'),
+            tr('tab_limit_body').format(n=_MAX_STUDY_TABS, name=oldest.title))
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+        self._close_session(oldest, force=True)
+        return True
+
+    def _activate_session(self, session):
+        """Make a viewer tab the current one.  The page itself is switched by
+        _show_library(False)."""
+        session.last_used = time.monotonic()
+        old = self._session
+        if session is old:
+            return
+        self._session = session
+        if old is not None:
+            old.release_pixels()
+        self._sync_session_ui()
+
+    def _sync_session_ui(self):
+        """Window-level state that follows the current tab."""
+        self._update_page_label()
+        if self._annotation_tool != 'none':
+            cursor = Qt.CursorShape.CrossCursor
+        elif self._pan_mode:
+            cursor = Qt.CursorShape.OpenHandCursor
+        else:
+            cursor = Qt.CursorShape.ArrowCursor
+        for p in self.viewer_grid.panels:
+            p.setCursor(cursor)
+
+    def _on_tab_changed(self, index):
+        target = self._tabs.tabData(index)
+        if isinstance(target, _ViewerSession):
+            if self._loading and target is not self._session:
+                # A load is filling the current tab: stay on it.
+                on_library = (self.library_page is not None
+                              and self._stack.currentWidget() is self.library_page)
+                self._select_tab('library' if on_library else self._session)
+                return
+            self._activate_session(target)
+            self._show_library(False)
+        elif target == 'library':
+            self._show_library(True)
+
+    def _step_tab(self, step):
+        n = self._tabs.count()
+        if n > 1:
+            self._tabs.setCurrentIndex((self._tabs.currentIndex() + step) % n)
+
+    def _close_tab(self, index):
+        target = self._tabs.tabData(index)
+        if isinstance(target, _ViewerSession):
+            self._close_session(target)
+
+    def _close_current_tab(self):
+        if self._stack.currentWidget() is self._session.page:
+            self._close_session(self._session)
+
+    def _close_all_sessions(self):
+        for session in list(self._sessions):
+            self._close_session(session)
+
+    def _ask_close_tabs(self):
+        """C: a small popup under the current tab -- close this study (C again,
+        or Enter) or every open study (A).  It asks every time, even for a
+        single tab: a closed tab takes its annotations and measurements with
+        it, and C is one key away from X."""
+        session = self._session
+        if (self._loading or session.source is None
+                or self._stack.currentWidget() is not session.page):
+            return
+        n = sum(1 for s in self._sessions if s.source is not None)
+        menu = _KeyMenu(self)
+        menu.aboutToHide.connect(menu.deleteLater)
+        one = menu.add_item(tr('tab_close_one'), Qt.Key.Key_C,
+                            lambda: self._close_session(session))
+        every = menu.add_item(tr('tab_close_every').format(n=n), Qt.Key.Key_A,
+                              self._close_all_sessions)
+        every.setEnabled(n > 1)
+        menu.setActiveAction(one)                       # Enter closes this one
+        if self._tab_strip.isVisible():
+            at = self._tabs.mapToGlobal(self._tabs.tabRect(self._tab_index(session)).bottomLeft())
+        else:
+            at = session.page.mapToGlobal(QPoint(8, 8))
+        menu.popup(at)
+
+    def _close_session(self, session, force=False):
+        """Close a study tab.  Closing the last one leaves an empty viewer tab
+        (and goes back to the study list if there is one to go back to)."""
+        if session not in self._sessions or session.source is None:
+            return
+        if self._loading and not force:
+            return                             # a load is using the tabs
+        showing = self._stack.currentWidget() is session.page
+        if session is self._session:
+            i = self._sessions.index(session)
+            if len(self._sessions) == 1:
+                self._new_session()
+            after, before = self._sessions[i + 1:], self._sessions[:i]
+            self._session = after[0] if after else before[-1]    # the tab to the right, else left
+            self._session.last_used = time.monotonic()
+            self._sync_session_ui()
+        if showing:
+            self._show_library(self._session.source is None
+                               and self.library_page is not None
+                               and self.library_page.has_folders())
+        with QSignalBlocker(self._tabs):
+            self._tabs.removeTab(self._tab_index(session))
+        self._sessions.remove(session)
+        self._stack.removeWidget(session.page)
+        session.dispose()
+        on_library = (self.library_page is not None
+                      and self._stack.currentWidget() is self.library_page)
+        self._select_tab('library' if on_library else self._session)
+        self._update_tab_strip()
+
+    def _tab_menu(self, pos):
+        i = self._tabs.tabAt(pos)
+        target = self._tabs.tabData(i) if i >= 0 else None
+        if not isinstance(target, _ViewerSession) or target.source is None:
+            return
+        menu = QMenu(self)
+        a_close  = menu.addAction(tr('tab_close'))
+        a_others = menu.addAction(tr('tab_close_others'))
+        a_all    = menu.addAction(tr('tab_close_all'))
+        a_others.setEnabled(len(self._sessions) > 1)
+        chosen = menu.exec(self._tabs.mapToGlobal(pos))
+        if chosen is a_close:
+            self._close_session(target)
+        elif chosen is a_others:
+            for other in [x for x in self._sessions if x is not target]:
+                self._close_session(other)
+        elif chosen is a_all:
+            self._close_all_sessions()
+
+    def _viewer_actions(self):
+        acts = []
+
+        def walk(menu):
+            for a in menu.actions():
+                if a.menu() is not None:
+                    walk(a.menu())
+                elif not a.isSeparator():
+                    acts.append(a)
+
+        for m in self._viewer_menus:
+            walk(m)
+        acts += [a for a in self._all_tb_actions if not a.isSeparator()]
+        return [a for a in dict.fromkeys(acts) if a not in self._always_actions]
+
+    def _open_from_library(self, paths, cache_key, series_uid):
+        """A study chosen in the library: load its files, then bring the series
+        that was double-clicked (if any) to the active panel."""
+        if not self._load_candidates([Path(p) for p in paths], cache_key):
+            self._show_library(True)
+            return
+        if series_uid:
+            self._focus_series(series_uid)
+
+    def _focus_series(self, series_uid):
+        idx = next((i for i, (_label, pairs) in enumerate(self._series_list)
+                    if pairs and str(getattr(pairs[0][1], 'SeriesInstanceUID', ''))
+                    == series_uid), None)
+        if idx is None:
+            return
+        panels = self.viewer_grid.panels
+        if len(panels) > 1:
+            ps = self._page_size()
+            if idx // ps != self._series_page:
+                self._series_page = idx // ps
+                self._load_current_page()
+            if idx % ps < len(panels):
+                self.viewer_grid._activate(panels[idx % ps])
+        elif len(self._series_list) > 1:
+            self.viewer_grid.load_to_active(self._series_list[idx][1])
+        self.sidebar.lw.setCurrentRow(idx)
+
+    def start_library(self, show):
+        """After launch: start on the study list when folders are registered
+        (unless a path was given), and refresh the index in the background."""
+        page = self.library_page
+        if page is None:
+            return
+        if show and page.has_folders():
+            self._show_library(True)
+        if getattr(self, '_portable_skipped', False):
+            self.statusBar().showMessage(tr('lib_msg_portable_failed'), 20000)
+        QTimer.singleShot(1500, page.start)
+
+    def _shutdown_library(self):
+        if self.library_page is not None:
+            self.library_page.shutdown()
 
     @staticmethod
     def _auto_pick_layout(n_series):
@@ -5336,6 +5869,7 @@ class DicomViewer(QMainWindow):
         """
         grid = self.viewer_grid
         grid.set_layout(mode)
+        self._session.layout_chosen = True
 
         if not self._series_list:
             self._update_page_label()
@@ -5720,9 +6254,16 @@ class DicomViewer(QMainWindow):
             event.ignore()
 
     def dropEvent(self, event):
-        urls = event.mimeData().urls()
-        if urls:
-            self._load_path(urls[0].toLocalFile())
+        self._open_dropped([u.toLocalFile() for u in event.mimeData().urls()])
+
+    def _open_dropped(self, paths):
+        """Dropped items: several folders open as one tab each, anything else
+        opens the first item (as before there were tabs)."""
+        paths = [p for p in paths if p]
+        folders = [p for p in paths if os.path.isdir(p)]
+        for path in (folders[:_MAX_STUDY_TABS] if len(folders) > 1 else paths[:1]):
+            if not self._load_path(path):
+                break
 
 
 # ?????????????????????????????????????????????????????????????
@@ -5771,6 +6312,8 @@ def main():
     start_path = next((a for a in sys.argv[1:] if os.path.exists(a)), None)
     if start_path:
         QTimer.singleShot(0, lambda: win._load_path(start_path))
+    win.start_library(show=not start_path)
+    app.aboutToQuit.connect(win._shutdown_library)    # stop indexing before the workers go
     app.aboutToQuit.connect(_shutdown_pools)
     sys.exit(app.exec())
 

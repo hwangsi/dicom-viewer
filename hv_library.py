@@ -1,0 +1,1076 @@
+"""Local study library: a SQLite index of the DICOM studies in registered folders.
+
+Qt-free, so it can be tested without a display and its header reader can run
+in the viewer's worker processes.
+
+How it is put together
+  * A *root* is a folder the user registered.  Its files are indexed where
+    they are and never modified, moved or deleted.
+  * `file` has one row per file path (not per SOP instance), so the same study
+    may sit in several roots.  Files that turned out not to be DICOM are kept
+    too (series_uid NULL) so a rescan does not read them again.
+  * `study`, `series`, `file` and `study_root` are a cache: a rescan rebuilds
+    them.  What the user entered (status, star, memo, tags) is in `study_user`,
+    keyed by StudyInstanceUID, and survives a rebuild.
+  * A rescan only reads files whose size or modification time changed.
+
+One connection per thread.  The scanner thread does the bulk writes in short
+transactions; the GUI thread reads and writes the small user edits.
+"""
+
+import hashlib
+import os
+import shutil
+import sqlite3
+import tempfile
+import threading
+import time
+from collections import deque
+from datetime import datetime
+
+from hv_dicom import pydicom, _is_image_header, _NON_DICOM_EXTS, _NON_DICOM_NAMES, _tag
+
+SCHEMA_VERSION = 2      # 2: study_root.subdir
+# Versions whose file, series and study tables are laid out as they are now.
+# The index of such a file can be taken over on import (study_root is worked
+# out again here, so its missing subdir column in version 1 does not matter).
+_IMPORTABLE_VERSIONS = ('1', '2')
+
+# A library file with this name next to the program is used instead of the
+# per-user one, so the program, its library and (optionally) the DICOM folders
+# can travel together on a removable drive.
+PORTABLE_NAME = 'HwangViewer-library.db'
+
+STATUS_UNREAD = 0      # never opened
+STATUS_ACTIVE = 1      # opened, not finished
+STATUS_DONE   = 2
+
+_BATCH          = 32     # files per worker task: short, so a study the user opens is not kept waiting
+_POOL_MIN_FILES = 64     # fewer changed files than this are read in the scanning thread
+_FLUSH_EVERY    = 400    # rows per write transaction (keeps the write lock short)
+_NOTIFY_EVERY   = 2000   # files between "the list changed" notifications during a long scan
+
+_INDEX_TABLES = ('file', 'series', 'study', 'study_root')
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS root(
+    id        INTEGER PRIMARY KEY,
+    kind      TEXT    NOT NULL DEFAULT 'folder',
+    path      TEXT    NOT NULL UNIQUE,
+    name      TEXT    NOT NULL,
+    ctype     TEXT,
+    added_at  REAL,
+    last_scan REAL,
+    n_files   INTEGER NOT NULL DEFAULT 0,
+    rel       TEXT);
+CREATE TABLE IF NOT EXISTS study_user(
+    study_uid TEXT PRIMARY KEY,
+    status    INTEGER NOT NULL DEFAULT 0,
+    flagged   INTEGER NOT NULL DEFAULT 0,
+    comment   TEXT    NOT NULL DEFAULT '',
+    tags      TEXT    NOT NULL DEFAULT '',
+    opened_at REAL);
+CREATE TABLE IF NOT EXISTS study(
+    study_uid    TEXT PRIMARY KEY,
+    patient_name TEXT, patient_id TEXT, birth_date TEXT, sex TEXT, age TEXT,
+    study_date   TEXT, study_time TEXT, description TEXT, accession TEXT,
+    institution  TEXT, referring TEXT, added_at REAL);
+CREATE TABLE IF NOT EXISTS series(
+    series_uid  TEXT PRIMARY KEY,
+    study_uid   TEXT NOT NULL,
+    number      INTEGER, description TEXT, modality TEXT, body_part TEXT);
+CREATE INDEX IF NOT EXISTS series_study ON series(study_uid);
+CREATE TABLE IF NOT EXISTS file(
+    id              INTEGER PRIMARY KEY,
+    root_id         INTEGER NOT NULL,
+    relpath         TEXT    NOT NULL,
+    size            INTEGER,
+    mtime_ns        INTEGER,
+    sop_uid         TEXT,
+    series_uid      TEXT,
+    instance_number INTEGER,
+    UNIQUE(root_id, relpath));
+CREATE INDEX IF NOT EXISTS file_series ON file(series_uid, root_id);
+CREATE TABLE IF NOT EXISTS study_root(
+    study_uid TEXT    NOT NULL,
+    root_id   INTEGER NOT NULL,
+    n_files   INTEGER NOT NULL,
+    subdir    TEXT    NOT NULL DEFAULT '',
+    PRIMARY KEY(study_uid, root_id));
+"""
+
+_UPSERT_STUDY = """
+INSERT INTO study(study_uid, patient_name, patient_id, birth_date, sex, age, study_date,
+                  study_time, description, accession, institution, referring, added_at)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(study_uid) DO UPDATE SET
+    patient_name=excluded.patient_name, patient_id=excluded.patient_id,
+    birth_date=excluded.birth_date, sex=excluded.sex, age=excluded.age,
+    study_date=excluded.study_date, study_time=excluded.study_time,
+    description=excluded.description, accession=excluded.accession,
+    institution=excluded.institution, referring=excluded.referring
+"""
+_UPSERT_SERIES = """
+INSERT INTO series(series_uid, study_uid, number, description, modality, body_part)
+VALUES(?, ?, ?, ?, ?, ?)
+ON CONFLICT(series_uid) DO UPDATE SET
+    study_uid=excluded.study_uid, number=excluded.number,
+    description=excluded.description, modality=excluded.modality,
+    body_part=excluded.body_part
+"""
+_UPSERT_FILE = """
+INSERT INTO file(root_id, relpath, size, mtime_ns, sop_uid, series_uid, instance_number)
+VALUES(?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(root_id, relpath) DO UPDATE SET
+    size=excluded.size, mtime_ns=excluded.mtime_ns, sop_uid=excluded.sop_uid,
+    series_uid=excluded.series_uid, instance_number=excluded.instance_number
+"""
+
+
+# ─────────────────────────────────────────────────────────────
+#  Header reading (top-level: runs in the viewer's worker processes)
+# ─────────────────────────────────────────────────────────────
+_INDEX_TAGS = [
+    'SOPClassUID', 'SOPInstanceUID', 'StudyInstanceUID', 'SeriesInstanceUID',
+    'PatientName', 'PatientID', 'PatientBirthDate', 'PatientSex', 'PatientAge',
+    'StudyDate', 'StudyTime', 'StudyDescription', 'AccessionNumber',
+    'InstitutionName', 'ReferringPhysicianName',
+    'Modality', 'SeriesNumber', 'SeriesDescription', 'BodyPartExamined',
+    'InstanceNumber', 'Rows', 'Columns',
+]
+
+
+def _digits(text, n):
+    d = ''.join(c for c in str(text) if c.isdigit())
+    return d[:n] if len(d) >= n else ''
+
+
+def _int(text):
+    try:
+        return int(float(str(text).strip()))
+    except Exception:
+        return None
+
+
+def _person_name(text):
+    """'HONG^GIL DONG^^^' -> 'HONG GIL DONG'.  Of several '='-separated
+    representations the Hangul one is used if there is one."""
+    groups = [g for g in str(text or '').split('=') if g.strip('^ ')]
+    if not groups:
+        return ''
+    pick = next((g for g in groups if any('\uac00' <= c <= '\ud7a3' for c in g)), groups[0])
+    return ' '.join(p.strip() for p in pick.split('^') if p.strip())
+
+
+def _age_text(age, birth, study_date):
+    """'058Y' -> '58', '006M' -> '6M'; from the two dates when the tag is empty."""
+    a = str(age or '').strip().upper()
+    if len(a) >= 2 and a[:-1].isdigit() and a[-1] in 'YMWD':
+        n = int(a[:-1])
+        return str(n) if a[-1] == 'Y' else f"{n}{a[-1]}"
+    if a.isdigit():
+        return str(int(a))
+    try:
+        b = datetime.strptime(birth, '%Y%m%d')
+        s = datetime.strptime(study_date, '%Y%m%d')
+        years = s.year - b.year - ((s.month, s.day) < (b.month, b.day))
+        return str(years) if 0 <= years < 130 else ''
+    except Exception:
+        return ''
+
+
+def read_index_record(path_str):
+    """The handful of tags the study list needs from one file, or None if it
+    is not a DICOM image."""
+    try:
+        ds = pydicom.dcmread(path_str, stop_before_pixels=True, force=True,
+                             specific_tags=_INDEX_TAGS)
+        if not _is_image_header(ds):
+            return None
+        folder = os.path.dirname(path_str)
+        patient_id = _tag(ds, 'PatientID')
+        study_uid = _tag(ds, 'StudyInstanceUID')
+        series_uid = _tag(ds, 'SeriesInstanceUID')
+        if not study_uid:       # files without UIDs: one study/series per folder
+            study_uid = 'x-study-' + hashlib.sha1(
+                f"{folder}|{patient_id}".encode('utf-8', 'replace')).hexdigest()[:24]
+        if not series_uid:
+            series_uid = 'x-series-' + hashlib.sha1(
+                folder.encode('utf-8', 'replace')).hexdigest()[:24]
+        birth = _digits(_tag(ds, 'PatientBirthDate'), 8)
+        study_date = _digits(_tag(ds, 'StudyDate'), 8)
+        return {
+            'study_uid':       study_uid,
+            'series_uid':      series_uid,
+            'sop_uid':         _tag(ds, 'SOPInstanceUID') or None,
+            'patient_name':    _person_name(_tag(ds, 'PatientName')),
+            'patient_id':      patient_id,
+            'birth_date':      birth,
+            'sex':             _tag(ds, 'PatientSex').upper()[:1],
+            'age':             _age_text(_tag(ds, 'PatientAge'), birth, study_date),
+            'study_date':      study_date,
+            'study_time':      _digits(_tag(ds, 'StudyTime'), 6),
+            'description':     _tag(ds, 'StudyDescription'),
+            'accession':       _tag(ds, 'AccessionNumber'),
+            'institution':     _tag(ds, 'InstitutionName'),
+            'referring':       _person_name(_tag(ds, 'ReferringPhysicianName')),
+            'modality':        _tag(ds, 'Modality').upper(),
+            'series_number':   _int(_tag(ds, 'SeriesNumber')),
+            'series_desc':     _tag(ds, 'SeriesDescription'),
+            'body_part':       _tag(ds, 'BodyPartExamined'),
+            'instance_number': _int(_tag(ds, 'InstanceNumber')),
+        }
+    except Exception:
+        return None
+
+
+def read_index_records(path_strs):
+    """One worker task: records in the same order as the paths (None = not DICOM)."""
+    return [read_index_record(s) for s in path_strs]
+
+
+# ─────────────────────────────────────────────────────────────
+#  Folder walk and batched reading
+# ─────────────────────────────────────────────────────────────
+def _walk_candidates(root, is_cancelled):
+    """{relpath: (size, mtime_ns)} of the files under root worth a header read.
+
+    Same rules as opening a folder in the viewer (skip dot files and the
+    obvious non-DICOM extensions), except that '*.dcm wins' is decided per
+    directory: a registered folder holds many studies and some of them may use
+    extension-less file names.  size and mtime come from the directory listing,
+    so an unchanged tree costs no per-file system call on Windows."""
+    out = {}
+    stack = [(root, '')]
+    while stack:
+        if is_cancelled():
+            break
+        folder, rel = stack.pop()
+        dcm, other = [], []
+        try:
+            with os.scandir(folder) as it:
+                for e in it:
+                    name = e.name
+                    if name.startswith('.'):
+                        continue
+                    sub = f"{rel}/{name}" if rel else name
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append((e.path, sub))
+                            continue
+                        if not e.is_file():
+                            continue
+                        st = e.stat()
+                    except OSError:
+                        continue
+                    ext = os.path.splitext(name)[1].lower()
+                    if ext == '.dcm':
+                        dcm.append((sub, st))
+                    elif ext not in _NON_DICOM_EXTS and name.lower() not in _NON_DICOM_NAMES:
+                        other.append((sub, st))
+        except OSError:
+            continue
+        for sub, st in (dcm or other):
+            out[sub] = (st.st_size, st.st_mtime_ns)
+    return out
+
+
+def _abs(root, rel):
+    return os.path.join(root, *rel.split('/'))
+
+
+def _read_in_batches(paths, get_executor, discard_executor, is_cancelled, on_error=None):
+    """Yield (offset, records) for consecutive slices of paths, in order.
+
+    With an executor only a few batches are in flight at a time, so whatever
+    else the viewer submits (opening a study) gets a worker within one batch.
+    If the executor fails or is shut down, on_error(exception) is called and
+    the rest is read in this thread."""
+    chunks = [(i, paths[i:i + _BATCH]) for i in range(0, len(paths), _BATCH)]
+    resume = 0
+    if get_executor is not None and len(paths) >= _POOL_MIN_FILES:
+        pending = deque()      # (chunk index, future), oldest first
+        nxt = 0
+        ex = None
+        try:
+            while nxt < len(chunks) or pending:
+                if is_cancelled():
+                    for _k, fut in pending:
+                        fut.cancel()
+                    return
+                ex = get_executor()
+                window = max(2, getattr(ex, '_max_workers', 4))
+                while nxt < len(chunks) and len(pending) < window:
+                    pending.append((nxt, ex.submit(read_index_records, chunks[nxt][1])))
+                    nxt += 1
+                k, fut = pending[0]
+                recs = fut.result()
+                pending.popleft()
+                yield chunks[k][0], recs
+            return
+        except Exception as exc:
+            if on_error is not None:
+                on_error(exc)
+            if discard_executor is not None and ex is not None:
+                try:
+                    discard_executor(ex)
+                except Exception:
+                    pass
+            resume = pending[0][0] if pending else nxt
+    for off, part in chunks[resume:]:
+        if is_cancelled():
+            return
+        yield off, read_index_records(part)
+
+
+# ─────────────────────────────────────────────────────────────
+#  Paths
+# ─────────────────────────────────────────────────────────────
+def _common_dir(lo, hi):
+    """The folder that holds every path sorting between lo and hi ('' = the
+    top).  The first and the last path of a sorted set share exactly the prefix
+    that all of them share, so two paths are enough."""
+    n = 0
+    for a, b in zip(lo, hi):
+        if a != b:
+            break
+        n += 1
+    cut = lo.rfind('/', 0, n)
+    return lo[:cut] if cut > 0 else ''
+
+
+def _norm_path(path):
+    return os.path.normpath(os.path.abspath(os.path.expanduser(str(path))))
+
+
+def _is_inside(child, parent):
+    c, p = os.path.normcase(child), os.path.normcase(parent)
+    return c != p and c.startswith(p.rstrip('\\/') + os.sep)
+
+
+def _rel_to(path, home):
+    """`path` relative to the folder `home`, with '/' separators; '' when it
+    is on another drive (no relative path exists)."""
+    drive = os.path.splitdrive(os.path.normcase(path))[0]
+    if drive != os.path.splitdrive(os.path.normcase(home))[0]:
+        return ''
+    try:
+        return os.path.relpath(path, home).replace(os.sep, '/')
+    except ValueError:
+        return ''
+
+
+def _from_rel(home, rel):
+    return os.path.normpath(os.path.join(home, rel.replace('/', os.sep)))
+
+
+def _holds(folder, samples):
+    """Whether `folder` holds the indexed files in `samples` (relpath, size):
+    most of them must be there with the size the index remembers."""
+    hits = 0
+    for rel, size in samples:
+        try:
+            hits += os.path.getsize(_abs(folder, rel)) == size
+        except OSError:
+            pass
+    return bool(samples) and hits * 2 > len(samples)
+
+
+def _moved_with(home, rel, path, samples):
+    """Where a folder registered as `path` is now, given that it was at `rel`
+    from the library file and the library file is now in `home`.
+
+    The new place is only believed when it holds files the index knows
+    (`samples`), because a folder with the right name proves nothing: for
+    rel '.' or '..' one always exists.  A folder that was never indexed is
+    followed only by name, and only below the library file's folder.
+    A folder beside or above the library file (rel starts with '..') keeps its
+    old place while that still exists."""
+    if not rel:
+        return path
+    cand = _from_rel(home, rel)
+    if os.path.normcase(cand) == os.path.normcase(path) or not os.path.isdir(cand):
+        return path
+    outside = rel == '.' or rel.startswith('..')
+    if outside and os.path.isdir(path):
+        return path
+    if samples:
+        return cand if _holds(cand, samples) else path
+    return path if outside else cand
+
+
+def _overlaps(path, others):
+    """Whether `path` is one of `others`, inside one, or around one."""
+    p = os.path.normcase(path)
+    return any(p == os.path.normcase(o) or _is_inside(path, o) or _is_inside(o, path)
+               for o in others)
+
+
+_SAMPLES_SQL = ("SELECT relpath, size FROM file WHERE root_id=? AND series_uid IS NOT NULL "
+                "ORDER BY id LIMIT 8")
+
+
+# ─────────────────────────────────────────────────────────────
+#  Library
+# ─────────────────────────────────────────────────────────────
+class Library:
+    def __init__(self, db_path, set_aside=True):
+        """set_aside=False: a file that is not a usable index raises instead
+        of being moved out of the way and replaced by an empty one."""
+        self.db_path = str(db_path)
+        self._local = threading.local()
+        self._online = {}                 # root id -> bool, as last seen
+        self._home = os.path.dirname(_norm_path(self.db_path))
+        folder = os.path.dirname(self.db_path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        try:
+            self._init_schema()
+        except sqlite3.OperationalError:
+            # Locked, read-only, no access: the file itself may be fine.
+            self.close()
+            raise
+        except sqlite3.DatabaseError:
+            # Unreadable file: keep it aside and start a new index.  The DICOM
+            # files are untouched, so a rescan brings the list back.
+            self.close()
+            if not set_aside:
+                raise
+            self._set_aside()
+            self._init_schema()
+        try:
+            self._follow_moved_roots()
+        except (sqlite3.Error, OSError):
+            pass
+
+    # ── connection ────────────────────────────────────────────
+    def _conn(self):
+        c = getattr(self._local, 'conn', None)
+        if c is None:
+            c = sqlite3.connect(self.db_path, timeout=15.0)
+            try:
+                c.execute("PRAGMA journal_mode=WAL")
+                c.execute("PRAGMA synchronous=NORMAL")
+            except sqlite3.Error:
+                c.close()      # or the file stays locked on Windows
+                raise
+            self._local.conn = c
+        return c
+
+    def close(self):
+        """Close the calling thread's connection."""
+        c = getattr(self._local, 'conn', None)
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
+            self._local.conn = None
+
+    def _set_aside(self):
+        stamp = time.strftime('%Y%m%d-%H%M%S')
+        for suffix in ('', '-wal', '-shm'):
+            src = self.db_path + suffix
+            if os.path.exists(src):
+                try:
+                    os.replace(src, f"{self.db_path}.damaged-{stamp}{suffix}")
+                except OSError:
+                    pass
+
+    def _init_schema(self):
+        conn = self._conn()
+        with conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)")
+            row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+            old = None if row is None else str(row[0])
+            if old is not None and old != str(SCHEMA_VERSION) and not (
+                    old == '1' and self._upgrade_from_1(conn)):
+                # The index tables are a cache: drop them and let a rescan
+                # refill them.  root and study_user are kept.
+                for t in _INDEX_TABLES:
+                    conn.execute(f"DROP TABLE IF EXISTS {t}")
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE name='root'").fetchone():
+                    conn.execute("UPDATE root SET last_scan=NULL, n_files=0")
+            conn.executescript(_SCHEMA)
+            if 'rel' not in {r[1] for r in conn.execute("PRAGMA table_info(root)")}:
+                conn.execute("ALTER TABLE root ADD COLUMN rel TEXT")     # index made before v4.3
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
+                         (str(SCHEMA_VERSION),))
+
+    def _upgrade_from_1(self, conn):
+        """Version 1 had no study_root.subdir.  It follows from the file rows,
+        so no file has to be read again.  False = could not, start over."""
+        try:
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(study_root)")]
+            if not cols:
+                return False
+            if 'subdir' not in cols:
+                conn.execute("ALTER TABLE study_root ADD COLUMN subdir TEXT NOT NULL DEFAULT ''")
+            for (rid,) in conn.execute("SELECT id FROM root").fetchall():
+                self._summarise_root(conn, rid)
+            return True
+        except sqlite3.Error:
+            return False
+
+    def _follow_moved_roots(self):
+        """Each folder is stored with its path relative to the library file
+        (root.rel).  When the file has been moved together with its folders
+        (a USB stick with another drive letter, a copied directory), point the
+        folders at where they are now.  Nothing is read from disk unless a
+        stored path and its relative path disagree."""
+        conn = self._conn()
+        rows = conn.execute("SELECT id, path, rel FROM root").fetchall()
+        now = {rid: path for rid, path, _rel in rows}
+        updates = []
+        for rid, path, rel in rows:
+            if rel is None:                       # not recorded yet
+                updates.append((path, _rel_to(path, self._home), rid))
+                continue
+            if not rel or os.path.normcase(_from_rel(self._home, rel)) == os.path.normcase(path):
+                continue
+            new = _moved_with(self._home, rel, path,
+                              conn.execute(_SAMPLES_SQL, (rid,)).fetchall())
+            if new == path or _overlaps(new, [p for r, p in now.items() if r != rid]):
+                continue        # not moved (or not here yet): the hint stays for next time
+            now[rid] = new
+            updates.append((new, rel, rid))
+        if updates:
+            with conn:
+                conn.executemany("UPDATE root SET path=?, rel=? WHERE id=?", updates)
+
+    # ── roots ─────────────────────────────────────────────────
+    def roots(self):
+        conn = self._conn()
+        n_studies = dict(conn.execute(
+            "SELECT root_id, COUNT(*) FROM study_root GROUP BY root_id"))
+        out = []
+        for rid, kind, path, name, ctype, last_scan, n_files in conn.execute(
+                "SELECT id, kind, path, name, ctype, last_scan, n_files FROM root "
+                "ORDER BY name COLLATE NOCASE, id"):
+            out.append({'id': rid, 'kind': kind, 'path': path, 'name': name,
+                        'ctype': ctype, 'last_scan': last_scan, 'n_files': n_files,
+                        'n_studies': n_studies.get(rid, 0),
+                        'online': self._online.get(rid, True)})
+        return out
+
+    def add_root(self, path, kind='folder', name=None, ctype=None):
+        """Register a folder -> (root id, outcome, detail).
+
+        outcome: 'added'; 'exists' (already registered); 'inside' (it lies
+        within a registered folder, whose name is the detail; nothing added);
+        'merged' (registered folders inside it were folded into it, detail =
+        how many).  Folders never overlap, so no file is indexed twice."""
+        path = _norm_path(path)
+        conn = self._conn()
+        inner = []
+        for rid, rpath, rname in conn.execute("SELECT id, path, name FROM root").fetchall():
+            if os.path.normcase(rpath) == os.path.normcase(path):
+                return rid, 'exists', rname
+            if _is_inside(path, rpath):
+                return rid, 'inside', rname
+            if _is_inside(rpath, path):
+                inner.append((rid, rpath))
+        if not name:
+            name = os.path.basename(path) or path
+        with conn:
+            new_id = conn.execute(
+                "INSERT INTO root(kind, path, name, ctype, added_at, rel) "
+                "VALUES(?, ?, ?, ?, ?, ?)",
+                (kind, path, name, ctype, time.time(), _rel_to(path, self._home))).lastrowid
+            for rid, rpath in inner:
+                prefix = os.path.relpath(rpath, path).replace(os.sep, '/')
+                conn.execute("UPDATE OR REPLACE file SET root_id=?, relpath=? || '/' || relpath "
+                             "WHERE root_id=?", (new_id, prefix, rid))
+                conn.execute("DELETE FROM study_root WHERE root_id=?", (rid,))
+                conn.execute("DELETE FROM root WHERE id=?", (rid,))
+                self._online.pop(rid, None)
+            if inner:
+                self._summarise_root(conn, new_id)
+        return new_id, ('merged' if inner else 'added'), len(inner)
+
+    def rename_root(self, root_id, name):
+        name = str(name).strip()
+        if name:
+            conn = self._conn()
+            with conn:
+                conn.execute("UPDATE root SET name=? WHERE id=?", (name, root_id))
+
+    def remove_root(self, root_id):
+        """Forget a folder.  Only index rows are deleted, never files."""
+        conn = self._conn()
+        with conn:
+            conn.execute("DELETE FROM file WHERE root_id=?", (root_id,))
+            conn.execute("DELETE FROM study_root WHERE root_id=?", (root_id,))
+            conn.execute("DELETE FROM root WHERE id=?", (root_id,))
+            self._prune(conn)
+        self._online.pop(root_id, None)
+
+    def refresh_online(self):
+        """Check which folders are reachable.  Can block on a dead network
+        drive, so call it from a background thread."""
+        rows = self._conn().execute("SELECT id, path FROM root").fetchall()
+        for rid, path in rows:
+            self._online[rid] = os.path.isdir(path)
+
+    def root_online(self, root_id):
+        return self._online.get(root_id, True)
+
+    def check_root(self, root_id):
+        """Look at one folder now -> whether it is reachable."""
+        path = self.root_path(root_id)
+        online = bool(path) and os.path.isdir(path)
+        self._online[root_id] = online
+        return online
+
+    # ── scanning ──────────────────────────────────────────────
+    def scan_root(self, root_id, progress=None, cancel=None,
+                  get_executor=None, discard_executor=None):
+        """Bring one folder's index up to date.
+
+        progress(done, total, committed) is called from this thread: total is
+        0 while the folder is being listed; committed says the visible study
+        list changed.  Returns a dict of counts."""
+        t0 = time.monotonic()
+        res = {'root_id': root_id, 'missing': False, 'offline': False, 'cancelled': False,
+               'files': 0, 'read': 0, 'added': 0, 'removed': 0, 'seconds': 0.0,
+               'pool_error': None}
+        conn = self._conn()
+        row = conn.execute("SELECT path FROM root WHERE id=?", (root_id,)).fetchone()
+        if row is None:
+            res['missing'] = True
+            return res
+        root_path = row[0]
+        online = os.path.isdir(root_path)
+        self._online[root_id] = online
+        if not online:
+            # Unplugged drive: keep the rows, the list shows them as offline.
+            res['offline'] = True
+            return res
+
+        is_cancelled = cancel.is_set if cancel is not None else (lambda: False)
+        if progress:
+            progress(0, 0, False)
+        found = _walk_candidates(root_path, is_cancelled)
+        if is_cancelled():
+            res['cancelled'] = True
+            return res
+
+        known = {rel: (fid, size, mt) for fid, rel, size, mt in conn.execute(
+            "SELECT id, relpath, size, mtime_ns FROM file WHERE root_id=?", (root_id,))}
+        gone = [known[rel][0] for rel in known if rel not in found]
+        todo = sorted(rel for rel, sig in found.items()
+                      if rel not in known or known[rel][1:] != sig)
+        res['files'], res['removed'] = len(found), len(gone)
+
+        if gone:
+            with conn:
+                conn.executemany("DELETE FROM file WHERE id=?", [(i,) for i in gone])
+
+        total = len(todo)
+        done = since_notify = 0
+        now = time.time()
+        seen_studies, seen_series = set(), set()
+        studies, series, files = [], [], []
+
+        def flush():
+            with conn:
+                conn.executemany(_UPSERT_STUDY, studies)
+                conn.executemany(_UPSERT_SERIES, series)
+                conn.executemany(_UPSERT_FILE, files)
+            del studies[:], series[:], files[:]
+
+        def pool_failed(exc):
+            res['pool_error'] = repr(exc)
+
+        paths = [_abs(root_path, rel) for rel in todo]
+        for offset, recs in _read_in_batches(paths, get_executor, discard_executor,
+                                             is_cancelled, pool_failed):
+            for k, r in enumerate(recs):
+                rel = todo[offset + k]
+                size, mt = found[rel]
+                if r is None:
+                    files.append((root_id, rel, size, mt, None, None, None))
+                    continue
+                if r['study_uid'] not in seen_studies:
+                    seen_studies.add(r['study_uid'])
+                    studies.append((r['study_uid'], r['patient_name'], r['patient_id'],
+                                    r['birth_date'], r['sex'], r['age'], r['study_date'],
+                                    r['study_time'], r['description'], r['accession'],
+                                    r['institution'], r['referring'], now))
+                if r['series_uid'] not in seen_series:
+                    seen_series.add(r['series_uid'])
+                    series.append((r['series_uid'], r['study_uid'], r['series_number'],
+                                   r['series_desc'], r['modality'], r['body_part']))
+                files.append((root_id, rel, size, mt, r['sop_uid'], r['series_uid'],
+                              r['instance_number']))
+                res['added'] += 1
+            done += len(recs)
+            since_notify += len(recs)
+            committed = False
+            if len(files) >= _FLUSH_EVERY:
+                flush()
+                if since_notify >= _NOTIFY_EVERY:
+                    with conn:
+                        self._summarise_root(conn, root_id)
+                    since_notify, committed = 0, True
+            if progress:
+                progress(done, total, committed)
+
+        res['read'] = done
+        res['cancelled'] = is_cancelled()
+        flush()
+        with conn:
+            self._summarise_root(conn, root_id)
+            self._prune(conn)
+            if not res['cancelled']:
+                conn.execute("UPDATE root SET last_scan=? WHERE id=?", (time.time(), root_id))
+        res['seconds'] = time.monotonic() - t0
+        return res
+
+    @staticmethod
+    def _summarise_root(conn, root_id):
+        """Recount which studies this folder holds, and where in it."""
+        rows = conn.execute(
+            "SELECT se.study_uid, COUNT(*), MIN(f.relpath), MAX(f.relpath) FROM file f "
+            "JOIN series se ON se.series_uid = f.series_uid "
+            "WHERE f.root_id=? GROUP BY se.study_uid", (root_id,)).fetchall()
+        conn.execute("DELETE FROM study_root WHERE root_id=?", (root_id,))
+        conn.executemany(
+            "INSERT INTO study_root(study_uid, root_id, n_files, subdir) VALUES(?, ?, ?, ?)",
+            [(uid, root_id, n, _common_dir(lo, hi)) for uid, n, lo, hi in rows])
+        conn.execute(
+            "UPDATE root SET n_files=(SELECT COUNT(*) FROM file WHERE root_id=? "
+            "AND series_uid IS NOT NULL) WHERE id=?", (root_id, root_id))
+
+    @staticmethod
+    def _prune(conn):
+        """Drop series and studies that no longer have a file anywhere."""
+        conn.execute("DELETE FROM series WHERE series_uid NOT IN "
+                     "(SELECT DISTINCT series_uid FROM file WHERE series_uid IS NOT NULL)")
+        conn.execute("DELETE FROM study WHERE study_uid NOT IN "
+                     "(SELECT DISTINCT study_uid FROM series)")
+        conn.execute("DELETE FROM study_root WHERE study_uid NOT IN "
+                     "(SELECT study_uid FROM study)")
+
+    # ── queries ───────────────────────────────────────────────
+    def studies(self):
+        """Every study that has files in at least one folder, as dicts.
+
+        locations is [(root id, file count)]; subdirs maps a root id to the
+        folder below that root which holds the study's files ('' = the root
+        itself, '/'-separated)."""
+        conn = self._conn()
+        locations, subdirs = {}, {}
+        for uid, rid, n, sub in conn.execute(
+                "SELECT study_uid, root_id, n_files, subdir FROM study_root"):
+            locations.setdefault(uid, []).append((rid, n))
+            subdirs.setdefault(uid, {})[rid] = sub or ''
+        out = []
+        for (uid, name, pid, birth, sex, age, date, tm, desc, acc, inst, added,
+             status, flagged, comment, tags, opened, n_series, mods) in conn.execute(
+                "SELECT st.study_uid, st.patient_name, st.patient_id, st.birth_date, st.sex, "
+                "       st.age, st.study_date, st.study_time, st.description, st.accession, "
+                "       st.institution, st.added_at, "
+                "       COALESCE(u.status, 0), COALESCE(u.flagged, 0), COALESCE(u.comment, ''), "
+                "       COALESCE(u.tags, ''), u.opened_at, a.n_series, a.mods "
+                "FROM study st "
+                "LEFT JOIN study_user u ON u.study_uid = st.study_uid "
+                "LEFT JOIN (SELECT study_uid, COUNT(*) AS n_series, "
+                "                  GROUP_CONCAT(DISTINCT modality) AS mods "
+                "           FROM series GROUP BY study_uid) a ON a.study_uid = st.study_uid"):
+            locs = locations.get(uid)
+            if not locs:
+                continue
+            out.append({
+                'study_uid': uid, 'patient_name': name or '', 'patient_id': pid or '',
+                'birth_date': birth or '', 'sex': sex or '', 'age': age or '',
+                'study_date': date or '', 'study_time': tm or '',
+                'description': desc or '', 'accession': acc or '',
+                'institution': inst or '', 'added_at': added,
+                'status': status, 'flagged': bool(flagged), 'comment': comment,
+                'tags': tags, 'opened_at': opened,
+                'n_series': n_series or 0,
+                'modalities': sorted(m for m in (mods or '').split(',') if m),
+                'locations': locs,
+                'subdirs': subdirs.get(uid, {}),
+                'n_images': max(n for _rid, n in locs),
+            })
+        return out
+
+    def pick_root(self, locations, prefer=None):
+        """The folder to open a study from: the preferred one if the study is
+        there and reachable, otherwise the reachable one with the most files.
+        None when every location is offline."""
+        online = [(rid, n) for rid, n in locations if self.root_online(rid)]
+        if not online:
+            return None
+        if prefer is not None and any(rid == prefer for rid, _n in online):
+            return prefer
+        return max(online, key=lambda x: x[1])[0]
+
+    def root_path(self, root_id):
+        row = self._conn().execute("SELECT path FROM root WHERE id=?", (root_id,)).fetchone()
+        return row[0] if row else None
+
+    def series_of(self, study_uid, root_id):
+        """Series of a study as stored in one folder, in series-number order:
+        dicts with series_uid, number, description, modality, n_images and
+        mid_path (the middle file, for a thumbnail)."""
+        root = self.root_path(root_id)
+        if root is None:
+            return []
+        out, cur = [], None
+        for suid, num, desc, mod, rel in self._conn().execute(
+                "SELECT se.series_uid, se.number, se.description, se.modality, f.relpath "
+                "FROM series se JOIN file f ON f.series_uid = se.series_uid "
+                "WHERE se.study_uid=? AND f.root_id=? "
+                "ORDER BY se.number IS NULL, se.number, se.series_uid, "
+                "         f.instance_number IS NULL, f.instance_number, f.relpath",
+                (study_uid, root_id)):
+            if cur is None or cur['series_uid'] != suid:
+                cur = {'series_uid': suid, 'number': num, 'description': desc or '',
+                       'modality': mod or '', '_rels': []}
+                out.append(cur)
+            cur['_rels'].append(rel)
+        for s in out:
+            rels = s.pop('_rels')
+            s['n_images'] = len(rels)
+            s['mid_path'] = _abs(root, rels[len(rels) // 2])
+        return out
+
+    def study_files(self, study_uid, root_id):
+        """Absolute paths of a study's files in one folder, sorted, with a
+        second copy of the same SOP instance left out."""
+        root = self.root_path(root_id)
+        if root is None:
+            return []
+        seen, out = set(), []
+        for rel, sop in self._conn().execute(
+                "SELECT f.relpath, f.sop_uid FROM file f "
+                "JOIN series se ON se.series_uid = f.series_uid "
+                "WHERE se.study_uid=? AND f.root_id=? ORDER BY f.relpath",
+                (study_uid, root_id)):
+            if sop:
+                if sop in seen:
+                    continue
+                seen.add(sop)
+            out.append(_abs(root, rel))
+        return out
+
+    # ── what the user entered ─────────────────────────────────
+    def _set_user(self, study_uids, column, value):
+        if column not in ('status', 'flagged', 'comment', 'tags'):
+            raise ValueError(column)
+        conn = self._conn()
+        with conn:
+            conn.executemany(
+                f"INSERT INTO study_user(study_uid, {column}) VALUES(?, ?) "
+                f"ON CONFLICT(study_uid) DO UPDATE SET {column}=excluded.{column}",
+                [(u, value) for u in study_uids])
+
+    def set_status(self, study_uids, status):
+        self._set_user(study_uids, 'status', int(status))
+
+    def set_flagged(self, study_uids, flagged):
+        self._set_user(study_uids, 'flagged', 1 if flagged else 0)
+
+    def set_comment(self, study_uid, text):
+        self._set_user([study_uid], 'comment', str(text))
+
+    def set_tags(self, study_uid, text):
+        """Store comma-separated tags, tidied (trimmed, no repeats); returns
+        the stored text."""
+        tags = [t.strip() for t in str(text).replace(';', ',').split(',')]
+        stored = ', '.join(dict.fromkeys(t for t in tags if t))
+        self._set_user([study_uid], 'tags', stored)
+        return stored
+
+    def mark_opened(self, study_uid):
+        """Record the open time; an unread study becomes 'in progress'."""
+        conn = self._conn()
+        with conn:
+            conn.execute(
+                "INSERT INTO study_user(study_uid, status, opened_at) VALUES(?, ?, ?) "
+                "ON CONFLICT(study_uid) DO UPDATE SET opened_at=excluded.opened_at, "
+                "status=CASE WHEN status=? THEN ? ELSE status END",
+                (study_uid, STATUS_ACTIVE, time.time(), STATUS_UNREAD, STATUS_ACTIVE))
+
+    # ── export / import ───────────────────────────────────────
+    def export_to(self, dest_path):
+        """Write a copy of the whole library (folder list, index, user entries)
+        to `dest_path` as a single file and return its path.
+
+        The copy records each folder relative to its own location, so when it
+        is opened elsewhere the folders that travelled with it are found."""
+        dest = _norm_path(dest_path)
+        if os.path.normcase(dest) == os.path.normcase(_norm_path(self.db_path)):
+            raise ValueError("that is the library in use")
+        home = os.path.dirname(dest)
+        os.makedirs(home, exist_ok=True)
+        tmp = dest + '.tmp'
+        sides = ('', '-wal', '-shm', '-journal')
+        for suffix in sides:
+            if os.path.exists(tmp + suffix):
+                os.remove(tmp + suffix)
+        try:
+            dst = sqlite3.connect(tmp)
+            try:
+                self._conn().backup(dst)
+                rows = dst.execute("SELECT id, path FROM root").fetchall()
+                with dst:
+                    dst.executemany("UPDATE root SET rel=? WHERE id=?",
+                                    [(_rel_to(path, home), rid) for rid, path in rows])
+                dst.execute("PRAGMA journal_mode=DELETE")      # one file, no -wal beside it
+            finally:
+                dst.close()
+            for suffix in sides[1:]:
+                if os.path.exists(dest + suffix):
+                    os.remove(dest + suffix)
+            os.replace(tmp, dest)
+        except BaseException:
+            for suffix in sides:                               # no half-written patient data left
+                try:
+                    os.remove(tmp + suffix)
+                except OSError:
+                    pass
+            raise
+        return dest
+
+    def import_from(self, src_path):
+        """Merge another library file into this one: its folders (found
+        relative to that file when they moved with it), their index, and the
+        user entries.  Nothing already here is removed.
+
+        Returns {'roots': ids of the folders added, 'scan': ids of every
+        folder it touched (scan them), 'entries': number of studies whose
+        status/star/memo/tags came in or changed}."""
+        src_path = _norm_path(src_path)
+        if os.path.normcase(src_path) == os.path.normcase(_norm_path(self.db_path)):
+            raise ValueError("that is the library in use")
+        if not os.path.isfile(src_path):
+            raise FileNotFoundError(src_path)
+        # Work on a private copy (with its -wal, where the newest entries may
+        # still be): the source is not written to, no side files appear next
+        # to it, and it may be on a read-only medium or a network share.
+        tmp_dir = tempfile.mkdtemp(prefix='hv-import-')
+        src = None
+        try:
+            copy = os.path.join(tmp_dir, 'library.db')
+            shutil.copyfile(src_path, copy)
+            if os.path.isfile(src_path + '-wal'):
+                shutil.copyfile(src_path + '-wal', copy + '-wal')
+            src = sqlite3.connect(copy)
+            try:
+                cols = {r[1] for r in src.execute("PRAGMA table_info(root)")}
+                ok = 'path' in cols and src.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='study_user'").fetchone()
+            except sqlite3.DatabaseError:
+                ok = False
+            if not ok:
+                raise ValueError("not a library file")
+            row = src.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+            readable = row is not None and str(row[0]) in _IMPORTABLE_VERSIONS
+            src_home = os.path.dirname(src_path)
+            rel_col = 'rel' if 'rel' in cols else 'NULL'
+            added, scan = [], []
+            for src_id, kind, path, name, ctype, rel in src.execute(
+                    f"SELECT id, kind, path, name, ctype, {rel_col} FROM root").fetchall():
+                samples = src.execute(_SAMPLES_SQL, (src_id,)).fetchall() if readable else []
+                rid, outcome, _detail = self.add_root(
+                    _moved_with(src_home, rel, path, samples), kind=kind or 'folder',
+                    name=name, ctype=ctype)
+                if rid not in scan:
+                    scan.append(rid)
+                if outcome in ('added', 'merged'):
+                    added.append(rid)
+                if outcome == 'added' and readable:
+                    self._copy_index(src, src_id, rid)
+            entries = self._merge_user_entries(src)
+        finally:
+            if src is not None:
+                src.close()
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        return {'roots': added, 'scan': scan, 'entries': entries}
+
+    def _copy_index(self, src, src_root, root_id):
+        """Take over what `src` knows about one folder, so its studies are
+        listed at once; the scan that follows only reads what changed."""
+        mine = "SELECT DISTINCT series_uid FROM file WHERE root_id=? AND series_uid IS NOT NULL"
+        series = src.execute(
+            "SELECT series_uid, study_uid, number, description, modality, body_part "
+            f"FROM series WHERE series_uid IN ({mine})", (src_root,)).fetchall()
+        studies = src.execute(
+            "SELECT study_uid, patient_name, patient_id, birth_date, sex, age, study_date, "
+            "       study_time, description, accession, institution, referring FROM study "
+            f"WHERE study_uid IN (SELECT study_uid FROM series WHERE series_uid IN ({mine}))",
+            (src_root,)).fetchall()
+        files = src.execute(
+            "SELECT relpath, size, mtime_ns, sop_uid, series_uid, instance_number "
+            "FROM file WHERE root_id=?", (src_root,)).fetchall()
+        now = time.time()
+        conn = self._conn()
+        with conn:
+            conn.executemany(
+                "INSERT OR IGNORE INTO study(study_uid, patient_name, patient_id, birth_date, "
+                "sex, age, study_date, study_time, description, accession, institution, "
+                "referring, added_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [s + (now,) for s in studies])
+            conn.executemany(
+                "INSERT OR IGNORE INTO series(series_uid, study_uid, number, description, "
+                "modality, body_part) VALUES(?, ?, ?, ?, ?, ?)", series)
+            conn.executemany(_UPSERT_FILE, [(root_id,) + f for f in files])
+            self._summarise_root(conn, root_id)
+
+    def _merge_user_entries(self, src):
+        """Bring in status, star, memo and tags.  Where both sides have an
+        entry: the further status, a star from either, both tag lists, and the
+        memo already here unless it is empty."""
+        conn = self._conn()
+        changed = 0
+        with conn:
+            for uid, status, flagged, comment, tags, opened in src.execute(
+                    "SELECT study_uid, status, flagged, comment, tags, opened_at "
+                    "FROM study_user").fetchall():
+                comment, tags = comment or '', tags or ''
+                cur = conn.execute(
+                    "SELECT status, flagged, comment, tags, opened_at FROM study_user "
+                    "WHERE study_uid=?", (uid,)).fetchone()
+                if cur is None:
+                    new = (status or 0, flagged or 0, comment, tags, opened)
+                else:
+                    both = [t.strip() for t in (cur[3] + ',' + tags).split(',')]
+                    new = (max(cur[0], status or 0), max(cur[1], flagged or 0),
+                           cur[2] or comment,
+                           ', '.join(dict.fromkeys(t for t in both if t)),
+                           max((t for t in (cur[4], opened) if t is not None), default=None))
+                    if new == tuple(cur):
+                        continue
+                conn.execute(
+                    "INSERT OR REPLACE INTO study_user(study_uid, status, flagged, comment, "
+                    "tags, opened_at) VALUES(?, ?, ?, ?, ?, ?)", (uid,) + new)
+                changed += 1
+        return changed
+
+    # ── maintenance ───────────────────────────────────────────
+    def clear_index(self):
+        """Empty the cache tables; folders and user entries stay.  Rescan after."""
+        conn = self._conn()
+        with conn:
+            for t in _INDEX_TABLES:
+                conn.execute(f"DELETE FROM {t}")
+            conn.execute("UPDATE root SET last_scan=NULL, n_files=0")
+
+    def wipe(self):
+        """Erase everything the library stored, user entries included, and
+        shrink the file so the old content is gone from disk.  No scan may be
+        running.  DICOM files are not touched."""
+        conn = self._conn()
+        with conn:
+            for t in _INDEX_TABLES + ('root', 'study_user'):
+                conn.execute(f"DELETE FROM {t}")
+        self._online.clear()
+        try:
+            conn.execute("VACUUM")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass

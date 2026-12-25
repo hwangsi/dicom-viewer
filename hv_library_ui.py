@@ -1,0 +1,2184 @@
+"""The library page: a study list over the folders the user registered.
+
+It is shown in place of the viewer (the main window switches between the two).
+Everything it knows comes from hv_library.Library; opening a study is a signal
+the main window answers by loading the files into the viewer.
+
+The host passes in what this module must not import from dicom_viewer.py
+(which runs as __main__): the tr() function and access to the worker pool.
+"""
+
+import hashlib
+import os
+import re
+import sqlite3
+import threading
+import time
+import traceback
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
+
+from PyQt6.QtCore import (
+    Qt, QObject, pyqtSignal, QAbstractTableModel, QModelIndex,
+    QSortFilterProxyModel, QSize, QTimer, QUrl, QEvent, QRect, QRectF,
+    QItemSelectionModel,
+)
+from PyQt6.QtGui import (
+    QColor, QFont, QIcon, QImage, QPainter, QPixmap, QPen, QBrush,
+    QDesktopServices, QKeySequence, QShortcut,
+)
+from PyQt6.QtWidgets import (
+    QWidget, QLabel, QHBoxLayout, QVBoxLayout, QLineEdit, QPushButton,
+    QTreeWidget, QTreeWidgetItem, QTableView, QHeaderView, QAbstractItemView,
+    QListWidget, QListWidgetItem, QListView, QPlainTextEdit, QSplitter,
+    QStackedWidget, QButtonGroup, QMenu, QFileDialog, QMessageBox,
+    QInputDialog, QFrame, QSizePolicy, QGridLayout,
+)
+
+from hv_dicom import _thumbnail_gray8
+from hv_library import Library, STATUS_UNREAD, STATUS_ACTIVE, STATUS_DONE, PORTABLE_NAME
+
+THUMB_PX        = 144
+_THUMB_KEEP     = 6000     # thumbnail files kept on disk
+_THUMB_TRIM_TO  = 5000
+_OPEN_MANY_MAX  = 6        # studies opened by one Enter on a multiple selection
+
+(C_STATUS, C_PATIENT, C_ID, C_SEXAGE, C_DATE, C_MOD, C_DESC,
+ C_COUNTS, C_MEMO, C_LOC) = range(10)
+_COL_KEYS = ('', 'lib_col_patient', 'lib_col_id', 'lib_col_sexage', 'lib_col_date',
+             'lib_col_mod', 'lib_col_desc', 'lib_col_counts', 'lib_col_memo', 'lib_col_loc')
+_STATUS_KEYS = {STATUS_UNREAD: 'lib_st_unread', STATUS_ACTIVE: 'lib_st_active',
+                STATUS_DONE: 'lib_st_done'}
+_QUICK = (('all', 'lib_all'), ('today', 'lib_today'), ('7d', 'lib_7d'),
+          ('unread', 'lib_unread'), ('flagged', 'lib_flagged'))
+
+
+# ─────────────────────────────────────────────────────────────
+#  Strings (merged into the viewer's translation table by the host)
+# ─────────────────────────────────────────────────────────────
+STRINGS = {
+    'ko': {
+        'lib_quick':          "빠른 보기",
+        'lib_all':            "전체 스터디",
+        'lib_today':          "오늘",
+        'lib_7d':             "최근 7일",
+        'lib_unread':         "미확인",
+        'lib_flagged':        "★ 표시한 검사",
+        'lib_folders':        "폴더",
+        'lib_add_folder':     "+ 폴더 추가…",
+        'lib_add_folder_title': "라이브러리에 추가할 폴더",
+        'lib_more_tip':       "색인 관리",
+        'lib_search_ph':      "이름, ID, 검사명, 메모, 태그 검색…  (Ctrl+F)",
+        'lib_any_date':       "전체 기간",
+        'lib_chip_7d':        "7일",
+        'lib_chip_30d':       "30일",
+        'lib_col_patient':    "환자",
+        'lib_col_id':         "ID",
+        'lib_col_sexage':     "성별/나이",
+        'lib_col_date':       "검사일",
+        'lib_col_mod':        "종류",
+        'lib_col_desc':       "검사명",
+        'lib_col_counts':     "시리즈 / 영상",
+        'lib_col_memo':       "메모",
+        'lib_col_loc':        "위치",
+        'lib_status':         "상태",
+        'lib_st_unread':      "미확인",
+        'lib_st_active':      "진행 중",
+        'lib_st_done':        "완료",
+        'lib_star':           "★ 표시",
+        'lib_tags':           "태그",
+        'lib_tags_ph':        "쉼표로 구분 (예: HCC, LR-4)",
+        'lib_memo':           "메모",
+        'lib_memo_ph':        "이 검사에 대한 메모",
+        'lib_location':       "위치",
+        'lib_open':           "열기",
+        'lib_reveal':         "탐색기에서 열기",
+        'lib_rescan':         "다시 스캔",
+        'lib_rescan_all':     "모든 폴더 다시 스캔",
+        'lib_rename':         "이름 바꾸기…",
+        'lib_rename_label':   "목록에 표시할 이름",
+        'lib_remove':         "목록에서 제거",
+        'lib_remove_confirm': "'{name}' 폴더를 목록에서 제거할까요?\n\n폴더와 DICOM 파일은 그대로 남습니다.",
+        'lib_rebuild':        "색인 다시 만들기",
+        'lib_export':         "라이브러리 내보내기…",
+        'lib_import':         "라이브러리 가져오기…",
+        'lib_export_title':   "라이브러리 파일을 저장할 폴더 (프로그램과 같은 폴더 권장)",
+        'lib_export_overwrite': "이 폴더에 이미 라이브러리 파일이 있습니다. 덮어쓸까요?\n\n{path}",
+        'lib_export_done':    "라이브러리를 내보냈습니다.\n\n{path}\n\n이 파일이 프로그램(HwangViewer.exe)과 같은 폴더에 있으면 시작할 때 이 파일을 라이브러리로 사용합니다. 폴더째 USB에 담아 다른 PC에서 실행해도 목록이 그대로 나옵니다.\n\nDICOM 폴더는 복사되지 않습니다. 같은 USB에 함께 넣어 두면 드라이브 문자가 달라져도 자동으로 찾습니다.\n\n환자 이름과 ID가 들어 있는 파일입니다.",
+        'lib_import_title':   "가져올 라이브러리 파일",
+        'lib_msg_exported':   "라이브러리를 내보냈습니다: {path}",
+        'lib_msg_export_failed': "라이브러리를 내보내지 못했습니다: {error}",
+        'lib_msg_imported':   "라이브러리를 가져왔습니다  —  폴더 {n}개 추가, 상태·메모 {entries}건 반영",
+        'lib_msg_import_failed': "라이브러리를 가져오지 못했습니다: {error}",
+        'lib_msg_same_file':  "지금 사용 중인 라이브러리 파일입니다.",
+        'lib_msg_portable_failed': "프로그램 옆의 라이브러리 파일을 열 수 없어 이 PC의 라이브러리를 사용합니다.",
+        'lib_msg_switched':   "이제 프로그램 옆의 라이브러리 파일을 사용합니다: {path}",
+        'lib_db_file':        "라이브러리 파일: {path}",
+        'lib_wipe':           "라이브러리 데이터 모두 지우기…",
+        'lib_wipe_confirm':   "폴더 목록, 색인, 상태·메모·태그, 썸네일을 이 PC에서 모두 지웁니다.\n되돌릴 수 없습니다.\n\nDICOM 파일은 지워지지 않습니다. 계속할까요?",
+        'lib_offline':        "오프라인",
+        'lib_scan_listing':   "파일 확인 중: {name}",
+        'lib_scan_reading':   "색인 중: {name}  {done} / {total}",
+        'lib_stop':           "중지",
+        'lib_empty_title':    "등록된 폴더가 없습니다",
+        'lib_empty_body':     "DICOM이 들어 있는 폴더를 추가하면 그 안의 검사가 목록으로 나타납니다.\n폴더와 파일은 옮기거나 바꾸지 않습니다. 폴더를 이 화면에 끌어다 놓아도 됩니다.",
+        'lib_no_match':       "조건에 맞는 검사가 없습니다",
+        'lib_indexing':       "색인 중입니다…",
+        'lib_no_selection':   "검사를 선택하면 시리즈와 정보가 표시됩니다",
+        'lib_n_selected':     "{n}개 검사 선택됨",
+        'lib_n_images':       "{n}장",
+        'lib_msg_added':      "폴더를 추가했습니다: {name}",
+        'lib_msg_exists':     "이미 등록된 폴더입니다: {name}",
+        'lib_msg_inside':     "이미 등록된 '{name}' 폴더 안에 있어 따로 추가하지 않았습니다.",
+        'lib_msg_merged':     "안쪽에 등록돼 있던 폴더 {n}개를 '{name}'(으)로 합쳤습니다.",
+        'lib_msg_offline':    "드라이브가 연결되어 있지 않아 열 수 없습니다: {name}",
+        'lib_msg_open_many':  "한 번에 {n}개까지 엽니다. 나머지는 열지 않았습니다.",
+        'lib_msg_scan_done':  "색인 완료: {name}  —  새 파일 {added}개, 없어진 파일 {removed}개",
+        'lib_msg_root_offline': "폴더를 찾을 수 없습니다 (오프라인): {name}",
+        'lib_status_hint':    "W: 뷰어로 전환  |  Enter·더블클릭: 열기  |  Esc: 검색 지우기",
+    },
+    'en': {
+        'lib_quick':          "Quick views",
+        'lib_all':            "All studies",
+        'lib_today':          "Today",
+        'lib_7d':             "Last 7 days",
+        'lib_unread':         "Unread",
+        'lib_flagged':        "★ Starred",
+        'lib_folders':        "Folders",
+        'lib_add_folder':     "+ Add folder…",
+        'lib_add_folder_title': "Folder to add to the library",
+        'lib_more_tip':       "Manage the index",
+        'lib_search_ph':      "Search name, ID, description, memo, tags…  (Ctrl+F)",
+        'lib_any_date':       "Any date",
+        'lib_chip_7d':        "7 days",
+        'lib_chip_30d':       "30 days",
+        'lib_col_patient':    "Patient",
+        'lib_col_id':         "ID",
+        'lib_col_sexage':     "Sex/Age",
+        'lib_col_date':       "Study date",
+        'lib_col_mod':        "Mod.",
+        'lib_col_desc':       "Description",
+        'lib_col_counts':     "Series / Images",
+        'lib_col_memo':       "Memo",
+        'lib_col_loc':        "Location",
+        'lib_status':         "Status",
+        'lib_st_unread':      "Unread",
+        'lib_st_active':      "In progress",
+        'lib_st_done':        "Done",
+        'lib_star':           "★ Star",
+        'lib_tags':           "Tags",
+        'lib_tags_ph':        "Comma-separated (e.g. HCC, LR-4)",
+        'lib_memo':           "Memo",
+        'lib_memo_ph':        "Notes on this study",
+        'lib_location':       "Location",
+        'lib_open':           "Open",
+        'lib_reveal':         "Show in Explorer",
+        'lib_rescan':         "Rescan",
+        'lib_rescan_all':     "Rescan all folders",
+        'lib_rename':         "Rename…",
+        'lib_rename_label':   "Name shown in the list",
+        'lib_remove':         "Remove from list",
+        'lib_remove_confirm': "Remove the folder '{name}' from the list?\n\nThe folder and its DICOM files stay where they are.",
+        'lib_rebuild':        "Rebuild index",
+        'lib_export':         "Export library…",
+        'lib_import':         "Import library…",
+        'lib_export_title':   "Folder for the library file (next to the program is best)",
+        'lib_export_overwrite': "This folder already has a library file. Replace it?\n\n{path}",
+        'lib_export_done':    "The library was exported.\n\n{path}\n\nWhen this file is in the same folder as the program (HwangViewer.exe), the program uses it as its library at start-up. Copy the folder to a USB drive and the list is there on another PC too.\n\nDICOM folders are not copied. Put them on the same USB drive and they are found even when the drive letter changes.\n\nThe file contains patient names and IDs.",
+        'lib_import_title':   "Library file to import",
+        'lib_msg_exported':   "Library exported: {path}",
+        'lib_msg_export_failed': "The library could not be exported: {error}",
+        'lib_msg_imported':   "Library imported  —  {n} folder(s) added, {entries} status/memo entries merged",
+        'lib_msg_import_failed': "The library could not be imported: {error}",
+        'lib_msg_same_file':  "That is the library file in use.",
+        'lib_msg_portable_failed': "The library file next to the program could not be opened; this PC's own library is in use.",
+        'lib_msg_switched':   "Now using the library file next to the program: {path}",
+        'lib_db_file':        "Library file: {path}",
+        'lib_wipe':           "Erase all library data…",
+        'lib_wipe_confirm':   "This erases the folder list, the index, every status, memo and tag, and the thumbnails from this PC.\nIt cannot be undone.\n\nDICOM files are not deleted. Continue?",
+        'lib_offline':        "Offline",
+        'lib_scan_listing':   "Checking files: {name}",
+        'lib_scan_reading':   "Indexing: {name}  {done} / {total}",
+        'lib_stop':           "Stop",
+        'lib_empty_title':    "No folders yet",
+        'lib_empty_body':     "Add a folder that holds DICOM files and its studies are listed here.\nThe folder and files are never moved or changed. You can also drop a folder onto this page.",
+        'lib_no_match':       "No studies match",
+        'lib_indexing':       "Indexing…",
+        'lib_no_selection':   "Select a study to see its series and details",
+        'lib_n_selected':     "{n} studies selected",
+        'lib_n_images':       "{n} images",
+        'lib_msg_added':      "Folder added: {name}",
+        'lib_msg_exists':     "Folder is already in the list: {name}",
+        'lib_msg_inside':     "Not added: it is inside the folder '{name}', which is already in the list.",
+        'lib_msg_merged':     "{n} folder(s) inside it were merged into '{name}'.",
+        'lib_msg_offline':    "Cannot open: the drive is not connected ({name})",
+        'lib_msg_open_many':  "Opened {n} studies; the rest of the selection was left closed.",
+        'lib_msg_scan_done':  "Indexed {name}  —  {added} new files, {removed} gone",
+        'lib_msg_root_offline': "Folder not found (offline): {name}",
+        'lib_status_hint':    "W: switch to the viewer  |  Enter / double-click: open  |  Esc: clear search",
+    },
+    'es': {
+        'lib_quick':          "Vistas rápidas",
+        'lib_all':            "Todos los estudios",
+        'lib_today':          "Hoy",
+        'lib_7d':             "Últimos 7 días",
+        'lib_unread':         "No leídos",
+        'lib_flagged':        "★ Destacados",
+        'lib_folders':        "Carpetas",
+        'lib_add_folder':     "+ Añadir carpeta…",
+        'lib_add_folder_title': "Carpeta para añadir a la biblioteca",
+        'lib_more_tip':       "Gestionar el índice",
+        'lib_search_ph':      "Buscar nombre, ID, descripción, nota, etiquetas…  (Ctrl+F)",
+        'lib_any_date':       "Cualquier fecha",
+        'lib_chip_7d':        "7 días",
+        'lib_chip_30d':       "30 días",
+        'lib_col_patient':    "Paciente",
+        'lib_col_id':         "ID",
+        'lib_col_sexage':     "Sexo/Edad",
+        'lib_col_date':       "Fecha",
+        'lib_col_mod':        "Mod.",
+        'lib_col_desc':       "Descripción",
+        'lib_col_counts':     "Series / Imágenes",
+        'lib_col_memo':       "Nota",
+        'lib_col_loc':        "Ubicación",
+        'lib_status':         "Estado",
+        'lib_st_unread':      "No leído",
+        'lib_st_active':      "En curso",
+        'lib_st_done':        "Hecho",
+        'lib_star':           "★ Destacar",
+        'lib_tags':           "Etiquetas",
+        'lib_tags_ph':        "Separadas por comas (p. ej. HCC, LR-4)",
+        'lib_memo':           "Nota",
+        'lib_memo_ph':        "Notas sobre este estudio",
+        'lib_location':       "Ubicación",
+        'lib_open':           "Abrir",
+        'lib_reveal':         "Mostrar en el Explorador",
+        'lib_rescan':         "Volver a escanear",
+        'lib_rescan_all':     "Volver a escanear todas las carpetas",
+        'lib_rename':         "Cambiar nombre…",
+        'lib_rename_label':   "Nombre que se muestra en la lista",
+        'lib_remove':         "Quitar de la lista",
+        'lib_remove_confirm': "¿Quitar la carpeta '{name}' de la lista?\n\nLa carpeta y sus archivos DICOM no se modifican.",
+        'lib_rebuild':        "Reconstruir el índice",
+        'lib_export':         "Exportar biblioteca…",
+        'lib_import':         "Importar biblioteca…",
+        'lib_export_title':   "Carpeta para el archivo de biblioteca (mejor junto al programa)",
+        'lib_export_overwrite': "Esta carpeta ya tiene un archivo de biblioteca. ¿Reemplazarlo?\n\n{path}",
+        'lib_export_done':    "La biblioteca se exportó.\n\n{path}\n\nSi este archivo está en la misma carpeta que el programa (HwangViewer.exe), el programa lo usa como biblioteca al iniciar. Copie la carpeta a una unidad USB y la lista estará también en otro PC.\n\nLas carpetas DICOM no se copian. Póngalas en la misma unidad USB y se encontrarán aunque cambie la letra de unidad.\n\nEl archivo contiene nombres e ID de pacientes.",
+        'lib_import_title':   "Archivo de biblioteca para importar",
+        'lib_msg_exported':   "Biblioteca exportada: {path}",
+        'lib_msg_export_failed': "No se pudo exportar la biblioteca: {error}",
+        'lib_msg_imported':   "Biblioteca importada  —  {n} carpeta(s) añadidas, {entries} estados/notas combinados",
+        'lib_msg_import_failed': "No se pudo importar la biblioteca: {error}",
+        'lib_msg_same_file':  "Ese es el archivo de biblioteca en uso.",
+        'lib_msg_portable_failed': "No se pudo abrir el archivo de biblioteca junto al programa; se usa la biblioteca de este PC.",
+        'lib_msg_switched':   "Ahora se usa el archivo de biblioteca junto al programa: {path}",
+        'lib_db_file':        "Archivo de biblioteca: {path}",
+        'lib_wipe':           "Borrar todos los datos de la biblioteca…",
+        'lib_wipe_confirm':   "Se borrarán de este PC la lista de carpetas, el índice, todos los estados, notas y etiquetas, y las miniaturas.\nNo se puede deshacer.\n\nLos archivos DICOM no se eliminan. ¿Continuar?",
+        'lib_offline':        "Sin conexión",
+        'lib_scan_listing':   "Comprobando archivos: {name}",
+        'lib_scan_reading':   "Indexando: {name}  {done} / {total}",
+        'lib_stop':           "Detener",
+        'lib_empty_title':    "Aún no hay carpetas",
+        'lib_empty_body':     "Añada una carpeta con archivos DICOM y sus estudios aparecerán aquí.\nLa carpeta y los archivos nunca se mueven ni se modifican. También puede soltar una carpeta en esta página.",
+        'lib_no_match':       "Ningún estudio coincide",
+        'lib_indexing':       "Indexando…",
+        'lib_no_selection':   "Seleccione un estudio para ver sus series y detalles",
+        'lib_n_selected':     "{n} estudios seleccionados",
+        'lib_n_images':       "{n} imágenes",
+        'lib_msg_added':      "Carpeta añadida: {name}",
+        'lib_msg_exists':     "La carpeta ya está en la lista: {name}",
+        'lib_msg_inside':     "No se añadió: está dentro de la carpeta '{name}', que ya está en la lista.",
+        'lib_msg_merged':     "{n} carpeta(s) interiores se fusionaron en '{name}'.",
+        'lib_msg_offline':    "No se puede abrir: la unidad no está conectada ({name})",
+        'lib_msg_open_many':  "Se abrieron {n} estudios; el resto de la selección no se abrió.",
+        'lib_msg_scan_done':  "Indexado {name}  —  {added} archivos nuevos, {removed} eliminados",
+        'lib_msg_root_offline': "Carpeta no encontrada (sin conexión): {name}",
+        'lib_status_hint':    "W: cambiar al visor  |  Enter / doble clic: abrir  |  Esc: borrar búsqueda",
+    },
+    'ja': {
+        'lib_quick':          "クイック表示",
+        'lib_all':            "すべての検査",
+        'lib_today':          "今日",
+        'lib_7d':             "過去7日間",
+        'lib_unread':         "未読",
+        'lib_flagged':        "★ スター付き",
+        'lib_folders':        "フォルダ",
+        'lib_add_folder':     "+ フォルダを追加…",
+        'lib_add_folder_title': "ライブラリに追加するフォルダ",
+        'lib_more_tip':       "インデックスの管理",
+        'lib_search_ph':      "氏名、ID、検査名、メモ、タグを検索…  (Ctrl+F)",
+        'lib_any_date':       "全期間",
+        'lib_chip_7d':        "7日",
+        'lib_chip_30d':       "30日",
+        'lib_col_patient':    "患者",
+        'lib_col_id':         "ID",
+        'lib_col_sexage':     "性別/年齢",
+        'lib_col_date':       "検査日",
+        'lib_col_mod':        "種別",
+        'lib_col_desc':       "検査名",
+        'lib_col_counts':     "シリーズ / 画像",
+        'lib_col_memo':       "メモ",
+        'lib_col_loc':        "場所",
+        'lib_status':         "状態",
+        'lib_st_unread':      "未読",
+        'lib_st_active':      "進行中",
+        'lib_st_done':        "完了",
+        'lib_star':           "★ スター",
+        'lib_tags':           "タグ",
+        'lib_tags_ph':        "カンマ区切り（例: HCC, LR-4）",
+        'lib_memo':           "メモ",
+        'lib_memo_ph':        "この検査についてのメモ",
+        'lib_location':       "場所",
+        'lib_open':           "開く",
+        'lib_reveal':         "エクスプローラーで表示",
+        'lib_rescan':         "再スキャン",
+        'lib_rescan_all':     "すべてのフォルダを再スキャン",
+        'lib_rename':         "名前を変更…",
+        'lib_rename_label':   "一覧に表示する名前",
+        'lib_remove':         "一覧から削除",
+        'lib_remove_confirm': "フォルダ「{name}」を一覧から削除しますか？\n\nフォルダと DICOM ファイルはそのまま残ります。",
+        'lib_rebuild':        "インデックスを再作成",
+        'lib_export':         "ライブラリを書き出す…",
+        'lib_import':         "ライブラリを読み込む…",
+        'lib_export_title':   "ライブラリファイルの保存先フォルダ（プログラムと同じフォルダを推奨）",
+        'lib_export_overwrite': "このフォルダにはすでにライブラリファイルがあります。上書きしますか？\n\n{path}",
+        'lib_export_done':    "ライブラリを書き出しました。\n\n{path}\n\nこのファイルがプログラム（HwangViewer.exe）と同じフォルダにあると、起動時にこのファイルをライブラリとして使います。フォルダごと USB に入れれば、別の PC でも同じ一覧が表示されます。\n\nDICOM フォルダはコピーされません。同じ USB に入れておけば、ドライブ文字が変わっても自動的に見つけます。\n\nこのファイルには患者の氏名と ID が含まれます。",
+        'lib_import_title':   "読み込むライブラリファイル",
+        'lib_msg_exported':   "ライブラリを書き出しました: {path}",
+        'lib_msg_export_failed': "ライブラリを書き出せませんでした: {error}",
+        'lib_msg_imported':   "ライブラリを読み込みました  —  フォルダ {n} 個を追加、状態・メモ {entries} 件を反映",
+        'lib_msg_import_failed': "ライブラリを読み込めませんでした: {error}",
+        'lib_msg_same_file':  "現在使用中のライブラリファイルです。",
+        'lib_msg_portable_failed': "プログラムの隣のライブラリファイルを開けないため、この PC のライブラリを使用します。",
+        'lib_msg_switched':   "プログラムの隣のライブラリファイルを使用します: {path}",
+        'lib_db_file':        "ライブラリファイル: {path}",
+        'lib_wipe':           "ライブラリのデータをすべて消去…",
+        'lib_wipe_confirm':   "フォルダ一覧、インデックス、状態・メモ・タグ、サムネイルをこの PC からすべて消去します。\n元に戻せません。\n\nDICOM ファイルは削除されません。続行しますか？",
+        'lib_offline':        "オフライン",
+        'lib_scan_listing':   "ファイルを確認中: {name}",
+        'lib_scan_reading':   "インデックス作成中: {name}  {done} / {total}",
+        'lib_stop':           "停止",
+        'lib_empty_title':    "フォルダが登録されていません",
+        'lib_empty_body':     "DICOM の入ったフォルダを追加すると、その中の検査が一覧に表示されます。\nフォルダとファイルは移動も変更もしません。フォルダをこの画面にドロップしても追加できます。",
+        'lib_no_match':       "条件に合う検査がありません",
+        'lib_indexing':       "インデックス作成中…",
+        'lib_no_selection':   "検査を選択するとシリーズと情報が表示されます",
+        'lib_n_selected':     "{n} 件の検査を選択中",
+        'lib_n_images':       "{n} 枚",
+        'lib_msg_added':      "フォルダを追加しました: {name}",
+        'lib_msg_exists':     "すでに登録されているフォルダです: {name}",
+        'lib_msg_inside':     "登録済みのフォルダ「{name}」の中にあるため、追加しませんでした。",
+        'lib_msg_merged':     "内側に登録されていたフォルダ {n} 個を「{name}」にまとめました。",
+        'lib_msg_offline':    "ドライブが接続されていないため開けません: {name}",
+        'lib_msg_open_many':  "一度に開けるのは {n} 件までです。残りは開いていません。",
+        'lib_msg_scan_done':  "インデックス完了: {name}  —  新規 {added} 件、削除 {removed} 件",
+        'lib_msg_root_offline': "フォルダが見つかりません（オフライン）: {name}",
+        'lib_status_hint':    "W: ビューアに切り替え  |  Enter・ダブルクリック: 開く  |  Esc: 検索をクリア",
+    },
+    'zh': {
+        'lib_quick':          "快速查看",
+        'lib_all':            "全部检查",
+        'lib_today':          "今天",
+        'lib_7d':             "最近7天",
+        'lib_unread':         "未读",
+        'lib_flagged':        "★ 已标星",
+        'lib_folders':        "文件夹",
+        'lib_add_folder':     "+ 添加文件夹…",
+        'lib_add_folder_title': "要添加到资料库的文件夹",
+        'lib_more_tip':       "管理索引",
+        'lib_search_ph':      "搜索姓名、ID、检查名称、备注、标签…  (Ctrl+F)",
+        'lib_any_date':       "全部日期",
+        'lib_chip_7d':        "7天",
+        'lib_chip_30d':       "30天",
+        'lib_col_patient':    "患者",
+        'lib_col_id':         "ID",
+        'lib_col_sexage':     "性别/年龄",
+        'lib_col_date':       "检查日期",
+        'lib_col_mod':        "类型",
+        'lib_col_desc':       "检查名称",
+        'lib_col_counts':     "序列 / 图像",
+        'lib_col_memo':       "备注",
+        'lib_col_loc':        "位置",
+        'lib_status':         "状态",
+        'lib_st_unread':      "未读",
+        'lib_st_active':      "进行中",
+        'lib_st_done':        "完成",
+        'lib_star':           "★ 标星",
+        'lib_tags':           "标签",
+        'lib_tags_ph':        "用逗号分隔（例如 HCC, LR-4）",
+        'lib_memo':           "备注",
+        'lib_memo_ph':        "关于此检查的备注",
+        'lib_location':       "位置",
+        'lib_open':           "打开",
+        'lib_reveal':         "在资源管理器中显示",
+        'lib_rescan':         "重新扫描",
+        'lib_rescan_all':     "重新扫描所有文件夹",
+        'lib_rename':         "重命名…",
+        'lib_rename_label':   "列表中显示的名称",
+        'lib_remove':         "从列表中移除",
+        'lib_remove_confirm': "要从列表中移除文件夹“{name}”吗？\n\n文件夹和 DICOM 文件保持不变。",
+        'lib_rebuild':        "重建索引",
+        'lib_export':         "导出资料库…",
+        'lib_import':         "导入资料库…",
+        'lib_export_title':   "保存资料库文件的文件夹（建议与程序放在同一文件夹）",
+        'lib_export_overwrite': "此文件夹中已有资料库文件。是否覆盖？\n\n{path}",
+        'lib_export_done':    "资料库已导出。\n\n{path}\n\n当此文件与程序（HwangViewer.exe）位于同一文件夹时，程序启动时会将其用作资料库。把整个文件夹复制到 U 盘，在其他电脑上也能看到同样的列表。\n\nDICOM 文件夹不会被复制。把它们放在同一个 U 盘上，即使盘符改变也能自动找到。\n\n此文件包含患者姓名和 ID。",
+        'lib_import_title':   "要导入的资料库文件",
+        'lib_msg_exported':   "资料库已导出: {path}",
+        'lib_msg_export_failed': "无法导出资料库: {error}",
+        'lib_msg_imported':   "资料库已导入  —  添加 {n} 个文件夹，合并 {entries} 条状态/备注",
+        'lib_msg_import_failed': "无法导入资料库: {error}",
+        'lib_msg_same_file':  "这是当前正在使用的资料库文件。",
+        'lib_msg_portable_failed': "无法打开程序旁边的资料库文件，正在使用此电脑的资料库。",
+        'lib_msg_switched':   "现在使用程序旁边的资料库文件: {path}",
+        'lib_db_file':        "资料库文件: {path}",
+        'lib_wipe':           "清除所有资料库数据…",
+        'lib_wipe_confirm':   "将从此电脑清除文件夹列表、索引、所有状态、备注和标签以及缩略图。\n此操作无法撤销。\n\nDICOM 文件不会被删除。是否继续？",
+        'lib_offline':        "离线",
+        'lib_scan_listing':   "正在检查文件: {name}",
+        'lib_scan_reading':   "正在建立索引: {name}  {done} / {total}",
+        'lib_stop':           "停止",
+        'lib_empty_title':    "尚未添加文件夹",
+        'lib_empty_body':     "添加包含 DICOM 文件的文件夹后，其中的检查会显示在列表中。\n文件夹和文件不会被移动或修改。也可以将文件夹拖放到此页面。",
+        'lib_no_match':       "没有符合条件的检查",
+        'lib_indexing':       "正在建立索引…",
+        'lib_no_selection':   "选择检查后显示其序列和信息",
+        'lib_n_selected':     "已选择 {n} 个检查",
+        'lib_n_images':       "{n} 张",
+        'lib_msg_added':      "已添加文件夹: {name}",
+        'lib_msg_exists':     "该文件夹已在列表中: {name}",
+        'lib_msg_inside':     "未添加：它位于已在列表中的文件夹“{name}”内。",
+        'lib_msg_merged':     "其中已登记的 {n} 个文件夹已合并到“{name}”。",
+        'lib_msg_offline':    "无法打开：驱动器未连接（{name}）",
+        'lib_msg_open_many':  "一次最多打开 {n} 个检查，其余未打开。",
+        'lib_msg_scan_done':  "索引完成: {name}  —  新增 {added} 个文件，移除 {removed} 个",
+        'lib_msg_root_offline': "找不到文件夹（离线）: {name}",
+        'lib_status_hint':    "W: 切换到查看器  |  Enter / 双击: 打开  |  Esc: 清除搜索",
+    },
+}
+
+
+_STYLE = """
+#LibraryPage { background:#161616; }
+#LibraryPage QWidget { color:#cfcfcf; font-size:15px; }
+#LibraryPage QTreeWidget, #LibraryPage QTableView, #LibraryPage QListWidget,
+#LibraryPage QPlainTextEdit, #LibraryPage QLineEdit {
+    background:#111; border:1px solid #2a2a2a; border-radius:5px;
+    selection-background-color:#004a8f; selection-color:#fff;
+}
+#LibraryPage QLineEdit { padding:6px 9px; }
+#LibraryPage QLineEdit:focus, #LibraryPage QPlainTextEdit:focus { border-color:#4c9be8; }
+#LibraryPage QTreeWidget { padding:4px 0; outline:0; }
+#LibraryPage QTreeWidget::item { padding:5px 6px; }
+#LibraryPage QTreeWidget::item:selected { background:#004a8f; color:#fff; }
+#LibraryPage QTreeWidget::item:hover:!selected { background:#1c2733; }
+#LibraryPage QTableView { gridline-color:#1c1c1c; outline:0; }
+#LibraryPage QTableView::item { padding:0 8px; border-bottom:1px solid #1c1c1c; }
+#LibraryPage QTableView::item:selected { background:#004a8f; color:#fff; }
+#LibraryPage QHeaderView::section {
+    background:#1a1a1a; color:#8a8a8a; border:none; border-bottom:1px solid #2a2a2a;
+    padding:7px 8px; font-size:13px; font-weight:600;
+}
+#LibraryPage QListWidget { outline:0; padding:6px; }
+#LibraryPage QListWidget::item { color:#a8a8a8; font-size:13px; border-radius:4px; padding:2px; }
+#LibraryPage QListWidget::item:selected { background:#004a8f; color:#fff; }
+#LibraryPage QPushButton {
+    background:#1d1d1d; border:1px solid #333; border-radius:5px; padding:5px 12px;
+}
+#LibraryPage QPushButton:hover { background:#2a2a2a; }
+#LibraryPage QPushButton:disabled { color:#5a5a5a; border-color:#262626; }
+#LibraryPage QPushButton[chip="true"] { border-radius:6px; padding:4px 12px; color:#8a8a8a; }
+#LibraryPage QPushButton[chip="true"]:checked { border-color:#4c9be8; color:#4c9be8; background:#12202e; }
+#LibraryPage QPushButton#primary { background:#004a8f; border-color:#004a8f; color:#fff; }
+#LibraryPage QPushButton#primary:hover { background:#0a5aa6; }
+#LibraryPage QPushButton#primary:disabled { background:#1d2a38; border-color:#1d2a38; color:#5a6a7a; }
+#LibraryPage QPushButton#star:checked { color:#e8c14c; border-color:#8a7430; background:#2a2412; }
+#LibraryPage QLabel#section { color:#8a8a8a; font-size:13px; font-weight:600; }
+#LibraryPage QLabel#dim { color:#8a8a8a; font-size:13px; }
+#LibraryPage QLabel#title { color:#f0f0f0; font-size:17px; font-weight:600; }
+#LibraryPage QLabel#bigdim { color:#7a7a7a; font-size:17px; }
+#LibraryPage QFrame#pane { background:#111; border:1px solid #2a2a2a; border-radius:5px; }
+#LibraryPage QSplitter::handle { background:transparent; height:8px; }
+"""
+
+
+def _natural_key(text):
+    """Sort key that puts 'Case 2' before 'Case 10'."""
+    return [(0, int(t), '') if t.isdigit() else (1, 0, t.casefold())
+            for t in re.split(r'(\d+)', text) if t]
+
+
+class _DirNode:
+    """A folder in the source tree.  A class rather than a dict: Qt would copy
+    a dict (and everything below it) when it is stored on a tree item."""
+    __slots__ = ('n', 'own', 'kids')
+
+    def __init__(self):
+        self.n = 0          # studies in this folder and below
+        self.own = 0        # studies in this very folder
+        self.kids = {}      # name -> _DirNode
+
+
+def _dir_tree(rows, root_id):
+    """The folders below a registered folder that hold studies.  Folders
+    below a study (its series) are not listed."""
+    top = _DirNode()
+    for r in rows:
+        sub = r['subdirs'].get(root_id)
+        if sub is None:
+            continue
+        node = top
+        node.n += 1
+        if sub:
+            for part in sub.split('/'):
+                nxt = node.kids.get(part)
+                if nxt is None:
+                    nxt = node.kids[part] = _DirNode()
+                node = nxt
+                node.n += 1
+        node.own += 1
+    return top
+
+
+def _dir_children(node, prefix):
+    """(name, path, node) for the folders directly below, in natural order."""
+    return [(name, f"{prefix}/{name}" if prefix else name, node.kids[name])
+            for name in sorted(node.kids, key=_natural_key)]
+
+
+def _fmt_day(d8):
+    return f"{d8[:4]}-{d8[4:6]}-{d8[6:8]}" if len(d8) == 8 else ''
+
+
+def _to_day(d8):
+    try:
+        return datetime.strptime(d8, '%Y%m%d').date()
+    except Exception:
+        return None
+
+
+def _status_pixmaps():
+    """Dot (blue = unread, amber = in progress, green ring = done), plus a star."""
+    out = {}
+    for status in (STATUS_UNREAD, STATUS_ACTIVE, STATUS_DONE):
+        for flagged in (False, True):
+            pm = QPixmap(84, 36)
+            pm.setDevicePixelRatio(2.0)
+            pm.fill(Qt.GlobalColor.transparent)
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            if status == STATUS_DONE:
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor('#4caf70'), 1.6))
+            else:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor('#4c9be8' if status == STATUS_UNREAD else '#e0a030'))
+            p.drawEllipse(QRectF(5, 4, 10, 10))
+            if flagged:
+                f = p.font()
+                f.setPixelSize(14)
+                p.setFont(f)
+                p.setPen(QColor('#e8c14c'))
+                p.drawText(QRectF(20, 0, 20, 18), Qt.AlignmentFlag.AlignCenter, '★')
+            p.end()
+            out[(status, flagged)] = pm
+    return out
+
+
+class _ElideLabel(QLabel):
+    """Text that is cut with an ellipsis instead of widening the pane; each
+    line is fitted on its own and the full text is the tooltip."""
+
+    def __init__(self, mode=Qt.TextElideMode.ElideRight, parent=None):
+        super().__init__(parent)
+        self._full = ''
+        self._mode = mode
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+
+    def setText(self, text):
+        self._full = text or ''
+        self._refit()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._refit()
+
+    def _refit(self):
+        fm = self.fontMetrics()
+        width = max(8, self.width() - 2)
+        shown = '\n'.join(fm.elidedText(line, self._mode, width)
+                          for line in self._full.split('\n'))
+        super().setText(shown)
+        self.setToolTip(self._full if shown != self._full else '')
+
+
+# ─────────────────────────────────────────────────────────────
+#  Background indexing
+# ─────────────────────────────────────────────────────────────
+class LibraryScanner(QObject):
+    """Scans queued folders one after another on a worker thread."""
+    progress  = pyqtSignal(int, int, int)    # root id, done, total (0 = listing files)
+    changed   = pyqtSignal()                 # the study list changed
+    root_done = pyqtSignal(int, dict)        # root id, scan_root() result
+    idle      = pyqtSignal()
+
+    def __init__(self, library, get_executor=None, discard_executor=None, parent=None):
+        super().__init__(parent)
+        self._library = library
+        self._get_executor = get_executor
+        self._discard_executor = discard_executor
+        self._queue = deque()
+        self._lock = threading.Lock()
+        self._thread = None
+        self._cancel = threading.Event()
+
+    def busy(self):
+        return self._thread is not None
+
+    def enqueue(self, root_ids):
+        with self._lock:
+            for rid in root_ids:
+                if rid not in self._queue:
+                    self._queue.append(rid)
+            if self._thread is None and self._queue:
+                # Each run has its own stop flag: a run that was told to stop
+                # must not swallow what is queued after it.
+                self._cancel = threading.Event()
+                self._thread = threading.Thread(target=self._run, args=(self._cancel,),
+                                                name="library-scan", daemon=True)
+                self._thread.start()
+
+    def stop(self, wait=False, timeout=15.0):
+        """Drop the queue and stop the scan in progress (it leaves a consistent
+        partial index that the next scan completes)."""
+        with self._lock:
+            self._queue.clear()
+            thread, self._thread = self._thread, None
+            self._cancel.set()
+        if wait and thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
+
+    def _run(self, cancel):
+        me = threading.current_thread()
+        try:
+            try:
+                self._library.refresh_online()
+            except Exception:
+                pass
+            while True:
+                with self._lock:
+                    if cancel.is_set() or self._thread is not me:
+                        break                  # stopped; the queue is no longer ours
+                    if not self._queue:
+                        self._thread = None
+                        break
+                    rid = self._queue.popleft()
+                last = [0.0]
+
+                def on_progress(done, total, committed, rid=rid):
+                    now = time.monotonic()
+                    if committed:
+                        self.changed.emit()
+                    if committed or done >= total or now - last[0] > 0.15:
+                        last[0] = now
+                        self.progress.emit(rid, done, total)
+
+                try:
+                    res = self._library.scan_root(
+                        rid, progress=on_progress, cancel=cancel,
+                        get_executor=self._get_executor,
+                        discard_executor=self._discard_executor)
+                except Exception:
+                    traceback.print_exc()
+                    res = {'root_id': rid, 'error': True}
+                self.root_done.emit(rid, res)
+        finally:
+            with self._lock:
+                if self._thread is me:
+                    self._thread = None
+                running = self._thread is not None
+            self._library.close()          # this thread's connection
+            if not running:
+                self.idle.emit()
+
+
+# ─────────────────────────────────────────────────────────────
+#  Study table
+# ─────────────────────────────────────────────────────────────
+class _StudyModel(QAbstractTableModel):
+    def __init__(self, tr, parent=None):
+        super().__init__(parent)
+        self._tr = tr
+        self.rows = []
+        self._index = {}
+        self._pix = _status_pixmaps()
+        self._bold = QFont()
+        self._bold.setBold(True)
+
+    def set_rows(self, rows):
+        self.beginResetModel()
+        self.rows = rows
+        self._index = {r['study_uid']: i for i, r in enumerate(rows)}
+        self.endResetModel()
+
+    def row_of(self, study_uid):
+        return self._index.get(study_uid, -1)
+
+    def touch(self, i):
+        self.dataChanged.emit(self.index(i, 0), self.index(i, len(_COL_KEYS) - 1))
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(_COL_KEYS)
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
+            key = _COL_KEYS[section]
+            return self._tr(key) if key else ''
+        if (orientation == Qt.Orientation.Horizontal
+                and role == Qt.ItemDataRole.TextAlignmentRole):
+            if section == C_COUNTS:
+                return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            return Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        return None
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid():
+            return None
+        r = self.rows[index.row()]
+        c = index.column()
+        if role == Qt.ItemDataRole.DisplayRole:
+            return (None, r['patient_name'] or '—', r['patient_id'], r['sexage'],
+                    r['date_fmt'], r['mod_text'], r['description'], r['counts'],
+                    r['comment_line'], r['loc_text'])[c]
+        if role == Qt.ItemDataRole.DecorationRole and c == C_STATUS:
+            return self._pix[(r['status'], r['flagged'])]
+        if role == Qt.ItemDataRole.ForegroundRole:
+            if not r['online']:
+                return QBrush(QColor('#6a6a6a'))
+            if c == C_PATIENT and r['status'] == STATUS_UNREAD:
+                return QBrush(QColor('#ffffff'))
+            if c in (C_COUNTS, C_LOC, C_ID, C_SEXAGE):
+                return QBrush(QColor('#9a9a9a'))
+            return None
+        if role == Qt.ItemDataRole.FontRole:
+            if c == C_PATIENT and r['status'] == STATUS_UNREAD:
+                return self._bold
+            return None
+        if role == Qt.ItemDataRole.TextAlignmentRole:
+            if c == C_COUNTS:
+                return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            return Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        if role == Qt.ItemDataRole.ToolTipRole:
+            if c == C_STATUS:
+                return self._tr(_STATUS_KEYS[r['status']])
+            if c == C_MEMO:
+                tip = '\n'.join(x for x in (r['comment'], r['tags']) if x)
+                return tip or None
+            if c == C_LOC:
+                return r['loc_tip']
+            if c == C_DESC:
+                return r['description'] or None
+        return None
+
+    def sort_key(self, i, c):
+        r = self.rows[i]
+        if c == C_STATUS:
+            return (r['status'], not r['flagged'])
+        if c == C_PATIENT:
+            return r['patient_name'].casefold()
+        if c == C_ID:
+            return r['patient_id'].casefold()
+        if c == C_SEXAGE:
+            return (r['sex'], r['age'].zfill(4))
+        if c == C_DATE:
+            return r['study_date'] + r['study_time']
+        if c == C_MOD:
+            return r['mod_text']
+        if c == C_DESC:
+            return r['description'].casefold()
+        if c == C_COUNTS:
+            return r['n_images']
+        if c == C_MEMO:
+            return r['comment_line'].casefold()
+        return r['loc_text'].casefold()
+
+
+class _StudyProxy(QSortFilterProxyModel):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.view = ('quick', 'all')
+        self.days = None           # None = any date; n = within the last n days
+        self.mods = set()
+        self.tokens = []
+
+    @staticmethod
+    def in_view(row, view, today):
+        kind, key = view[0], view[1]
+        if kind == 'root':
+            return any(rid == key for rid, _n in row['locations'])
+        if kind == 'dir':                      # ('dir', root id, 'sub/folder')
+            sub = row['subdirs'].get(key)
+            return sub is not None and (sub == view[2] or sub.startswith(view[2] + '/'))
+        if key == 'today':
+            return row['day'] == today
+        if key == '7d':
+            return row['day'] is not None and row['day'] >= today - timedelta(days=6)
+        if key == 'unread':
+            return row['status'] == STATUS_UNREAD
+        if key == 'flagged':
+            return row['flagged']
+        return True
+
+    def accepts(self, row, today):
+        if not self.in_view(row, self.view, today):
+            return False
+        if self.days is not None:
+            if row['day'] is None or row['day'] < today - timedelta(days=self.days - 1):
+                return False
+        if self.mods and not (self.mods & row['mod_set']):
+            return False
+        blob = row['blob']
+        return all(t in blob for t in self.tokens)
+
+    def filterAcceptsRow(self, source_row, source_parent):
+        return self.accepts(self.sourceModel().rows[source_row], date.today())
+
+    def lessThan(self, left, right):
+        m = self.sourceModel()
+        return m.sort_key(left.row(), left.column()) < m.sort_key(right.row(), right.column())
+
+
+# ─────────────────────────────────────────────────────────────
+#  The page
+# ─────────────────────────────────────────────────────────────
+class LibraryPage(QWidget):
+    open_files = pyqtSignal(list, str, str)   # file paths, cache key, series uid to show first
+    message    = pyqtSignal(str)              # for the main window's status bar
+    _thumb_ready = pyqtSignal(int, str, object)
+
+    def __init__(self, library, tr, thumbs_dir, get_executor=None,
+                 discard_executor=None, log=None, parent=None, export_dir=None):
+        super().__init__(parent)
+        self._export_dir = str(export_dir) if export_dir else ''   # where Export starts: the program's folder
+        self._log = log or (lambda _msg: None)
+        self.setObjectName('LibraryPage')
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAcceptDrops(True)
+        self._library = library
+        self._tr = tr
+        self._thumbs_dir = str(thumbs_dir)
+        self._roots = {}                   # id -> root dict
+        self._view = ('quick', 'all')      # or ('root', id) / ('dir', id, 'sub/folder')
+        self._expanded = set()             # folder views whose subfolders are shown
+        self._detail_uid = None            # study the detail pane is showing
+        self._series_sig = None            # what the series strip is showing
+        self._filling = False              # detail widgets being set by code
+        self._thumb_gen = 0
+        self._thumb_jobs = []
+        self._thumb_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="lib-thumb")
+        self._thumb_ready.connect(self._on_thumb_ready)
+
+        self.scanner = LibraryScanner(library, get_executor, discard_executor, self)
+        self.scanner.progress.connect(self._on_scan_progress)
+        self.scanner.changed.connect(self.reload)
+        self.scanner.root_done.connect(self._on_root_done)
+        self.scanner.idle.connect(self._on_scan_idle)
+
+        self._build()
+        self.setStyleSheet(_STYLE)
+        self.retranslate()
+        threading.Thread(target=self._trim_thumbs, name="lib-thumb-trim", daemon=True).start()
+
+    # ── construction ──────────────────────────────────────────
+    def _build(self):
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(12, 12, 12, 12)
+        outer.setSpacing(12)
+
+        # sources
+        side = QVBoxLayout()
+        side.setSpacing(8)
+        self.tree = QTreeWidget()
+        self.tree.setColumnCount(2)
+        self.tree.setHeaderHidden(True)
+        self.tree.setRootIsDecorated(False)    # the two section headers have no arrow
+        self.tree.setIndentation(16)
+        self.tree.setExpandsOnDoubleClick(True)
+        self.tree.itemExpanded.connect(self._on_source_expanded)
+        self.tree.itemCollapsed.connect(self._on_source_collapsed)
+        self.tree.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.tree.header().setStretchLastSection(False)
+        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._source_menu)
+        self.tree.currentItemChanged.connect(self._on_source_changed)
+        side.addWidget(self.tree, 1)
+
+        self.scan_label = QLabel()
+        self.scan_label.setObjectName('dim')
+        self.scan_label.setWordWrap(True)
+        self.stop_btn = QPushButton()
+        self.stop_btn.clicked.connect(lambda: self.scanner.stop())
+        scan_row = QHBoxLayout()
+        scan_row.addWidget(self.scan_label, 1)
+        scan_row.addWidget(self.stop_btn)
+        self.scan_box = QWidget()
+        self.scan_box.setLayout(scan_row)
+        scan_row.setContentsMargins(0, 0, 0, 0)
+        self.scan_box.hide()
+        side.addWidget(self.scan_box)
+
+        self.add_btn = QPushButton()
+        self.add_btn.clicked.connect(self.add_folder_dialog)
+        self.more_btn = QPushButton("⋯")
+        self.more_btn.setFixedWidth(44)
+        self.more_btn.clicked.connect(self._more_menu)
+        row = QHBoxLayout()
+        row.addWidget(self.add_btn, 1)
+        row.addWidget(self.more_btn)
+        side.addLayout(row)
+        side_w = QWidget()
+        side_w.setLayout(side)
+        side.setContentsMargins(0, 0, 0, 0)
+        side_w.setFixedWidth(270)
+        outer.addWidget(side_w)
+
+        # filters
+        main = QVBoxLayout()
+        main.setSpacing(10)
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        self.search = QLineEdit()
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._on_search)
+        self.search.installEventFilter(self)
+        bar.addWidget(self.search, 1)
+        self._date_group = QButtonGroup(self)
+        self._date_chips = []
+        for days, key in ((None, 'lib_any_date'), (1, 'lib_today'),
+                          (7, 'lib_chip_7d'), (30, 'lib_chip_30d')):
+            b = self._chip()
+            b.setProperty('days', days)
+            b.setProperty('trkey', key)
+            self._date_group.addButton(b)
+            self._date_chips.append(b)
+            bar.addWidget(b)
+        self._date_chips[0].setChecked(True)
+        self._date_group.buttonClicked.connect(self._on_date_chip)
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.VLine)
+        sep.setStyleSheet("color:#2a2a2a;")
+        bar.addWidget(sep)
+        self._mod_bar = QHBoxLayout()
+        self._mod_bar.setSpacing(6)
+        self._mod_chips = {}
+        bar.addLayout(self._mod_bar)
+        main.addLayout(bar)
+
+        # study table
+        self.model = _StudyModel(self._tr, self)
+        self.proxy = _StudyProxy(self)
+        self.proxy.setSourceModel(self.model)
+        self.table = QTableView()
+        self.table.setModel(self.proxy)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setShowGrid(False)
+        self.table.setWordWrap(False)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.table.setIconSize(QSize(42, 18))
+        self.table.setSortingEnabled(True)
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(36)
+        self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        hh = self.table.horizontalHeader()
+        hh.setHighlightSections(False)
+        hh.setStretchLastSection(False)
+        hh.setMinimumSectionSize(40)
+        for col, width in ((C_STATUS, 58), (C_PATIENT, 170), (C_ID, 120), (C_SEXAGE, 96),
+                           (C_DATE, 116), (C_MOD, 76), (C_COUNTS, 124), (C_MEMO, 220),
+                           (C_LOC, 170)):
+            hh.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+            self.table.setColumnWidth(col, width)
+        hh.setSectionResizeMode(C_DESC, QHeaderView.ResizeMode.Stretch)
+        self.table.sortByColumn(C_DATE, Qt.SortOrder.DescendingOrder)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._study_menu)
+        self.table.doubleClicked.connect(lambda _i: self.open_current())
+        self.table.installEventFilter(self)
+        self._ime_tail = ''          # text being composed on the list, shown at the end of the search box
+        self.table.selectionModel().selectionChanged.connect(
+            lambda *_: self._select_timer.start())
+
+        self.empty_title = QLabel()
+        self.empty_title.setObjectName('title')
+        self.empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_body = QLabel()
+        self.empty_body.setObjectName('dim')
+        self.empty_body.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_btn = QPushButton()
+        self.empty_btn.setObjectName('primary')
+        self.empty_btn.clicked.connect(self.add_folder_dialog)
+        welcome = QVBoxLayout()
+        welcome.addStretch(1)
+        welcome.addWidget(self.empty_title)
+        welcome.addSpacing(6)
+        welcome.addWidget(self.empty_body)
+        welcome.addSpacing(14)
+        welcome.addWidget(self.empty_btn, 0, Qt.AlignmentFlag.AlignCenter)
+        welcome.addStretch(1)
+        welcome_w = QFrame()
+        welcome_w.setObjectName('pane')
+        welcome_w.setLayout(welcome)
+        self.note = QLabel()
+        self.note.setObjectName('bigdim')
+        self.note.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        note_l = QVBoxLayout()
+        note_l.addWidget(self.note)
+        note_w = QFrame()
+        note_w.setObjectName('pane')
+        note_w.setLayout(note_l)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.table)       # 0
+        self.stack.addWidget(welcome_w)        # 1: no folders yet
+        self.stack.addWidget(note_w)           # 2: nothing to list
+
+        # selected study: series and details
+        self.series = QListWidget()
+        self.series.setViewMode(QListView.ViewMode.IconMode)
+        self.series.setFlow(QListView.Flow.LeftToRight)
+        self.series.setWrapping(True)
+        self.series.setResizeMode(QListView.ResizeMode.Adjust)
+        self.series.setMovement(QListView.Movement.Static)
+        self.series.setIconSize(QSize(112, 112))
+        self.series.setGridSize(QSize(132, 144))
+        self.series.setUniformItemSizes(True)
+        self.series.setWordWrap(False)
+        self.series.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.series.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.series.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.series.itemDoubleClicked.connect(
+            lambda it: self.open_current(it.data(Qt.ItemDataRole.UserRole) or ''))
+        self._blank = QPixmap(THUMB_PX, THUMB_PX)
+        self._blank.fill(QColor('#1c1c1c'))
+
+        self.d_title = _ElideLabel()
+        self.d_title.setObjectName('title')
+        self.d_sub = _ElideLabel()
+        self.d_sub.setObjectName('dim')
+        self._status_group = QButtonGroup(self)
+        self._status_btns = {}
+        status_row = QHBoxLayout()
+        status_row.setSpacing(6)
+        for st in (STATUS_UNREAD, STATUS_ACTIVE, STATUS_DONE):
+            b = self._chip()
+            self._status_group.addButton(b, st)
+            self._status_btns[st] = b
+            status_row.addWidget(b)
+        self._status_group.idClicked.connect(self._on_status_clicked)
+        self.star_btn = QPushButton()
+        self.star_btn.setObjectName('star')
+        self.star_btn.setCheckable(True)
+        self.star_btn.clicked.connect(self._on_star_clicked)
+        status_row.addStretch(1)
+        status_row.addWidget(self.star_btn)
+        self.l_tags = QLabel()
+        self.l_tags.setObjectName('section')
+        self.tags = QLineEdit()
+        self.tags.editingFinished.connect(self._save_tags)
+        self.l_memo = QLabel()
+        self.l_memo.setObjectName('section')
+        self.memo = QPlainTextEdit()
+        self.memo.setTabChangesFocus(True)
+        self.memo.setMinimumHeight(64)
+        self.memo.textChanged.connect(self._on_memo_changed)
+        self._memo_timer = QTimer(self)
+        self._memo_timer.setSingleShot(True)
+        self._memo_timer.setInterval(700)
+        self._memo_timer.timeout.connect(self._save_memo)
+        self.l_loc = QLabel()
+        self.l_loc.setObjectName('section')
+        self.d_loc = _ElideLabel(Qt.TextElideMode.ElideMiddle)
+        self.d_loc.setObjectName('dim')
+        self.open_btn = QPushButton()
+        self.open_btn.setObjectName('primary')
+        self.open_btn.clicked.connect(lambda: self.open_selected())
+        self.reveal_btn = QPushButton()
+        self.reveal_btn.clicked.connect(self._reveal_current)
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        btn_row.addWidget(self.open_btn)
+        btn_row.addWidget(self.reveal_btn)
+        btn_row.addStretch(1)
+
+        top = Qt.AlignmentFlag.AlignTop
+        detail = QGridLayout()
+        detail.setContentsMargins(12, 10, 12, 12)
+        detail.setHorizontalSpacing(10)
+        detail.setVerticalSpacing(8)
+        detail.addWidget(self.d_title, 0, 0, 1, 2)
+        detail.addWidget(self.d_sub, 1, 0, 1, 2)
+        detail.addLayout(status_row, 2, 0, 1, 2)
+        detail.addWidget(self.l_tags, 3, 0)
+        detail.addWidget(self.tags, 3, 1)
+        detail.addWidget(self.l_memo, 4, 0, top)
+        detail.addWidget(self.memo, 4, 1)
+        detail.addWidget(self.l_loc, 5, 0, top)
+        detail.addWidget(self.d_loc, 5, 1)
+        detail.addLayout(btn_row, 6, 0, 1, 2)
+        detail.setColumnStretch(1, 1)
+        detail.setRowStretch(4, 1)
+        self.detail = QFrame()
+        self.detail.setObjectName('pane')
+        self.detail.setLayout(detail)
+        self.detail.setFixedWidth(370)
+
+        lower = QHBoxLayout()
+        lower.setContentsMargins(0, 0, 0, 0)
+        lower.setSpacing(10)
+        lower.addWidget(self.series, 1)
+        lower.addWidget(self.detail)
+        lower_w = QWidget()
+        lower_w.setLayout(lower)
+
+        split = QSplitter(Qt.Orientation.Vertical)
+        split.setChildrenCollapsible(False)
+        split.addWidget(self.stack)
+        split.addWidget(lower_w)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 2)
+        split.setSizes([620, 320])
+        main.addWidget(split, 1)
+        main_w = QWidget()
+        main_w.setLayout(main)
+        main.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(main_w, 1)
+
+        self._select_timer = QTimer(self)      # collapses bursts of arrow-key moves
+        self._select_timer.setSingleShot(True)
+        self._select_timer.setInterval(70)
+        self._select_timer.timeout.connect(self._show_current)
+
+        find = QShortcut(QKeySequence(QKeySequence.StandardKey.Find), self)
+        find.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        find.activated.connect(self._focus_search)
+
+    def _chip(self):
+        b = QPushButton()
+        b.setCheckable(True)
+        b.setProperty('chip', True)
+        b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        return b
+
+    def retranslate(self):
+        tr = self._tr
+        self.add_btn.setText(tr('lib_add_folder'))
+        self.more_btn.setToolTip(tr('lib_more_tip'))
+        self.stop_btn.setText(tr('lib_stop'))
+        self.search.setPlaceholderText(tr('lib_search_ph'))
+        for b in self._date_chips:
+            b.setText(tr(b.property('trkey')))
+        for st, b in self._status_btns.items():
+            b.setText(tr(_STATUS_KEYS[st]))
+        self.star_btn.setText(tr('lib_star'))
+        self.l_tags.setText(tr('lib_tags'))
+        self.tags.setPlaceholderText(tr('lib_tags_ph'))
+        self.l_memo.setText(tr('lib_memo'))
+        self.memo.setPlaceholderText(tr('lib_memo_ph'))
+        self.l_loc.setText(tr('lib_location'))
+        self.open_btn.setText(tr('lib_open'))
+        self.reveal_btn.setText(tr('lib_reveal'))
+        self.empty_title.setText(tr('lib_empty_title'))
+        self.empty_body.setText(tr('lib_empty_body'))
+        self.empty_btn.setText(tr('lib_add_folder'))
+        self.model.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, len(_COL_KEYS) - 1)
+        self.reload()
+
+    # ── data ──────────────────────────────────────────────────
+    def _prepare(self, r):
+        tr = self._tr
+        names, tips, online = [], [], False
+        for rid, _n in r['locations']:
+            root = self._roots.get(rid)
+            if root is None:
+                continue
+            sub = r['subdirs'].get(rid, '')
+            name = f"{root['name']} › {sub.replace('/', ' › ')}" if sub else root['name']
+            path = os.path.join(root['path'], *sub.split('/')) if sub else root['path']
+            if root['online']:
+                online = True
+                names.append(name)
+                tips.append(path)
+            else:
+                names.append(f"{name} ({tr('lib_offline')})")
+                tips.append(f"{path}  ({tr('lib_offline')})")
+        r['online'] = online
+        r['loc_text'] = ', '.join(names)
+        r['loc_tip'] = '\n'.join(tips)
+        r['sexage'] = ' / '.join(x for x in (r['sex'], r['age']) if x)
+        r['date_fmt'] = _fmt_day(r['study_date'])
+        r['day'] = _to_day(r['study_date'])
+        r['mod_text'] = '/'.join(r['modalities'])
+        r['mod_set'] = set(r['modalities'])
+        r['counts'] = f"{r['n_series']} / {r['n_images']:,}"
+        self._derive_text(r)
+        return r
+
+    @staticmethod
+    def _derive_text(r):
+        """Fields that depend on what the user typed (memo, tags)."""
+        first = r['comment'].strip().split('\n', 1)[0]
+        r['comment_line'] = '  ·  '.join(x for x in (first, r['tags']) if x)
+        r['blob'] = ' '.join((
+            r['patient_name'], r['patient_id'], r['description'], r['accession'],
+            r['comment'], r['tags'], r['mod_text'], r['date_fmt'], r['study_date'],
+            r['institution'], r['loc_text'])).casefold()
+
+    def reload(self):
+        """Re-read folders and studies, keeping the selection."""
+        keep = self._selected_uids()
+        current = self._current_uid()
+        self._roots = {r['id']: r for r in self._library.roots()}
+        rows = [self._prepare(r) for r in self._library.studies()]
+        if self._view[0] in ('root', 'dir') and self._view[1] not in self._roots:
+            self._view = ('quick', 'all')
+        elif self._view[0] == 'dir' and not any(
+                _StudyProxy.in_view(r, self._view, None) for r in rows):
+            self._view = ('root', self._view[1])     # the subfolder is gone
+        self._expanded = {v for v in self._expanded if v[1] in self._roots}
+        self.proxy.view = self._view
+        self.model.set_rows(rows)
+        self._rebuild_mod_chips(rows)
+        self._rebuild_sources()
+        self._restore_selection(keep, current)
+        self._update_stack()
+        self._select_timer.start()
+
+    def _rebuild_sources(self):
+        tr = self._tr
+        today = date.today()
+        rows = self.model.rows
+        bar = self.tree.verticalScrollBar()
+        scroll = bar.value()
+        self.tree.blockSignals(True)
+        self.tree.clear()
+        dim = QBrush(QColor('#8a8a8a'))
+
+        def section(text):
+            it = QTreeWidgetItem(self.tree, [text, ''])
+            it.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            f = it.font(0)
+            f.setBold(True)
+            f.setPixelSize(13)
+            it.setFont(0, f)
+            it.setForeground(0, dim)
+            return it
+
+        quick = section(tr('lib_quick'))
+        for key, label in _QUICK:
+            n = sum(1 for r in rows if _StudyProxy.in_view(r, ('quick', key), today))
+            self._source_entry(quick, tr(label), n, ('quick', key))
+        folders = section(tr('lib_folders'))
+        for root in self._roots.values():
+            view = ('root', root['id'])
+            it = self._source_entry(folders, root['name'], root['n_studies'], view)
+            it.setToolTip(0, root['path'])
+            if not root['online']:
+                it.setText(0, f"{root['name']}  ({tr('lib_offline')})")
+                f = it.font(0)
+                f.setItalic(True)
+                it.setFont(0, f)
+                it.setForeground(0, QBrush(QColor('#6a6a6a')))
+            self._attach_dirs(it, view, _dir_tree(rows, root['id']))
+        quick.setExpanded(True)
+        folders.setExpanded(True)
+        self.tree.blockSignals(False)
+        # The list is rebuilt on every change (a scan in progress, a status
+        # click): leave a long folder tree where the user had scrolled it.
+        self.tree.doItemsLayout()
+        bar.setValue(scroll)
+
+    def _source_entry(self, parent, text, count, view):
+        it = QTreeWidgetItem(parent, [text, f"{count:,}"])
+        it.setData(0, Qt.ItemDataRole.UserRole, view)
+        it.setForeground(1, QBrush(QColor('#8a8a8a')))
+        it.setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        if view == self._view:
+            self.tree.setCurrentItem(it)
+        return it
+
+    def _attach_dirs(self, item, view, node):
+        """Give a folder entry its subfolders.  They are created only once the
+        entry is open: a folder with thousands of study folders below it costs
+        nothing until someone looks inside."""
+        if not node.kids:
+            return
+        item.setData(0, Qt.ItemDataRole.UserRole + 1, node)
+        cur = self._view
+        below = (cur[0] == 'dir' and cur[1] == view[1]
+                 and (view[0] == 'root' or cur[2].startswith(view[2] + '/')))
+        if view in self._expanded or below:
+            self._fill_dirs(item)
+            item.setExpanded(True)
+        else:
+            item.setChildIndicatorPolicy(
+                QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
+
+    def _fill_dirs(self, item):
+        view = item.data(0, Qt.ItemDataRole.UserRole)
+        node = item.data(0, Qt.ItemDataRole.UserRole + 1)
+        if node is None or item.childCount():
+            return
+        rid = view[1]
+        root = self._roots.get(rid)
+        for label, path, kid in _dir_children(node, view[2] if view[0] == 'dir' else ''):
+            child_view = ('dir', rid, path)
+            it = self._source_entry(item, label, kid.n, child_view)
+            if root is not None:
+                it.setToolTip(0, os.path.join(root['path'], *path.split('/')))
+                if not root['online']:
+                    it.setForeground(0, QBrush(QColor('#6a6a6a')))
+            self._attach_dirs(it, child_view, kid)
+
+    def _on_source_expanded(self, item):
+        view = item.data(0, Qt.ItemDataRole.UserRole)
+        if view and view[0] in ('root', 'dir'):
+            self._expanded.add(view)
+            self.tree.blockSignals(True)
+            self._fill_dirs(item)
+            self.tree.blockSignals(False)
+
+    def _on_source_collapsed(self, item):
+        view = item.data(0, Qt.ItemDataRole.UserRole)
+        if view:
+            self._expanded.discard(view)
+        else:
+            item.setExpanded(True)             # section headers stay open
+
+    def _rebuild_mod_chips(self, rows):
+        counts = {}
+        for r in rows:
+            for m in r['modalities']:
+                counts[m] = counts.get(m, 0) + 1
+        wanted = [m for m, _n in sorted(counts.items(), key=lambda x: (-x[1], x[0]))][:7]
+        if wanted == list(self._mod_chips):
+            return
+        checked = {m for m, b in self._mod_chips.items() if b.isChecked()}
+        for b in self._mod_chips.values():
+            self._mod_bar.removeWidget(b)
+            b.deleteLater()
+        self._mod_chips = {}
+        for m in wanted:
+            b = self._chip()
+            b.setText(m)
+            b.setChecked(m in checked)
+            b.clicked.connect(self._on_mod_chip)
+            self._mod_bar.addWidget(b)
+            self._mod_chips[m] = b
+        self.proxy.mods = {m for m in checked if m in self._mod_chips}
+
+    def _composing_on_list(self):
+        return bool(self._ime_tail) and self.window().focusWidget() is self.table
+
+    def _update_stack(self):
+        if not self._roots:
+            self.stack.setCurrentIndex(1)
+        elif self.proxy.rowCount() == 0:
+            if self._composing_on_list():
+                # "ㄱ" matches nothing, "김" will.  Swapping the list for the
+                # "no studies match" page here would hide the widget that has
+                # the focus: the syllable breaks up and the keyboard goes dead.
+                # The list stays, empty, until the composition ends
+                # (_compose_search calls this again).
+                return
+            busy = self.scanner.busy() and not self.model.rows
+            self.note.setText(self._tr('lib_indexing' if busy else 'lib_no_match'))
+            self.stack.setCurrentIndex(2)
+        else:
+            self.stack.setCurrentIndex(0)
+
+    # ── selection ─────────────────────────────────────────────
+    def _row_at(self, proxy_index):
+        if not proxy_index.isValid():
+            return None
+        return self.model.rows[self.proxy.mapToSource(proxy_index).row()]
+
+    def _selected_rows(self):
+        sm = self.table.selectionModel()
+        return [self._row_at(i) for i in sm.selectedRows()]
+
+    def _selected_uids(self):
+        return [r['study_uid'] for r in self._selected_rows()]
+
+    def _current_row(self):
+        sm = self.table.selectionModel()
+        idx = self.table.currentIndex()
+        if idx.isValid() and sm.isRowSelected(idx.row(), QModelIndex()):
+            return self._row_at(idx)
+        rows = self._selected_rows()
+        return rows[0] if rows else None
+
+    def _current_uid(self):
+        r = self._current_row()
+        return r['study_uid'] if r else None
+
+    def _restore_selection(self, uids, current):
+        sm = self.table.selectionModel()
+        sm.blockSignals(True)
+        sm.clearSelection()
+        flags = (QItemSelectionModel.SelectionFlag.Select
+                 | QItemSelectionModel.SelectionFlag.Rows)
+        cur_idx = None
+        for uid in uids:
+            i = self.model.row_of(uid)
+            if i < 0:
+                continue
+            idx = self.proxy.mapFromSource(self.model.index(i, 0))
+            if idx.isValid():
+                sm.select(idx, flags)
+                if uid == current:
+                    cur_idx = idx
+        if cur_idx is not None:
+            sm.setCurrentIndex(cur_idx, QItemSelectionModel.SelectionFlag.NoUpdate)
+        sm.blockSignals(False)
+        self.table.viewport().update()
+
+    def _select_first_if_none(self):
+        if self.proxy.rowCount() and not self.table.selectionModel().hasSelection():
+            self.table.selectRow(0)
+
+    # ── filters ───────────────────────────────────────────────
+    def _refilter(self):
+        self.proxy.invalidate()
+        self._update_stack()
+        self._select_timer.start()
+
+    def _on_source_changed(self, item, _prev):
+        view = item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
+        if not view or view == self._view:
+            return
+        self._view = view
+        self.proxy.view = view
+        self._refilter()
+
+    def _on_search(self, text):
+        self.proxy.tokens = text.casefold().split()
+        self._refilter()
+
+    def _on_date_chip(self, button):
+        self.proxy.days = button.property('days')
+        self._refilter()
+
+    def _on_mod_chip(self):
+        self.proxy.mods = {m for m, b in self._mod_chips.items() if b.isChecked()}
+        self._refilter()
+
+    def _focus_search(self):
+        self.search.setFocus()
+        self.search.selectAll()
+
+    def focus_list(self):
+        self.table.setFocus()
+        self._select_first_if_none()
+
+    # ── detail pane ───────────────────────────────────────────
+    def _show_current(self):
+        rows = self._selected_rows()
+        row = self._current_row()
+        # The list is rebuilt while a scan runs; if the same study is still
+        # selected, a field the user is typing in must be left alone.
+        same = row is not None and row['study_uid'] == self._detail_uid
+        if not same:
+            self._flush_edits()
+        self._filling = True
+        try:
+            enabled = row is not None
+            for w in (self.tags, self.memo, self.star_btn, self.reveal_btn,
+                      *self._status_btns.values()):
+                w.setEnabled(enabled)
+            if row is None:
+                self._detail_uid = None
+                self.d_title.setText('')
+                self.d_sub.setText(self._tr('lib_no_selection') if self._roots else '')
+                self.d_loc.setText('')
+                self.tags.clear()
+                self.memo.clear()
+                self.star_btn.setChecked(False)
+                self._check_status(None)
+                self.open_btn.setEnabled(False)
+                self._set_series(None)
+                return
+            self._detail_uid = row['study_uid']
+            if len(rows) > 1:
+                self.d_title.setText(self._tr('lib_n_selected').format(n=len(rows)))
+            else:
+                self.d_title.setText(row['patient_name'] or '—')
+            self.d_sub.setText('  ·  '.join(x for x in (
+                row['patient_id'], row['sexage'], row['date_fmt'], row['mod_text'],
+                row['description']) if x))
+            self.d_loc.setText(row['loc_tip'])
+            if not (same and self.tags.hasFocus()):
+                self.tags.setText(row['tags'])
+            if not (same and self.memo.hasFocus()) and self.memo.toPlainText() != row['comment']:
+                self.memo.setPlainText(row['comment'])
+            self.star_btn.setChecked(row['flagged'])
+            self._check_status(row['status'])
+            self.open_btn.setEnabled(row['online'])
+            self.reveal_btn.setEnabled(row['online'])
+            self._set_series(row)
+        finally:
+            self._filling = False
+
+    def _check_status(self, status):
+        self._status_group.setExclusive(False)
+        for st, b in self._status_btns.items():
+            b.setChecked(st == status)
+        self._status_group.setExclusive(True)
+
+    def _apply(self, uids, **changes):
+        """Update rows after an edit without rebuilding the table."""
+        for uid in uids:
+            i = self.model.row_of(uid)
+            if i < 0:
+                continue
+            self.model.rows[i].update(changes)
+            self._derive_text(self.model.rows[i])
+            self.model.touch(i)
+        self._rebuild_sources()
+
+    def _on_status_clicked(self, status):
+        uids = self._selected_uids()
+        if uids:
+            self._library.set_status(uids, status)
+            self._apply(uids, status=status)
+
+    def _on_star_clicked(self, checked):
+        uids = self._selected_uids()
+        if uids:
+            self._library.set_flagged(uids, checked)
+            self._apply(uids, flagged=bool(checked))
+
+    def _save_tags(self):
+        uid = self._detail_uid
+        if self._filling or uid is None:
+            return
+        i = self.model.row_of(uid)
+        if i < 0 or self.model.rows[i]['tags'] == self.tags.text().strip():
+            return
+        saved = self._library.set_tags(uid, self.tags.text())
+        self._apply([uid], tags=saved)
+        if not self.tags.hasFocus():
+            self.tags.setText(saved)
+
+    def _on_memo_changed(self):
+        if not self._filling and self._detail_uid is not None:
+            self._memo_timer.start()
+
+    def _save_memo(self):
+        self._memo_timer.stop()
+        uid = self._detail_uid
+        if uid is None:
+            return
+        i = self.model.row_of(uid)
+        text = self.memo.toPlainText()
+        if i < 0 or self.model.rows[i]['comment'] == text:
+            return
+        self._library.set_comment(uid, text)
+        self._apply([uid], comment=text)
+
+    def _flush_edits(self):
+        """Save a memo or tag edit still pending for the study being left."""
+        if self._memo_timer.isActive():
+            self._save_memo()
+        if self._detail_uid is not None and self.tags.isModified():
+            self._save_tags()
+            self.tags.setModified(False)
+
+    # ── series strip and thumbnails ───────────────────────────
+    def _thumb_file(self, series_uid):
+        name = hashlib.sha1(series_uid.encode('utf-8', 'replace')).hexdigest()[:24]
+        return os.path.join(self._thumbs_dir, name + '.png')
+
+    def _set_series(self, row):
+        rid, online = None, False
+        if row is not None:
+            prefer = self._view[1] if self._view[0] in ('root', 'dir') else None
+            rid = self._library.pick_root(row['locations'], prefer)
+            online = rid is not None
+            if not online:
+                rid = row['locations'][0][0]  # still list the series, from the index
+        sig = None if row is None else (row['study_uid'], rid, online,
+                                        row['n_series'], row['n_images'])
+        if sig == self._series_sig:
+            return                            # same study, nothing changed
+        self._series_sig = sig
+        self._thumb_gen += 1
+        for fut in self._thumb_jobs:
+            fut.cancel()
+        self._thumb_jobs = []
+        self.series.clear()
+        if row is None:
+            return
+        gen = self._thumb_gen
+        for s in self._library.series_of(row['study_uid'], rid):
+            num = '' if s['number'] is None else f"[{s['number']}] "
+            label = f"{num}{s['description'] or s['modality'] or ''}".strip()
+            it = QListWidgetItem(QIcon(self._blank), label or '—')
+            it.setData(Qt.ItemDataRole.UserRole, s['series_uid'])
+            it.setToolTip(f"{label}\n{self._tr('lib_n_images').format(n=s['n_images'])}"
+                          f"  {s['modality']}")
+            self.series.addItem(it)
+            cached = self._thumb_file(s['series_uid'])
+            if os.path.exists(cached):
+                pix = QPixmap(cached)
+                if not pix.isNull():
+                    it.setIcon(QIcon(pix))
+                    continue
+            if online:
+                fut = self._thumb_pool.submit(_thumbnail_gray8, s['mid_path'])
+                fut.add_done_callback(
+                    lambda f, gen=gen, uid=s['series_uid']: self._thumb_done(f, gen, uid))
+                self._thumb_jobs.append(fut)
+
+    def _thumb_done(self, fut, gen, series_uid):
+        # Runs on a pool thread: only hand the bytes to the GUI thread.
+        if fut.cancelled():
+            return
+        try:
+            raw = fut.result()
+        except Exception:
+            raw = None
+        try:
+            self._thumb_ready.emit(gen, series_uid, raw)
+        except RuntimeError:
+            pass                              # page already destroyed
+
+    def _on_thumb_ready(self, gen, series_uid, raw):
+        if raw is None:
+            return
+        w, h, data = raw
+        img = QImage(data, w, h, w, QImage.Format.Format_Grayscale8)
+        pix = QPixmap.fromImage(img.copy()).scaled(
+            THUMB_PX, THUMB_PX, Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation)
+        try:
+            os.makedirs(self._thumbs_dir, exist_ok=True)
+            pix.save(self._thumb_file(series_uid), 'PNG')
+        except Exception:
+            pass
+        if gen != self._thumb_gen:
+            return
+        for i in range(self.series.count()):
+            it = self.series.item(i)
+            if it.data(Qt.ItemDataRole.UserRole) == series_uid:
+                it.setIcon(QIcon(pix))
+                break
+
+    def _trim_thumbs(self):
+        """Keep the thumbnail folder from growing without bound."""
+        try:
+            files = [e for e in os.scandir(self._thumbs_dir) if e.name.endswith('.png')]
+            if len(files) <= _THUMB_KEEP:
+                return
+            files.sort(key=lambda e: e.stat().st_mtime)
+            for e in files[:len(files) - _THUMB_TRIM_TO]:
+                os.remove(e.path)
+        except OSError:
+            pass
+
+    # ── opening ───────────────────────────────────────────────
+    def open_selected(self):
+        """Enter on the list: every selected study opens in a viewer tab of its
+        own.  The one with the keyboard focus goes last, so it ends up shown."""
+        rows = self._selected_rows()
+        current = self._current_row()
+        if current is None or len(rows) <= 1:
+            self.open_current()
+            return
+        self._flush_edits()
+        others = [r for r in rows if r is not current]
+        for row in others[:_OPEN_MANY_MAX - 1] + [current]:
+            self._open_row(row)
+        if len(others) > _OPEN_MANY_MAX - 1:
+            self.message.emit(self._tr('lib_msg_open_many').format(n=_OPEN_MANY_MAX))
+
+    def open_current(self, series_uid=''):
+        self._flush_edits()
+        row = self._current_row()
+        if row is not None:
+            self._open_row(row, series_uid)
+
+    def _open_row(self, row, series_uid=''):
+        prefer = self._view[1] if self._view[0] in ('root', 'dir') else None
+        rid = self._library.pick_root(row['locations'], prefer)
+        if rid is not None and not self._library.check_root(rid):
+            self.reload()                     # unplugged since the last scan
+            rid = None
+        if rid is None:
+            self.message.emit(self._tr('lib_msg_offline').format(
+                name=', '.join(self._root_name(r) for r, _n in row['locations'])))
+            return
+        paths = self._library.study_files(row['study_uid'], rid)
+        if not paths:
+            return
+        uid = row['study_uid']
+        self._library.mark_opened(uid)
+        if row['status'] == STATUS_UNREAD:
+            self._apply([uid], status=STATUS_ACTIVE)
+            if uid == self._detail_uid:
+                self._check_status(STATUS_ACTIVE)
+        self.open_files.emit(paths, f"study:{uid}@{rid}", series_uid)
+
+    def _study_folder(self, row):
+        prefer = self._view[1] if self._view[0] in ('root', 'dir') else None
+        rid = self._library.pick_root(row['locations'], prefer)
+        if rid is None:
+            return None
+        paths = self._library.study_files(row['study_uid'], rid)
+        if not paths:
+            return None
+        try:
+            return os.path.commonpath([os.path.dirname(p) for p in paths])
+        except ValueError:
+            return os.path.dirname(paths[0])
+
+    def _reveal_current(self):
+        row = self._current_row()
+        folder = self._study_folder(row) if row else None
+        if folder:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+
+    def _study_menu(self, pos):
+        if self._current_row() is None:
+            return
+        tr = self._tr
+        row = self._current_row()
+        menu = QMenu(self)
+        a_open = menu.addAction(tr('lib_open'))
+        a_open.setEnabled(row['online'])
+        menu.addSeparator()
+        acts = {}
+        for st in (STATUS_UNREAD, STATUS_ACTIVE, STATUS_DONE):
+            acts[menu.addAction(f"{tr('lib_status')}: {tr(_STATUS_KEYS[st])}")] = st
+        a_star = menu.addAction(tr('lib_star'))
+        a_star.setCheckable(True)
+        a_star.setChecked(row['flagged'])
+        menu.addSeparator()
+        a_reveal = menu.addAction(tr('lib_reveal'))
+        a_reveal.setEnabled(row['online'])
+        chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
+        if chosen is a_open:
+            self.open_selected()
+        elif chosen in acts:
+            self._on_status_clicked(acts[chosen])
+            self._check_status(acts[chosen])
+        elif chosen is a_star:
+            self._on_star_clicked(a_star.isChecked())
+            self.star_btn.setChecked(a_star.isChecked())
+        elif chosen is a_reveal:
+            self._reveal_current()
+
+    # ── folders ───────────────────────────────────────────────
+    def _paused(self, fn):
+        """Run fn with no scan in progress, then resume scanning if one was."""
+        was_busy = self.scanner.busy()
+        self.scanner.stop(wait=True)
+        try:
+            return fn()
+        finally:
+            if was_busy:
+                self.scanner.enqueue([r['id'] for r in self._library.roots()])
+
+    def add_folder_dialog(self):
+        path = QFileDialog.getExistingDirectory(self, self._tr('lib_add_folder_title'))
+        if path:
+            self.add_folders([path])
+
+    def add_folders(self, paths):
+        tr = self._tr
+        new_ids = []
+        for path in paths:
+            rid, outcome, detail = self._paused(lambda p=path: self._library.add_root(p))
+            name = os.path.basename(os.path.normpath(path)) or path
+            if outcome == 'exists':
+                self.message.emit(tr('lib_msg_exists').format(name=detail))
+            elif outcome == 'inside':
+                self.message.emit(tr('lib_msg_inside').format(name=detail))
+            else:
+                new_ids.append(rid)
+                if outcome == 'merged':
+                    self.message.emit(tr('lib_msg_merged').format(n=detail, name=name))
+                else:
+                    self.message.emit(tr('lib_msg_added').format(name=name))
+        if new_ids:
+            self._view = ('root', new_ids[-1])
+            self.proxy.view = self._view
+        self.reload()
+        if new_ids:
+            self.rescan(new_ids)
+
+    def rescan(self, root_ids=None):
+        ids = list(root_ids) if root_ids is not None else list(self._roots)
+        if ids:
+            self.scanner.enqueue(ids)
+            self._update_stack()
+
+    def has_folders(self):
+        return bool(self._roots)
+
+    def start(self):
+        """Called once after the window is up: refresh every folder's index."""
+        self.rescan()
+
+    def shutdown(self):
+        self._flush_edits()
+        self.scanner.stop(wait=True, timeout=3.0)
+        self._thumb_pool.shutdown(wait=False, cancel_futures=True)
+
+    def _source_menu(self, pos):
+        item = self.tree.itemAt(pos)
+        view = item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
+        if not view or view[0] not in ('root', 'dir'):
+            return
+        root = self._roots.get(view[1])
+        if root is None:
+            return
+        tr = self._tr
+        menu = QMenu(self)
+        a_scan = menu.addAction(tr('lib_rescan'))
+        a_reveal = menu.addAction(tr('lib_reveal'))
+        a_reveal.setEnabled(root['online'])
+        a_rename = a_remove = None
+        if view[0] == 'root':                  # a subfolder is not registered itself
+            menu.addSeparator()
+            a_rename = menu.addAction(tr('lib_rename'))
+            a_remove = menu.addAction(tr('lib_remove'))
+        chosen = menu.exec(self.tree.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
+        if chosen is a_scan:
+            self.rescan([root['id']])
+        elif chosen is a_reveal:
+            folder = root['path']
+            if view[0] == 'dir':
+                folder = os.path.join(folder, *view[2].split('/'))
+            QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+        elif chosen is a_rename:
+            name, ok = QInputDialog.getText(self, tr('lib_rename'), tr('lib_rename_label'),
+                                            text=root['name'])
+            if ok and name.strip():
+                self._library.rename_root(root['id'], name)
+                self.reload()
+        elif chosen is a_remove:
+            if QMessageBox.question(
+                    self, tr('lib_remove'),
+                    tr('lib_remove_confirm').format(name=root['name'])
+            ) == QMessageBox.StandardButton.Yes:
+                self.remove_folder(root['id'])
+
+    def _more_menu(self):
+        tr = self._tr
+        menu = QMenu(self)
+        a_all = menu.addAction(tr('lib_rescan_all'))
+        a_rebuild = menu.addAction(tr('lib_rebuild'))
+        menu.addSeparator()
+        a_export = menu.addAction(tr('lib_export'))
+        a_import = menu.addAction(tr('lib_import'))
+        menu.addSeparator()
+        a_wipe = menu.addAction(tr('lib_wipe'))
+        menu.addSeparator()
+        menu.addAction(tr('lib_db_file').format(path=self._library.db_path)).setEnabled(False)
+        for a in (a_all, a_rebuild, a_export):
+            a.setEnabled(bool(self._roots))
+        chosen = menu.exec(self.more_btn.mapToGlobal(self.more_btn.rect().topLeft()))
+        if chosen is a_all:
+            self.rescan()
+        elif chosen is a_rebuild:
+            self.rebuild_index()
+        elif chosen is a_export:
+            self.export_dialog()
+        elif chosen is a_import:
+            self.import_dialog()
+        elif chosen is a_wipe:
+            if QMessageBox.warning(
+                    self, tr('lib_wipe'), tr('lib_wipe_confirm'),
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel
+            ) == QMessageBox.StandardButton.Yes:
+                self.wipe_all()
+
+    # ── export / import ───────────────────────────────────────
+    def export_dialog(self):
+        tr = self._tr
+        folder = QFileDialog.getExistingDirectory(self, tr('lib_export_title'), self._export_dir)
+        if not folder:
+            return
+        dest = os.path.join(folder, PORTABLE_NAME)
+        in_use = os.path.normcase(os.path.abspath(dest)) == os.path.normcase(
+            os.path.abspath(self._library.db_path))
+        if os.path.exists(dest) and not in_use:
+            if QMessageBox.question(
+                    self, tr('lib_export'), tr('lib_export_overwrite').format(path=dest)
+            ) != QMessageBox.StandardButton.Yes:
+                return
+        path = self.export_library(dest)
+        if path:
+            QMessageBox.information(self, tr('lib_export'),
+                                    tr('lib_export_done').format(path=path))
+
+    def export_library(self, dest):
+        """Write a copy of the library to `dest` -> its path, or None."""
+        self._flush_edits()
+        try:
+            path = self._library.export_to(dest)
+        except ValueError:
+            self.message.emit(self._tr('lib_msg_same_file'))
+            return None
+        except (OSError, sqlite3.Error) as exc:
+            self.message.emit(self._tr('lib_msg_export_failed').format(error=exc))
+            return None
+        if self._export_dir and os.path.normcase(path) == os.path.normcase(
+                os.path.join(os.path.abspath(self._export_dir), PORTABLE_NAME)):
+            # This file is what the program opens from now on.  Carry on in it
+            # at once, or what is entered until the next start would stay
+            # behind in the library that was in use.
+            try:
+                self.use_library(Library(path, set_aside=False))
+            except (OSError, sqlite3.Error) as exc:
+                self.message.emit(self._tr('lib_msg_export_failed').format(error=exc))
+                return None
+            self.message.emit(self._tr('lib_msg_switched').format(path=path))
+        else:
+            self.message.emit(self._tr('lib_msg_exported').format(path=path))
+        return path
+
+    def use_library(self, library):
+        """Continue in another library file (an exact copy of the one in use)."""
+        self._flush_edits()
+        self.scanner.stop(wait=True)
+        old, self._library = self._library, library
+        self.scanner._library = library
+        old.close()
+        self.reload()
+        self.rescan()
+
+    def import_dialog(self):
+        path, _filter = QFileDialog.getOpenFileName(
+            self, self._tr('lib_import_title'), self._export_dir,
+            "HwangViewer library (*.db);;*.* (*)")
+        if path:
+            self.import_library(path)
+
+    def import_library(self, path):
+        """Merge another library file into this one, then scan what it added."""
+        self._flush_edits()
+        try:
+            res = self._paused(lambda: self._library.import_from(path))
+        except ValueError as exc:
+            same = os.path.normcase(os.path.abspath(path)) == os.path.normcase(
+                os.path.abspath(self._library.db_path))
+            self.message.emit(self._tr('lib_msg_same_file') if same else
+                              self._tr('lib_msg_import_failed').format(error=exc))
+            return False
+        except (OSError, sqlite3.Error) as exc:
+            self.reload()                  # folders added before it failed are shown
+            self.message.emit(self._tr('lib_msg_import_failed').format(error=exc))
+            return False
+        self.reload()
+        self.message.emit(self._tr('lib_msg_imported').format(
+            n=len(res['roots']), entries=res['entries']))
+        if res['scan']:
+            self.rescan(res['scan'])
+        return True
+
+    def remove_folder(self, root_id):
+        """Take a folder off the list.  Its files are not touched."""
+        self._flush_edits()
+        self._paused(lambda: self._library.remove_root(root_id))
+        self.reload()
+
+    def rebuild_index(self):
+        """Throw the index away and read every folder again.  Status, stars,
+        memos and tags are kept."""
+        self._flush_edits()
+        self.scanner.stop(wait=True)
+        self._library.clear_index()
+        self.reload()
+        self.rescan()
+
+    def wipe_all(self):
+        """Erase everything the library stored on this PC: folder list, index,
+        user entries, thumbnails.  DICOM files are not touched."""
+        self._memo_timer.stop()
+        self._detail_uid = None
+        self.scanner.stop(wait=True)
+        self._library.wipe()
+        try:
+            for e in os.scandir(self._thumbs_dir):
+                if e.name.endswith('.png'):
+                    os.remove(e.path)
+        except OSError:
+            pass
+        self._view = ('quick', 'all')
+        self.proxy.view = self._view
+        self.reload()
+
+    # ── scan feedback ─────────────────────────────────────────
+    def _root_name(self, rid):
+        root = self._roots.get(rid)
+        return root['name'] if root else ''
+
+    def _on_scan_progress(self, rid, done, total):
+        name = self._root_name(rid)
+        if total <= 0:
+            text = self._tr('lib_scan_listing').format(name=name)
+        else:
+            text = self._tr('lib_scan_reading').format(
+                name=name, done=f"{done:,}", total=f"{total:,}")
+        self.scan_label.setText(text)
+        self.scan_box.show()
+
+    def _on_root_done(self, rid, res):
+        name = self._root_name(rid)
+        # Counts only: folder names can carry patient names.
+        self._log("[LIBRARY] scan folder #{}: {} files, {} read, {} added, {} removed, "
+                  "{:.2f}s{}{}{}".format(
+                      rid, res.get('files', 0), res.get('read', 0), res.get('added', 0),
+                      res.get('removed', 0), res.get('seconds', 0.0),
+                      "  [offline]" if res.get('offline') else "",
+                      "  [stopped]" if res.get('cancelled') else "",
+                      f"  [workers failed: {res['pool_error']}]" if res.get('pool_error')
+                      else ("  [error]" if res.get('error') else "")))
+        self.reload()
+        if res.get('offline'):
+            self.message.emit(self._tr('lib_msg_root_offline').format(name=name))
+        elif res.get('added') or res.get('removed'):
+            self.message.emit(self._tr('lib_msg_scan_done').format(
+                name=name, added=f"{res['added']:,}", removed=f"{res['removed']:,}"))
+
+    def _on_scan_idle(self):
+        self.scan_box.hide()
+        self.reload()
+
+    # ── keys, drops ───────────────────────────────────────────
+    def _compose_search(self, commit, preedit):
+        """Text from an input method (Hangul, kana, pinyin...) typed on the
+        list goes to the end of the search box: what is finished (`commit`)
+        for good, what is still being composed (`preedit`) until the next
+        event replaces it.  The list is filtered while a syllable is composed."""
+        text = self.search.text()
+        if self._ime_tail and text.endswith(self._ime_tail):
+            text = text[:-len(self._ime_tail)]
+        text += commit + preedit
+        self._ime_tail = preedit
+        if commit and not preedit and self.window().focusWidget() is self.table:
+            # Nothing is being composed any more: carry on in the search box,
+            # as after a Latin letter.  Not earlier -- moving the focus while a
+            # syllable is composed would break it up.  (Not at all when the
+            # focus has gone elsewhere: that is what ended the composition.)
+            # Before the text is set: if it matches nothing the list is hidden,
+            # and the focus must not be on it then.
+            self.search.setFocus()
+        if text != self.search.text():
+            self.search.setText(text)
+        if not preedit:
+            self._update_stack()      # the "no match" page was held back while composing
+
+    def _ime_rect(self):
+        """Where the search box's cursor is, in the list's coordinates: an
+        input method puts its candidate window there."""
+        r = self.search.cursorRect()
+        return QRect(self.table.mapFromGlobal(self.search.mapToGlobal(r.topLeft())), r.size())
+
+    def eventFilter(self, obj, ev):
+        if obj is self.table:
+            # A list with nothing to edit switches the input method off, so
+            # the first Hangul key arrived as a Latin letter ("c" for "ㅊ").
+            # Keep it on, and put what is composed into the search box.
+            if ev.type() == QEvent.Type.InputMethodQuery:
+                asked = ev.queries()
+                if asked & Qt.InputMethodQuery.ImEnabled:
+                    ev.setValue(Qt.InputMethodQuery.ImEnabled, True)
+                if asked & Qt.InputMethodQuery.ImCursorRectangle:
+                    ev.setValue(Qt.InputMethodQuery.ImCursorRectangle, self._ime_rect())
+                ev.accept()
+                return True
+            if ev.type() == QEvent.Type.InputMethod:
+                self._compose_search(ev.commitString(), ev.preeditString())
+                ev.accept()
+                return True
+            if ev.type() == QEvent.Type.FocusIn:
+                # No composition survives the list losing the focus; if its
+                # last event never came, forget what was left of it.
+                self._ime_tail = ''
+        if ev.type() == QEvent.Type.KeyPress:
+            key = ev.key()
+            if obj is self.table:
+                if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                    self.open_selected()
+                    return True
+                if key == Qt.Key.Key_Escape and self.search.text():
+                    self.search.clear()
+                    return True
+                text = ev.text()
+                plain = not (ev.modifiers() & (Qt.KeyboardModifier.ControlModifier
+                                               | Qt.KeyboardModifier.AltModifier
+                                               | Qt.KeyboardModifier.MetaModifier))
+                if plain and text and text.isprintable() and not text.isspace():
+                    self.search.setFocus()        # start typing = start searching
+                    self.search.insert(text)
+                    return True
+                if key == Qt.Key.Key_Backspace and plain and self.search.text():
+                    self.search.setFocus()        # ...and take back what was typed here
+                    self.search.backspace()
+                    return True
+            elif obj is self.search:
+                # Only to a list that is shown.  Hidden behind "no studies
+                # match" it would keep the request and take the focus later,
+                # in the middle of typing, when the search matches again.
+                listed = self.stack.currentWidget() is self.table
+                if key in (Qt.Key.Key_Down, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                    if listed:
+                        self.focus_list()
+                    return True
+                if key == Qt.Key.Key_Escape:
+                    if self.search.text():
+                        self.search.clear()
+                    elif listed:
+                        self.focus_list()
+                    return True
+        return super().eventFilter(obj, ev)
+
+    @staticmethod
+    def _dropped_folders(event):
+        md = event.mimeData()
+        if not md.hasUrls():
+            return []
+        return [u.toLocalFile() for u in md.urls()
+                if u.isLocalFile() and os.path.isdir(u.toLocalFile())]
+
+    def dragEnterEvent(self, event):
+        # Folders are registered here; files fall through to the main window,
+        # which opens them in the viewer.
+        if self._dropped_folders(event):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        folders = self._dropped_folders(event)
+        if folders:
+            event.acceptProposedAction()
+            self.add_folders(folders)
+        else:
+            event.ignore()
