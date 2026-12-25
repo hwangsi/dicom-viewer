@@ -311,15 +311,22 @@ def _texts(ds, tag):
     return [str(v).strip() for v in _values(ds[tag])] if tag in ds else []
 
 
+def _filled(ds, tag):
+    """Whether an attribute is there and has a value.  Many devices write what
+    does not apply to an image as an empty attribute (Philips MR: a Conversion
+    Type, as of a digitised film), so being there says nothing."""
+    return tag in ds and not ds[tag].is_empty
+
+
 def why_not(ds):
     """'' when an image can be copied, else the reason to leave it out."""
-    if not any(t in ds for t in _PIXEL_TAGS) or 'Rows' not in ds:
+    if not any(_filled(ds, t) for t in _PIXEL_TAGS) or not _filled(ds, 0x00280010):
         return R_NO_IMAGE
     if 'YES' in (t.upper() for t in _texts(ds, 0x00280301)):
         return R_MARKED
     sop_class = ''.join(_texts(ds, 0x00080016)[:1])
     if (sop_class == _CAPTURE_CLASS or sop_class.startswith(_CAPTURE_CLASS + '.')
-            or 'ConversionType' in ds
+            or _filled(ds, 0x00080064)                  # Conversion Type
             or any(_CAPTURE_TYPE.search(t) for t in _texts(ds, 0x00080008))
             or any(_CAPTURE_TEXT.search(t) for t in _texts(ds, 0x0008103E))):
         return R_CAPTURE
@@ -329,7 +336,7 @@ def why_not(ds):
         return R_COLOUR
     # An overlay kept in unused bits of the pixels would stay there.
     for group in range(0x6000, 0x6020, 2):
-        if (group, 0x0010) in ds and (group, 0x3000) not in ds:
+        if _filled(ds, (group, 0x0010)) and not _filled(ds, (group, 0x3000)):
             return R_OVERLAY
     return ''
 

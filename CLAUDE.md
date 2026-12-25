@@ -163,8 +163,8 @@ v4.4.0 (2026-12-25) — 스터디 라이브러리 2단계(컬렉션)가 들어�
 | `Library.trash_list()` / `forget_copy()` | hv_library.py:1500 / 1520 | 빼기: 휴지통으로 보낼 것 / 색인·`collection.json`에서 지우기 |
 | `Library.create_anonymous()` / `start_anonymous()` / `undo_anonymous()` | hv_library.py:1161 / 1321 / 1363 | 익명화 컬렉션 만들기 / 스터디에 번호·날짜 이동·폴더 배정 / 끝까지 봤는데 넣을 것이 없을 때 되돌리기 |
 | `Library.copy_into()` / `linking_table()` | hv_library.py:1271 / 1380 | 복사 실행 (컬렉션 종류에 맞게) / 연결표 행 |
-| `anonymize_files()` / `anonymize_studies()` | hv_anonymize.py:713 / 730 | 워커 작업 하나 / 복사 작업 전체 |
-| `why_not()` / `anonymize()` / `_passes()` | hv_anonymize.py:314 / 572 / 611 | 빼야 할 영상인지 / 데이터셋 익명화 / 쓴 파일 다시 검사 |
+| `anonymize_files()` / `anonymize_studies()` | hv_anonymize.py:720 / 737 | 워커 작업 하나 / 복사 작업 전체 |
+| `why_not()` / `anonymize()` / `_passes()` | hv_anonymize.py:321 / 579 / 618 | 빼야 할 영상인지 / 데이터셋 익명화 / 쓴 파일 다시 검사 |
 | `LibraryPage.save_linking_table()` | hv_library_ui.py:2814 | 연결표 저장 (`.xlsx` 또는 CSV) |
 | `LibraryPage.add_to_collection()` / `take_out()` / `delete_collection()` | hv_library_ui.py:2699 / 2877 / 2948 | 컬렉션에 복사 / 빼기 / 삭제 |
 | `DicomViewer._close_sources()` | 5801 | 휴지통으로 갈 사본을 열어 둔 탭 닫기 |
@@ -257,7 +257,7 @@ v4.4.0 (2026-12-25) — 스터디 라이브러리 2단계(컬렉션)가 들어�
 - UID: `2.25.` + HMAC-SHA256(set의 비밀값, 원본 UID) 앞 128비트. 정해진 값이라 다시 넣어도 파일 이름이 같아 중복이 걸러지고, 비밀값 없이는 되짚을 수 없다
 - 규칙: PS3.15 2026e 표 E.1-1을 `_ACTIONS`에 태그 목록으로 넣어 둠 (pydicom 사전에 없는 태그도 포함). `X/Z/D`처럼 고르는 항목은 보통 영상이면 첫째, 기능 그룹이 있는 다중 프레임이면 마지막. 표에 없는 것: 이름·날짜·LT/ST/UT/UR과 사전에 없는 태그는 지움, `_ALSO_REMOVED`, UI는 바꿈(클래스·코드 체계 UID 제외). 표를 새 판으로 바꿀 때는 `PROFILE`과 시험의 개수(653)도 고칠 것
 - 남은 정보 검사: 원본에서 모은 이름 조각·번호·날짜(`_identifiers`)를 남은 글자 항목에서 찾아 그 항목을 지우고(`_drop_leaks`), 쓴 파일을 다시 읽어 한 번 더 본다(`_passes`). 통과 못 하면 파일을 남기지 않고 실패로 센다. 우리가 써 넣는 문구는 검사에서 빼야 한다(`_NOT_SEARCHED`; 환자 이름이 `PATIENT`인 자료가 전부 실패한 적이 있다)
-- 빼는 영상(`why_not`): 화소 없음, `BurnedInAnnotation=YES`, 캡처(SOP Class, ImageType, 설명), `_PLAIN_MODALITIES`에 없는 종류, 컬러, 화소 안 오버레이. 이유 코드는 `SKIPPED`, 화면 문구는 `lib_an_r_<코드>`
+- 빼는 영상(`why_not`): 화소 없음, `BurnedInAnnotation=YES`, 캡처(SOP Class, ConversionType, ImageType, 설명), `_PLAIN_MODALITIES`에 없는 종류, 컬러, 화소 안 오버레이. 이유 코드는 `SKIPPED`, 화면 문구는 `lib_an_r_<코드>`. 태그가 **있는지가 아니라 값이 있는지**(`_filled`)로 판단한다: Philips MR은 모든 영상에 빈 `ConversionType`을 넣어 두므로, 있는지만 보았을 때는 전부 캡처로 빠졌다
 - 실행: `anonymize_files`를 8개씩 워커 풀에 (`_read_in_batches`의 `work`). 워커가 시작한 묶음은 취소되지 않으므로 `settle=True`로 부른다: 중지, 오류, 풀 고장, 예외 어느 경우에도 실행 중인 묶음을 기다려 그 결과까지 센 다음 끝난다 (**복사가 끝났다고 알린 뒤에 파일이 써지면 안 된다**). 컬렉션 쪽 쓰기 오류는 예외가 아니라 `(errno, 문구)`로 돌려준다 — 예외로 올리면 풀이 깨진 것으로 처리된다
 - 색인과 파일의 Study/SOP UID가 다르면 실패로 센다 (색인한 뒤 다른 환자 파일로 바뀐 경우)
 - 익명화된 스터디는 색인에서 별개의 스터디다. `미확인` 보기에서는 뺀다 (`row['anonymous']`). 마지막 사본 경고는 원본 UID로 찾는다 (`originals`)
