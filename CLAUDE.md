@@ -1,17 +1,17 @@
 # Hwang Viewer — Claude Code Context
 
 ## 현재 버전
-v4.5.0 (2026-12-25) — 스터디 라이브러리 3단계(연구·교육) 중 익명화 사본이 들어온 버전. 1단계(스터디 목록, 폴더 계층, 내보내기/가져오기)와 뷰어 스터디 탭은 v4.3.0, 2단계(컬렉션)는 v4.4.0
+v4.5.0 (2026-12-25) — 스터디 라이브러리 3단계(연구·교육) 중 익명화 사본이 들어온 버전. 1단계(스터디 목록, 폴더 계층, 내보내기/가져오기)와 뷰어 스터디 탭은 v4.3.0, 2단계(컬렉션)는 v4.4.0. 그 뒤 컬렉션의 용도(연구·교육)와 검사별 입력 칸이 들어갔고, 아직 릴리스하지 않음
 
 ## 파일
 - `dicom_viewer.py` : 메인 창과 뷰어 (6379 lines). `__main__`으로 실행되므로 다른 모듈이 여기서 import할 수 없음
 - `hv_dicom.py` : Qt 없는 DICOM 헬퍼 (헤더·픽셀 읽기, 후보 파일 수집, 태그 텍스트). 워커 프로세스가 import하는 모듈
 - `hv_library.py` : 스터디 라이브러리 색인 (SQLite, Qt 없음)
-- `hv_collection.py` : 컬렉션 폴더 — 이름 규칙, `collection.json`, 복사 (Qt·DB 없음)
+- `hv_collection.py` : 컬렉션 폴더 — 이름 규칙, `collection.json`, 용도별 입력 칸의 정의(`FIELDS`), 복사 (Qt·DB 없음)
 - `hv_anonymize.py` : 익명화 사본 — PS3.15 표, 데이터셋 정리, 글자 찍힌 영상 거르기, 남은 정보 검사 (Qt·DB 없음, 워커에서 실행)
 - `hv_xlsx.py` : 표 하나를 `.xlsx`로 (표준 라이브러리만 사용; 모든 칸이 글자라 Excel이 번호를 바꾸지 않음). 연결표에 사용
 - `hv_library_ui.py` : 라이브러리 화면 (`LibraryPage`, `LibraryScanner`, `CollectionCopier`, 문자열 표 `STRINGS`)
-- `tests/` : `python -m unittest discover -s tests` — 합성 DICOM만 사용 (`tests/make_dicom.py`). `test_library.py`(색인), `test_library_ui.py`(라이브러리 화면), `test_collections.py` / `test_collections_ui.py`(컬렉션; 휴지통은 `page._trash`를 바꿔 끼우고 저장 위치는 임시 폴더를 넘긴다 — 실제 휴지통·문서 폴더를 건드리지 말 것), `test_anonymize.py`(파일 하나의 익명화), `test_anon_collections.py`(익명화 컬렉션과 연결표), `test_viewer_tabs.py`(실제 메인 창의 탭; `LOCALAPPDATA`/`APPDATA`를 임시 폴더로 돌려 놓고 띄움)
+- `tests/` : `python -m unittest discover -s tests` — 합성 DICOM만 사용 (`tests/make_dicom.py`). `test_library.py`(색인), `test_library_ui.py`(라이브러리 화면), `test_collections.py` / `test_collections_ui.py`(컬렉션; 휴지통은 `page._trash`를 바꿔 끼우고 저장 위치는 임시 폴더를 넘긴다 — 실제 휴지통·문서 폴더를 건드리지 말 것), `test_anonymize.py`(파일 하나의 익명화), `test_anon_collections.py`(익명화 컬렉션과 연결표), `test_fields.py`(연구·교육 컬렉션의 입력 칸: 병합, 색인, 익명화 사본으로 옮기기, 화면), `test_viewer_tabs.py`(실제 메인 창의 탭; `LOCALAPPDATA`/`APPDATA`를 임시 폴더로 돌려 놓고 띄움)
 - `HwangViewer.spec` : PyInstaller 빌드 스펙 (`HWANG_BUILD_MODE=onedir`이면 폴더형 빌드)
 - `build.bat` : 가상환경 생성 + 의존성 설치 + PyInstaller 빌드 자동화 (`build.bat onedir` 지원)
 - `.gitattributes` : `*.bat`를 항상 CRLF로 체크아웃 (cmd의 LF 라벨 파싱 문제 방지)
@@ -116,15 +116,16 @@ v4.5.0 (2026-12-25) — 스터디 라이브러리 3단계(연구·교육) 중 �
 
 | 클래스 | 위치 | 역할 |
 |--------|------|------|
-| `Library` | hv_library.py:620 | SQLite 색인: 폴더 등록, 스캔, 스터디·시리즈 조회, 상태/메모/태그 |
-| `_SyntheticIds` | hv_library.py:383 | UID 없는 파일의 스터디·시리즈 ID (폴더 내용 기반) |
-| `LibraryScanner` | hv_library_ui.py:1006 | 백그라운드 스캔 스레드 (등록 폴더를 차례로 색인, Qt 시그널로 진행 보고) |
-| `CollectionCopier` | hv_library_ui.py:1093 | 컬렉션으로 복사하는 백그라운드 스레드 (작업을 차례로, 진행·중지) |
-| `_SourceTree` | hv_library_ui.py:1330 | 왼쪽 트리: 스터디를 컬렉션 위에 드롭 |
-| `_NewCollectionDialog` | hv_library_ui.py:1393 | 새 컬렉션 (이름, 저장 위치, 익명화 여부·번호 앞글자·날짜 처리, 클라우드 동기화 경고) |
-| `_LeftOutDialog` | hv_library_ui.py:1552 | 익명화 사본에서 빠진 영상과 이유 목록 |
-| `_StudyModel` / `_StudyProxy` | hv_library_ui.py:1170 / 1285 | 스터디 표 모델, 검색·기간·모달리티·보기 필터와 정렬 |
-| `LibraryPage` | hv_library_ui.py:1591 | 라이브러리 화면 (소스 트리, 검색, 스터디 표, 시리즈 썸네일, 상세) |
+| `Library` | hv_library.py:652 | SQLite 색인: 폴더 등록, 스캔, 스터디·시리즈 조회, 상태/메모/태그 |
+| `_SyntheticIds` | hv_library.py:394 | UID 없는 파일의 스터디·시리즈 ID (폴더 내용 기반) |
+| `LibraryScanner` | hv_library_ui.py:1309 | 백그라운드 스캔 스레드 (등록 폴더를 차례로 색인, Qt 시그널로 진행 보고) |
+| `CollectionCopier` | hv_library_ui.py:1396 | 컬렉션으로 복사하는 백그라운드 스레드 (작업을 차례로, 진행·중지) |
+| `_SourceTree` | hv_library_ui.py:1648 | 왼쪽 트리: 스터디를 컬렉션 위에 드롭 |
+| `_NewCollectionDialog` | hv_library_ui.py:1943 | 새 컬렉션 (이름, 저장 위치, 익명화 여부·번호 앞글자·날짜 처리, 클라우드 동기화 경고) |
+| `_FieldsForm` | hv_library_ui.py:1730 | 연구·교육 컬렉션의 입력 칸 (오른쪽, 상세 아래) |
+| `_LeftOutDialog` | hv_library_ui.py:2120 | 익명화 사본에서 빠진 영상과 옮기지 않은 입력 칸의 목록 |
+| `_StudyModel` / `_StudyProxy` | hv_library_ui.py:1473 / 1603 | 스터디 표 모델, 검색·기간·모달리티·보기 필터와 정렬 |
+| `LibraryPage` | hv_library_ui.py:2166 | 라이브러리 화면 (소스 트리, 검색, 스터디 표, 시리즈 썸네일, 상세) |
 
 ## 주요 함수 위치
 
@@ -153,23 +154,27 @@ v4.5.0 (2026-12-25) — 스터디 라이브러리 3단계(연구·교육) 중 �
 | `DicomViewer._name_session()` / `_make_room_for_tab()` | 5625 / 5672 | 탭 제목·툴팁 / 탭 수 상한에서 오래된 탭 닫기 제안 |
 | `DicomViewer._open_from_library()` / `start_library()` | 5845 / 5872 | 라이브러리에서 스터디 열기 / 시작 시 화면 선택 + 백그라운드 재스캔 |
 | `DicomViewer._open_dropped()` | 6306 | 드롭: 폴더 여러 개면 탭 하나씩, 아니면 첫 항목 |
-| `read_index_record()` | hv_library.py:212 | 워커용 색인 레코드 읽기 (필요한 태그만) |
-| `_common_dir()` | hv_library.py:492 | 정렬상 첫·끝 경로로 스터디의 공통 폴더 계산 |
-| `Library.add_root()` / `scan_root()` | hv_library.py:761 / 835 | 폴더 등록 (겹침 처리) / 증분 스캔 |
-| `Library.studies()` / `study_files()` | hv_library.py:985 / 1070 | 목록용 스터디 행 / 열 파일 목록 (SOP UID 중복 제거) |
-| `Library.create_collection()` / `adopt_collection()` | hv_library.py:1138 / 1183 | 새 컬렉션 / 디스크에 있는 컬렉션 등록 |
-| `Library.copy_plan()` / `register_copy()` | hv_library.py:1214 / 1396 | 복사할 파일과 자리 정하기 / 복사 전에 `collection.json`에 등록 |
-| `Library.sync_collection()` | hv_library.py:1424 | `collection.json` ↔ 색인 맞추기 (3-way) |
-| `Library.trash_list()` / `forget_copy()` | hv_library.py:1500 / 1520 | 빼기: 휴지통으로 보낼 것 / 색인·`collection.json`에서 지우기 |
-| `Library.create_anonymous()` / `start_anonymous()` / `undo_anonymous()` | hv_library.py:1161 / 1321 / 1363 | 익명화 컬렉션 만들기 / 스터디에 번호·날짜 이동·폴더 배정 / 끝까지 봤는데 넣을 것이 없을 때 되돌리기 |
-| `Library.copy_into()` / `linking_table()` | hv_library.py:1271 / 1380 | 복사 실행 (컬렉션 종류에 맞게) / 연결표 행 |
-| `anonymize_files()` / `anonymize_studies()` | hv_anonymize.py:728 / 745 | 워커 작업 하나 / 복사 작업 전체 |
-| `why_not()` / `anonymize()` / `_passes()` | hv_anonymize.py:321 / 587 / 626 | 빼야 할 영상인지 / 데이터셋 익명화 / 쓴 파일 다시 검사 |
-| `LibraryPage.save_linking_table()` | hv_library_ui.py:2814 | 연결표 저장 (`.xlsx` 또는 CSV) |
-| `LibraryPage.add_to_collection()` / `take_out()` / `delete_collection()` | hv_library_ui.py:2699 / 2877 / 2948 | 컬렉션에 복사 / 빼기 / 삭제 |
+| `read_index_record()` | hv_library.py:223 | 워커용 색인 레코드 읽기 (필요한 태그만) |
+| `_common_dir()` | hv_library.py:503 | 정렬상 첫·끝 경로로 스터디의 공통 폴더 계산 |
+| `Library.add_root()` / `scan_root()` | hv_library.py:796 / 871 | 폴더 등록 (겹침 처리) / 증분 스캔 |
+| `Library.studies()` / `study_files()` | hv_library.py:1021 / 1110 | 목록용 스터디 행 / 열 파일 목록 (SOP UID 중복 제거) |
+| `Library.create_collection()` / `adopt_collection()` | hv_library.py:1225 / 1272 | 새 컬렉션 / 디스크에 있는 컬렉션 등록 |
+| `Library.copy_plan()` / `register_copy()` | hv_library.py:1305 / 1536 | 복사할 파일과 자리 정하기 / 복사 전에 `collection.json`에 등록 |
+| `Library.sync_collection()` | hv_library.py:1564 | `collection.json` ↔ 색인 맞추기 (3-way) |
+| `Library.set_fields()` / `set_purpose()` / `unwritten_fields()` | hv_library.py:1168 / 1196 / 1187 | 입력 칸 저장 / 용도 바꾸기 / `collection.json`에 아직 못 쓴 검사 수 |
+| `Library.trash_list()` / `forget_copy()` | hv_library.py:1657 / 1677 | 빼기: 휴지통으로 보낼 것 / 색인·`collection.json`에서 지우기 |
+| `Library.create_anonymous()` / `start_anonymous()` / `undo_anonymous()` | hv_library.py:1250 / 1417 / 1459 | 익명화 컬렉션 만들기 / 스터디에 번호·날짜 이동·폴더 배정 / 끝까지 봤는데 넣을 것이 없을 때 되돌리기 |
+| `Library.copy_into()` / `linking_table()` | hv_library.py:1365 / 1520 | 복사 실행 (컬렉션 종류에 맞게) / 연결표 행 |
+| `anonymize_files()` / `anonymize_studies()` | hv_anonymize.py:890 / 907 | 워커 작업 하나 / 복사 작업 전체 |
+| `Library._carry_fields()` / `text_identifiers()` / `found_in_text()` | hv_library.py:1481 / hv_anonymize.py:495 / 564 | 적어 둔 내용을 익명화 사본으로 옮기기 / 글에서 찾을 이름·번호·날짜 / 글 검사 |
+| `why_not()` / `anonymize()` / `_passes()` | hv_anonymize.py:321 / 749 / 788 | 빼야 할 영상인지 / 데이터셋 익명화 / 쓴 파일 다시 검사 |
+| `LibraryPage.save_linking_table()` | hv_library_ui.py:3581 | 연결표 저장 (`.xlsx` 또는 CSV) |
+| `LibraryPage.add_to_collection()` / `take_out()` / `delete_collection()` | hv_library_ui.py:3444 / 3644 / 3721 | 컬렉션에 복사 / 빼기 / 삭제 |
+| `merge_fields()` | hv_collection.py:310 | 입력 칸의 3-way 병합 |
+| `LibraryPage._arrange()` / `_show_fields()` / `_save_fields()` | hv_library_ui.py:2793 / 3114 / 3135 | 보는 컬렉션에 맞게 열·오른쪽 칸 배치 / 입력 칸 채우기 / 저장 |
 | `DicomViewer._close_sources()` | 5801 | 휴지통으로 갈 사본을 열어 둔 탭 닫기 |
-| `_dir_tree()` / `LibraryPage._attach_dirs()` | hv_library_ui.py:886 / 2095 | 하위 폴더 트리 만들기 / 펼칠 때만 항목 생성 |
-| `LibraryPage.reload()` / `open_selected()` / `add_folders()` | hv_library_ui.py:2008 / 2523 / 2979 | 목록 새로고침 / 선택 스터디 열기(여러 개면 탭 하나씩) / 폴더 등록 + 스캔 |
+| `_dir_tree()` / `LibraryPage._attach_dirs()` | hv_library_ui.py:1177 / 2703 | 하위 폴더 트리 만들기 / 펼칠 때만 항목 생성 |
+| `LibraryPage.reload()` / `open_selected()` / `add_folders()` | hv_library_ui.py:2610 / 3256 / 3752 | 목록 새로고침 / 선택 스터디 열기(여러 개면 탭 하나씩) / 폴더 등록 + 스캔 |
 
 ## 뷰어 탭 (여러 스터디 동시에 열기)
 
@@ -201,7 +206,7 @@ v4.5.0 (2026-12-25) — 스터디 라이브러리 3단계(연구·교육) 중 �
 - 로그(`[LIBRARY] scan folder #<id>: …`)에는 개수와 시간만 쓴다. 환자 이름·ID·경로를 로그에 쓰지 않는다
 
 ### 색인 (`hv_library.py`)
-- 테이블: `root`(등록 폴더), `file`(root_id + 상대경로, size, mtime_ns, SOP/Series UID — series_uid가 NULL이면 "DICOM 아님"으로 기억), `series`, `study`, `study_root`(스터디가 어느 폴더에 몇 장, 그 안의 어느 하위 폴더 `subdir`), `study_user`, `meta`
+- 테이블: `root`(등록 폴더), `file`(root_id + 상대경로, size, mtime_ns, SOP/Series UID — series_uid가 NULL이면 "DICOM 아님"으로 기억), `series`, `study`, `study_root`(스터디가 어느 폴더에 몇 장, 그 안의 어느 하위 폴더 `subdir`), `study_user`, `study_fields`(연구·교육 컬렉션의 입력 칸), `meta`
 - `SCHEMA_VERSION = 2` (2에서 `study_root.subdir` 추가). 1 → 2는 `_upgrade_from_1`이 파일을 다시 읽지 않고 기존 `file` 행에서 계산한다. 그 밖의 버전 불일치는 색인 테이블을 비우고 재스캔
 - `subdir` = 그 폴더 안에서 스터디 파일 전체의 공통 폴더('/' 구분, '' = 등록 폴더 자체). `_summarise_root`가 스터디별 `MIN(relpath)`/`MAX(relpath)`만으로 계산한다(정렬상 첫·끝 문자열의 공통 접두사 = 전체의 공통 접두사). 시리즈가 하나뿐인 스터디는 그 시리즈 폴더가 `subdir`이 되고, 파일이 여러 가지에 흩어진 스터디는 공통 조상이 된다
 - SQLite WAL + `synchronous=NORMAL`, 스레드마다 연결 하나 (`threading.local`), 쓰기 트랜잭션은 짧게
@@ -238,7 +243,7 @@ v4.5.0 (2026-12-25) — 스터디 라이브러리 3단계(연구·교육) 중 �
   - 스터디 폴더 만들기 → `register_copy` → 파일 순서를 지킬 것. 폴더 없는 항목은 `sync_collection`이 지운다. UID 없는 스터디의 ID는 `collection.json`의 `series` 표에만 있다
 - `collection.json` 동기화 (`sync_collection`): 스캔이 끝날 때, 입력 1.2초 뒤, 종료할 때. `meta`의 `manifest:<id>`(마지막으로 맞춘 파일의 sha1)와 `entries:<id>`(그때의 내용)를 기준으로 어느 쪽이 바뀌었는지 판단한다 (`merge_user`: 바뀐 쪽을 따르고, 둘 다 바뀌었으면 메모는 둘 다, 태그는 합치되 어느 쪽이든 지운 것은 뺀다). 파일은 내용이 달라질 때만 쓴다
   - 사용자 입력 칸이 없는 항목(`has_user_part`가 False)은 "비웠다"가 아니라 "모른다"이다
-  - 모르는 키는 그대로 둔다 (3단계 필드, 더 새로운 버전). 읽을 수 없는 파일은 `collection.json.damaged-<시각>`으로 옮기고 새로 쓴다
+  - 모르는 키는 그대로 둔다 (더 새로운 버전). 읽을 수 없는 파일은 `collection.json.damaged-<시각>`으로 옮기고 새로 쓴다
   - `dir`은 폴더 이름 하나만 인정한다 (`entry_dir`). 사람이 고칠 수 있는 파일이라 `..`나 절대 경로를 믿지 않는다
 - 빼기 (`trash_list`): 스터디 폴더에 색인이 아는 그 스터디 파일만 있으면 폴더째, 아니면 파일만. 빼기와 삭제는 모두 `LibraryPage._discard`를 거친다
   - 보내기 전에 `copies_leaving(키 목록, 읽는 중인 future 목록)` 시그널로 그 사본을 연 뷰어 탭을 닫는다 (`_close_sources`; 열어 두면 스크롤이 멈춘다)
@@ -247,6 +252,22 @@ v4.5.0 (2026-12-25) — 스터디 라이브러리 3단계(연구·교육) 중 �
 - 이름 바꾸기는 표시 이름만 바꾼다. 폴더 이름을 바꾸면 열려 있는 탭과 다른 PC의 등록이 깨진다
 - 기본 위치는 `문서\HwangViewer Library`, 문서가 동기화 폴더(`synced_folder`)면 사용자 폴더 아래. 마지막에 쓴 위치는 `meta`의 `collection_home`
 - `+ 폴더 추가…`나 드롭으로 컬렉션 폴더(또는 컬렉션들이 든 폴더)를 고르면 컬렉션으로 등록한다 (`collections_in`)
+
+### 용도와 입력 칸 (`hv_collection.FIELDS`, `study_fields`)
+- 컬렉션의 용도: `general` / `research` / `teaching`. 익명화 여부와는 별개다 (`ctype`이 아니라 `root.purpose`와 `collection.json`의 `purpose`). NULL이거나 파일에 없으면 v4.5까지 만든 컬렉션이고 일반으로 본다. 언제든 바꿀 수 있고(컬렉션 우클릭 → 용도), 다른 용도의 입력 내용은 지우지 않고 숨기기만 한다
+- 연구: 대상자 번호, 군, 시점, 포함 여부, 제외 사유. 교육(RSNA MIRC 구조): 제목, 병력, 소견, 진단, 감별진단, 토의, 난이도, 분과. 키워드 칸은 따로 두지 않았다 — 태그가 같은 일을 한다
+- 칸을 늘리려면 `FIELDS`에 넣고 `lib_f_<이름>`(있으면 `lib_fp_` 예시, 선택지는 `lib_v_`)을 5개 언어로 추가한다. 목록 열로 보이려면 `_FIELD_COLS`, 여러 검사에 한꺼번에 넣을 수 있으려면 `_FIELDS_FOR_MANY`. 이름은 용도끼리도 겹치면 안 된다 (`FIELD_KINDS`가 하나로 합친다)
+- 값은 **컬렉션마다** 따로다 (`study_fields`: root_id + study_uid → JSON). 메모·태그(`study_user`)는 검사에 붙지만, 같은 검사가 한 연구에서는 대조군이고 다른 곳에서는 교육 증례일 수 있기 때문. 선택지는 화면 언어와 무관한 영어 단어로 저장한다
+- `collection.json`에는 검사 항목의 `fields`. 맞추는 방식은 메모와 같다 (`merge_fields`; 기준은 `entries:<id>`의 `fields`). `fields`가 없는 항목은 "비웠다"가 아니라 "모른다"이고, 글자가 아닌 값은 읽지 않되 그대로 둔다. v4.5.0도 모르는 키를 보존하므로 섞어 써도 된다
+- `remove_root`는 그 컬렉션의 값을 지운다 (root id는 다시 쓰인다). `collection.json`에 남아 있으므로 다시 추가하면 돌아오지만, 드라이브가 빠져 아직 못 쓴 것은 사라진다 → 컬렉션 삭제 창에서 미리 알린다 (`unwritten_fields`). 검사를 뺐다가 다시 넣으면 값이 돌아온다
+- 화면: 연구·교육 컬렉션을 볼 때만 상세 칸이 오른쪽으로 옮겨 가고 그 아래에 입력 칸(`_FieldsForm`), 목록에는 해당 열이 나온다 (`_arrange`). 배치를 바꿀 때 창이 커지지 않게 할 것 (시험이 있다): 페이지의 최소 폭은 무엇을 보든 같고(`_least_widths`), 창이 좁으면 왼쪽 트리(270 → 170)와 오른쪽 칸(400 → 필요한 만큼)이 줄어든다(`_fit_columns`). 글자는 0.7초 뒤와 검사를 떠날 때, 선택지는 바로 저장. 저장할 곳은 `_fields_of`(지금 보기가 아니라 칸을 채웠을 때의 컬렉션과 검사)이다
+  - 여러 검사를 고르면 `_FIELDS_FOR_MANY`만 쓸 수 있고, 건드린 칸만 모두에 저장된다
+  - 전에 쓴 값은 칸 안의 ▾로 고른다. `QCompleter`처럼 입력 중에 뜨는 팝업은 쓰지 않는다 (한글 조합과 부딪힐 수 있다)
+- 익명화 컬렉션에서도 입력한 내용은 폴더와 함께 전달된다. 화면에 그 안내가 있다
+- 익명화 사본으로 옮기기 (`copy_plan(…, fields_from)` → `_carry_fields`): 보고 있는 컬렉션(또는 '익명화 사본 만들기…'를 누른 컬렉션)에 적은 내용을 **사본의 용도에 해당하는 칸만** 옮긴다. 대상자 번호, 태그, 메모는 옮기지 않는다. `전체` 같은 보기에서 넣으면 어느 컬렉션의 내용인지 알 수 없으므로 옮기지 않고, 보통 컬렉션끼리의 복사에서도 옮기지 않는다
+  - 글자 칸은 `hva.found_in_text`로 검사한다: 원본 헤더(시리즈마다 한 파일)의 이름·번호·날짜·병원(줄여 쓴 것 포함: `길동 님`, `가나다대`, `X-990017`의 `990017`), 그리고 연도가 있는 날짜, `N월 N일`, `March 15`, 7자리 이상 숫자, 전화·병리번호, 90세 초과 나이. 검사 수치(`_UNIT`이 뒤따르거나 `_NO_ID`의 말 뒤)와 논문·임상시험 번호는 걸리지 않게 한다. 이름의 일부는 흔한 말과 겹친다(지연, 정상, MIN, YOUNG): 한글 이름은 전체이거나 님·씨가 붙었을 때만, 로마자는 `_WORDS`에 든 말이면 다른 부분과 함께일 때만 걸린다(`_names_in_texts`). 패턴을 고칠 때는 `test_anonymize.Texts`의 두 목록(걸려야 할 것, 걸리면 안 될 것)에 예문을 넣을 것. 하나라도 걸리면 **칸 전체**를 두고 `held_back`으로 알린다(`_LeftOutDialog`의 둘째 표). 원본 헤더를 읽지 못하면 글자 칸은 모두 두고 온다. 연도만 있는 것과 선택지는 옮긴다
+  - 알아보지 못하는 것: 별명, 직업, 성을 뺀 이름만 쓴 것(`길동이`), 사는 곳, 다른 사람이나 다른 병원의 이름, 그 환자의 날짜가 아닌 `3/15`(림프절 `3/15`와 구분할 수 없음), 영상 정보와 다른 글자로 적은 이름(DICOM에는 로마자, 글에는 한글). 화면에서 직접 읽어 보라고 안내한다
+  - 스터디마다 한 번만. 사본에 `study_fields` 행이나 `collection.json`의 `fields`가 있으면(빈 `{}` 포함) 건드리지 않는다 — 사본에서 지운 내용이 되살아나면 안 된다
 
 ### 익명화 사본 (`hv_anonymize.py`, `Library`의 de-identified copies 부분)
 - 컬렉션의 한 종류. `root.kind='anonymized'`, `ctype`과 `collection.json`의 `type`은 `anonymized:<set id>`, `format`은 `hwangviewer-anonymized-collection`. kind와 format을 보통 컬렉션과 다르게 둔 것은 **v4.4.0이 원본을 복사해 넣지 못하게** 하기 위함이다 (그 버전은 폴더로 보고 읽기만 한다). 그래서 "컬렉션인가"는 `kind != 'folder'`로 묻는다
@@ -278,7 +299,7 @@ v4.5.0 (2026-12-25) — 스터디 라이브러리 3단계(연구·교육) 중 �
 - 스캐너 시그널은 워커 스레드에서 emit → GUI 스레드 슬롯. QPixmap은 GUI 스레드에서만
 
 ### 남은 단계
-3. 연구·교육: 컬렉션 유형별 필드, 진단 가리기, CSV (익명화 사본은 구현됨)
+3. 연구·교육: 진단 가리기, CSV (익명화 사본과 용도별 입력 칸은 구현됨)
 4. DICOMDIR/NIfTI 내보내기, 저장된 필터
 
 ## v4.1 주요 신기능 (v3.1 대비)

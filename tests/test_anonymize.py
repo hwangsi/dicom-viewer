@@ -502,6 +502,86 @@ class LeftOut(Case):
         self.assertNotIn(self.dir, trouble[1])
 
 
+class Texts(Case):
+    """What people type about a study."""
+
+    def known(self, **tags):
+        return hva.text_identifiers(pydicom.dcmread(self.make(**{
+            'patient_name': 'SMITH^JOHN=金吉東=홍길동', 'patient_id': 'X-990017', 'accession': '72345678',
+            'birth_date': '19700704', 'study_date': '20260105', 'institution': '가나다대학교병원', **tags})))
+
+    def test_what_may_tell_who_it_is(self):
+        """Each is found as a whole, and with other words around it."""
+        known = self.known()
+        for text in (
+                '15-Mar-2025', '15 Mar 25', 'Mar-2025', '2025 March', '04Jul2026', '4-JUL-26', "'25.3",
+                'March 15', 'MARCH 15', 'july 4', '20 Aug', 'MAR-2025', 'Mar 15', '15 March', '15th of March', 'March 15, 2025',
+                'may 2025', 'May 5', '5 May', '15 de marzo de 2025', '15 of May 2025',
+                '2025-03-15', '2025. 3. 15', '2025.3', '20250315', '221205', '25.3.15', '15/03/2025',
+                '2025년 3월', '25년 3월 2일', '3월 15일', '3月15日',
+                '1/5', '01/05', '1/5/26', '7/4', '2026-01-05', '19700704',
+                '93M', '93 F', 'F/93', 'M / 95', '95세', '93yo', '93 y.o', '93-yr-old', 'aged 93', '102-year-old',
+                'x-990017', '990017', 'X990017', '72345678', '7234-5678', '10234567', 'S26-12345', 'MR 26-0012345',
+                '02-2072-1234', '010-1234-5678', '+82-10-1234-5678', '900101-1234567',
+                '홍길동', '홍 길동', '길동 님', '길동씨', '홍씨', '金吉東', 'JOHN', 'Smith', 'John Smith', 'Smith, John',
+                '가나다대', '가나다대학교병원'):
+            for typed in (text, f'가 {text}, 나', f'({text})'):
+                with self.subTest(typed):
+                    self.assertEqual(hva.found_in_text(typed, known), [text])
+        self.assertEqual(hva.found_in_text('Mar 2025에 길동님이 가나다대병원', known),
+                         ['Mar 2025', '길동님', '가나다대'])
+        self.assertTrue(hva.found_in_text('write to a@b.com', known))
+        for typed, word in (('간암, 홍길동', '홍길동'), ('내원 May 5', 'May 5')):          # as from a Mac
+            self.assertEqual(hva.found_in_text(hva.unicodedata.normalize('NFD', typed), known), [word])
+
+    def test_names(self):
+        for name, texts in {
+                '김지연': ('김지연', '김 지연', '지연 님', '김씨'), '김^지연': ('김지연', '지연씨'), '김훈': ('김훈',),
+                'KIM^MIN SOO': ('Min-soo', 'Minsoo Kim', 'KIM', 'kimminsoo'), 'KIM YOUNG HEE': ('Young Hee',),
+                'WHITE^JOHN': ('John White', 'White, John', 'whitejohn'), '李^英姬': ('英姬',)}.items():
+            for text in texts:
+                with self.subTest(name=name, text=text):
+                    self.assertTrue(hva.found_in_text(text, self.known(patient_name=name)))
+        # parts of names that are words, too
+        for name, text in {
+                '김지연': '지연기에 씻김, 지연 조영증강', '김^지연': '지연 영상', '박지수': '체질량지수', '김하나': '결절이 하나',
+                '김신호': '고신호강도', '박성인': '성인 환자', '김정상': '정상 간, 정상군', '김훈': '훈련',
+                'KIM^MIN SOO': 'HBP 20 min', 'KIM YOUNG HEE': 'young woman',
+                'WHITE^JOHN': 'white matter'}.items():
+            with self.subTest(name=name, text=text):
+                self.assertEqual(hva.found_in_text(text, self.known(patient_name=name)), [])
+
+    def test_hospitals(self):
+        for name, text in {'Seoul National University Hospital': 'Seoul National', '서울아산병원': '서울아산',
+                           '다라대병원': '다라대', 'Mayo Clinic': 'Mayo Clinic'}.items():
+            with self.subTest(name):
+                self.assertEqual(hva.found_in_text(text, self.known(institution=name)), [text])
+        for name, text in {'아주대학교병원': '아주 대형 종괴, 아주 대동맥 가까이', 'Mayo Clinic': 'mayo criteria',
+                           'General Hospital': 'general'}.items():
+            with self.subTest(name):
+                self.assertEqual(hva.found_in_text(text, self.known(institution=name)), [])
+
+    def test_what_belongs_in_a_teaching_file(self):
+        known = self.known(patient_id='1234')
+        for text in ('58세 남자, 만성 B형간염. AFP 12 ng/mL', 'S8에 2.4 cm 결절, 조영 후 washout',
+                     'b=0, 50, 400, 800 s/mm2', 'LN 2/15 전이, Ki-67 10%', '1.5 x 2.3 x 3.1 cm',
+                     '12.5-10.2 mm', 'LI-RADS v2018 LR-5', 'TR/TE 2500/80', 'ADC 0.0012345',
+                     'Gleason 4+3=7, PI-RADS 4/5', '90세 이상, aged 58', 'PLT 150000', '2018년 개정판',
+                     'AASLD 2023 guideline', '3-5 min 지연기', 'HU 45/120/90', '1년 후, 6개월 간격',
+                     'C-spine 4-5-6', 'S5/6/7', 'Johnson criteria', 'may enhance 10 percent',
+                     'HBV DNA 1250000 IU/mL', 'HBV DNA 1250000', 'AFP 1200000 ng/mL', 'AFP: 1200000',
+                     '120315 IU/L', '혈소판 150101', 'CA 19-9 1203456', '150101 copies', 'LI-RADS v2018.12',
+                     'PMID 33620287', 'PMID: 33620287', 'NCT04158713', 'KCT0001234', '12.5.3 mm',
+                     'slice 1/5/10 mm', 'AFP 1234.5', 'Tc-99m MDP', 'TC-99M MDP', '99mTc-DTPA', '99m Tc',
+                     'may 10 percent', 'LI-RADS v2018 may be', 'march fracture', 'OCT 3', 'MAR 2 적용',
+                     'CT with MAR 10', '5 sep', '100 F', '95 M/s', '120 kVp, 100 mL', '91 m/s', '100m 거리',
+                     'T10-12 압박골절', '3.0T', 'G12-3456'):
+            with self.subTest(text):
+                self.assertEqual(hva.found_in_text(text, known), [])
+        # the patient's own number is one, whatever stands around it
+        self.assertEqual(hva.found_in_text('AFP 1250000 IU/mL', self.known(patient_id='1250000')), ['1250000'])
+
+
 class Table(unittest.TestCase):
     def test_table_is_whole(self):
         """Table E.1-1 of the 2026e edition: 653 plain tags."""

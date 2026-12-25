@@ -1,7 +1,7 @@
 """Collections on disk: a folder of copied studies plus collection.json.
 
     HCC LI-RADS/                      one collection
-        collection.json               name, and per study: status, star, memo, tags
+        collection.json               name, purpose, and per study: status, star, memo, tags, fields
         홍길동_20260101_3fa9c1d2/      patient _ study date _ hash of the study UID
             0008_HBP20m_7b21e0aa/     series number _ description _ hash of the series UID
                 9c41...e7.dcm         hash of the SOP instance UID
@@ -42,6 +42,26 @@ _SPACE_MARGIN = 200 * 1024 * 1024      # left free on the disk a collection is o
 
 # Written as words so the file can be read, and edited, without this program.
 _STATUS_WORDS = ('unread', 'active', 'done')
+
+# What a collection is for, and what is entered for each of its studies then:
+# one line, several, or one of the words given.  Kept per collection, unlike
+# memo and tags: a study can be 'control' in one and a teaching case in another.
+# The teaching fields are those of RSNA's MIRC teaching files.
+PURPOSES = ('general', 'research', 'teaching')
+LINE, TEXT = 'line', 'text'
+FIELDS = {
+    'research': {
+        'subject': LINE, 'group': LINE, 'timepoint': LINE,
+        'decision': ('include', 'exclude'), 'reason': LINE},
+    'teaching': {
+        'title': LINE, 'history': TEXT, 'findings': TEXT, 'diagnosis': LINE,
+        'differential': TEXT, 'discussion': TEXT,
+        'level': ('primary', 'intermediate', 'advanced'),
+        'category': ('neuro', 'chest', 'cardiovascular', 'breast', 'gastrointestinal',
+                     'genitourinary', 'musculoskeletal', 'pediatric', 'interventional',
+                     'ultrasound', 'nuclear', 'other')},
+}
+FIELD_KINDS = {field: kind for fields in FIELDS.values() for field, kind in fields.items()}
 
 
 # ─────────────────────────────────────────────────────────────
@@ -109,10 +129,17 @@ def set_of(ctype):
     return set_id if kind == 'anonymized' else ''
 
 
-def new_manifest(name, ctype='general'):
+def new_manifest(name, ctype='general', purpose=None):
     return {'format': _FORMAT_ANONYMOUS if set_of(ctype) else _FORMAT,
             'version': _VERSION, 'name': name, 'type': ctype,
+            **({'purpose': purpose} if purpose else {}),
             'created': time.strftime('%Y-%m-%dT%H:%M:%S'), 'studies': {}}
+
+
+def purpose_of(man):
+    """What the collection is for, '' where the file does not say (v4.5)."""
+    purpose = man.get('purpose')
+    return purpose if isinstance(purpose, str) else ''
 
 
 def load_manifest(folder):
@@ -260,6 +287,45 @@ def merge_user(base, mine, theirs):
         else:
             out.append(max(x for x in (m, t) if x is not None))
     return tuple(out)
+
+
+def fields_of(entry):
+    """{field: text} from a study's entry; None where it has no fields at all,
+    which does not mean that they were emptied."""
+    fields = entry.get('fields')
+    if not isinstance(fields, dict):
+        return None
+    return {k: v for k, v in fields.items() if isinstance(v, str) and v}
+
+
+def fields_to_entry(entry, fields):
+    """Write {field: text} into a study's entry.  What is not text there was
+    not written by this version, and stays."""
+    old = entry.get('fields')
+    other = {k: v for k, v in old.items() if not isinstance(v, str)} if isinstance(old, dict) else {}
+    entry['fields'] = {**{k: fields[k] for k in FIELD_KINDS if k in fields},      # in this order
+                       **other, **fields}
+
+
+def merge_fields(base, mine, theirs):
+    """As merge_user, for the fields.  Where both sides changed one, both texts
+    are kept; of two choices, the one made here."""
+    base, out = base or {}, {}
+    for field in dict.fromkeys((*mine, *theirs)):
+        b, m, t = (side.get(field, '') for side in (base, mine, theirs))
+        kind = FIELD_KINDS.get(field, LINE)
+        if m == t or t == b:
+            new = m
+        elif m == b:
+            new = t
+        elif isinstance(kind, tuple):
+            new = m or t
+        else:
+            between = '\n' if kind == TEXT else ' / '
+            new = t if m in t else m if t in m else m + between + t
+        if new:
+            out[field] = new
+    return out
 
 
 # ─────────────────────────────────────────────────────────────

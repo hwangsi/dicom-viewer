@@ -375,6 +375,14 @@ def _walk(ds):
             yield elem
 
 
+def _names(elem):
+    """The words of each spelling in a person's name: KIM^YOUNG HEE=金英姬=김영희."""
+    for value in _values(elem):
+        for s in _readings(value):
+            for group in s.split('='):
+                yield [w for w in re.split(r'[\^\s,]+', group) if w]
+
+
 def _identifiers(ds):
     """Texts that must not be found in the copy, taken from the original."""
     out = set()
@@ -383,13 +391,10 @@ def _identifiers(ds):
         if elem.tag.is_private:
             continue
         if vr == 'PN':
-            for value in _values(elem):
-                for s in _readings(value):
-                    for group in s.split('='):
-                        words = [w for w in re.split(r'[\^\s,]+', group) if w]
-                        for w in words + [''.join(words)]:
-                            if len(w) >= (3 if w.isascii() else 2):
-                                out.add(w)
+            for words in _names(elem):
+                for w in words + [''.join(words)]:
+                    if len(w) >= (3 if w.isascii() else 2):
+                        out.add(w)
         elif tag in _NUMBERS:
             for value in _values(elem):
                 out.update(s for s in (r.strip() for r in _readings(value)) if len(s) >= 4)
@@ -416,6 +421,163 @@ def _pattern(identifiers):
             p = rf'(?<![0-9a-z]){p}(?![0-9a-z])'
         parts.append(p)
     return re.compile('|'.join(parts))
+
+
+# ─────────────────────────────────────────────────────────────
+#  Texts that people typed
+# ─────────────────────────────────────────────────────────────
+# What may tell who the patient is besides what the header holds: dates in the
+# ways they are written, numbers as long as a patient ID, phone and pathology
+# numbers, and an age over 90 (see _age).  Laboratory values and references to
+# papers are long numbers, too, and belong in such a text.
+_Y, _M, _D = r'(?:19|20)\d\d', r'(?:1[0-2]|0?[1-9])', r'(?:3[01]|[12]\d|0?[1-9])'
+_MM, _DD = r'(?:1[0-2]|0[1-9])', r'(?:3[01]|[12]\d|0[1-9])'
+_MONTH = (r'(?<![a-z])(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|'
+          r'aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|enero|febrero|'
+          r'marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)(?![a-z])')
+_TH, _OF = r'(?:st|nd|rd|th)?', r'(?:(?:of|del?)\s+)?'
+_UNIT = (r'\s?(?:%|[x×]\s?10|[kmµμnpu]?i?u\s?/|[kmµμ]?iu(?![a-z])|copies|cells|[kmµμunpf]?g(?![a-z])|'
+         r'/\s?(?:[mµμud]?l|mm|cm|hpf)(?![a-z])|(?:[mµμ]?m|cm|m?l|m?s|hu|percent)(?![a-z]))')
+_VALUE = rf'(?!\d|{_UNIT})'                      # the end of a number that is no measurement
+# What makes the number after it a value, a reference or a version.
+_NO_ID = re.compile(r'(?:nct|kct|pmc|pmid|doi|dna|rna|afp|pivka(?:-ii)?|ca\s?19-9|ca-?\s?125|cea|psa|'
+                    r'wbc|rbc|plt|platelets?|백혈구|적혈구|혈소판|rads|version|ver|(?<![a-z])v)[\s:=.수은는이가]{0,4}v?$')
+# Names that are words, too, and tell something only together with another one.
+_WORDS = frozenset((
+    'min', 'max', 'sec', 'sun', 'young', 'long', 'short', 'low', 'high', 'may', 'april', 'june', 'august',
+    'song', 'hand', 'head', 'bone', 'neck', 'foot', 'white', 'black', 'brown', 'green', 'gray', 'grey',
+    'wall', 'case', 'page', 'field', 'small', 'little', 'rose', 'stone', 'wood', 'the', 'and', 'for'))
+_IN_TEXTS = re.compile('|'.join((
+    rf'(?<!\d){_Y}\s?[-./]\s?{_M}(?:\s?[-./]\s?{_D})?(?!\d)',              # 2025-03-15, 2025.3
+    rf'(?<!\d)(?:{_Y}|\d\d){_MM}{_DD}{_VALUE}',                            # 20250315, 250315
+    rf"(?<![\d.])\d\d(?P<s>[-./]){_M}(?P=s){_D}{_VALUE}",                  # 25.3.15
+    rf"['’`]\d\d\s?\.\s?{_M}(?:\s?\.\s?{_D})?(?!\d)",                      # '25.3
+    rf'(?<!\d)\d\d?(?P<t>[-./])\d\d?(?P=t){_Y}(?!\d)',                     # 15/03/2025
+    rf'(?<!\d)(?:19|20)?\d\d\s?[년年]\s?{_M}\s?[월月](?:\s?{_D}\s?[일日])?',      # 2025년 3월
+    rf'(?<!\d){_M}\s?[월月]\s?{_D}\s?[일日]',                                # 3월 15일
+    rf'(?<!\d){_D}{_TH}[-\s./,]{{0,3}}{_OF}{_MONTH}[-\s./,]{{0,3}}{_OF}{_Y}(?!\d)',    # 15 March 2025
+    rf"(?<!\d){_D}[-\s./]?{_MONTH}[-\s./,]{{0,2}}'?\d\d(?!\d)",            # 15-Mar-25
+    rf'{_MONTH}[-\s./,]{{0,3}}{_OF}(?:{_D}{_TH}[-\s./,]{{1,3}})?{_Y}(?!\d)',           # March 15, 2025
+    rf'(?<!\d){_Y}[-\s./,]{{0,2}}{_MONTH}(?:[-\s./]{{1,2}}{_D}(?!\d))?',   # 2025 March
+    rf'{_MONTH}\.?\s+{_D}{_TH}(?![\d]|\.\d|{_UNIT})',                      # March 15
+    rf'(?<![\d.]){_D}{_TH}\s+{_OF}{_MONTH}',                               # 15 March
+    rf'(?<![\d.])\d{{7,}}{_VALUE}',
+    r'(?<!\d)(?:\+?82[-.\s]?\d|0\d)\d?[-.)\s]\s?\d{3,4}[-.\s]\d{4}(?!\d)',  # 02-2072-1234
+    r'(?<![0-9a-z])[a-z]{1,3}[-\s]?(?:1[5-9]|2\d)-\d{4,}(?!\d)',           # S26-12345
+    r'(?<!\d)(?:9[1-9]|1[0-2]\d)\s?(?:세|살|歳|岁|años|y\.?\s?/?o(?![a-z])|[-\s]?(?:years?|yrs?)[-\s]old)',
+    r'(?<![a-z])aged?\s(?:9[1-9]|1[0-2]\d)(?!\d)',
+    r'(?<![\d.])(?<!tc)(?<!tc[-\s])(?:(?:9[1-9]|10\d)(?:\s?/\s?)?|9[1-9]\s)[mf](?![a-z/]|[-\s]?tc)',   # 93M
+    r'(?<![0-9a-z])[mf]\s?/\s?(?:9[1-9]|1[01]\d)(?!\d)',                   # F/93
+)))
+
+
+def _names_in_texts(elem):
+    """A person's name in the ways it is written in a text.  Of a Korean one
+    the whole of it, or a part with 님 or 씨: 지연, 하나 and 정상 are names and
+    words.  Of one in Latin letters each word that is no other word, or two."""
+    for words in _names(elem):
+        name = ''.join(words)
+        if re.fullmatch('[가-힣]{2,5}', name):
+            yield name
+            if len(name) >= 3:
+                yield from (name[0] + '씨', name[1:] + '씨', name[1:] + '님')
+            continue
+        for w in words + [name]:
+            if len(w) >= (3 if w.isascii() else 2) and w not in _WORDS:
+                yield w
+        for a, b in zip(words, words[1:]):
+            if a.isascii() and b.isascii() and len(a + b) >= 4:
+                yield f'{a} {b}'
+                if len(words) == 2:
+                    yield f'{b} {a}'
+
+
+def text_identifiers(ds):
+    """What to look for in a text that somebody typed about a study, from the
+    header of one of its images: as for the copies, but names as in
+    _names_in_texts, and besides the hospital's name for short, numbers without
+    the zeros in front, and the days without their year or with it at the end
+    ('12/24', '12/24/26')."""
+    words, out = set(), set()
+    for elem in _walk(ds):
+        if elem.VR == 'PN' and not elem.tag.is_private:
+            words.update(w for name in _names(elem) for w in name + [''.join(name)])
+            out.update(_names_in_texts(elem))
+    out |= _identifiers(ds) - words
+    out.update([s.lstrip('0') for s in out if s.isdigit() and len(s.lstrip('0')) >= 5])
+    for s in (r.strip() for t in _texts(ds, 0x00080080) for r in _readings(t)):
+        m = (re.match(r'(.{2,}?대)(?:학교?)?(?:\s*부속)?\s*(?:병원|의료원)', s)
+             or re.match(r'(.{3,}?)\s*(?:종합병원|병원|의료원)', s)
+             or re.match(r'(.*?[a-z]{3}\s.*?[a-z]{3}.*?)[\s,]+(?:university\s+)?'
+                         r'(?:hospital|medical cent(?:er|re)|clinic)(?![a-z])', s))
+        if m:
+            out.add(m[1])
+    for tag in (0x00080020, _BIRTH_DATE):
+        day = _day(ds, tag)
+        if day:
+            for md in (f"{day[1]}/{day[2]}", f"{day[1]:02d}/{day[2]:02d}"):
+                out.update((md, f"{md}/{day[0] % 100:02d}"))
+    return out
+
+
+@functools.lru_cache(maxsize=64)
+def _text_pattern(identifiers):
+    """Like _pattern, for the ways in which people write these: 김 영희 for a
+    name, 7234-5678 for a number, or only the digits of X-990017."""
+    parts = [_ALWAYS]
+    for s in sorted(identifiers, key=len, reverse=True):
+        core = re.sub('[^0-9a-z]', '', s)
+        if not s.isascii():
+            # not the 아주대 of a hospital in 아주 대형 종괴
+            spaced = len(s) >= 3 and not s.endswith('대') and not re.search(r'\s', s)
+            parts.append(r'\s*'.join(map(re.escape, s)) if spaced else re.escape(s))
+        elif not re.search(r'\d', s):
+            words = r'[-,.\s]{0,2}'.join(map(re.escape, s.split(' ')))
+            parts.append(rf'(?<![0-9a-z]){words}(?![0-9a-z])')
+        elif len(core) >= 5:
+            parts.append(rf"(?<![0-9a-z]){r'[-./\s]?'.join(core)}(?!\d)")
+            parts += [rf'(?<!\d){run}(?!\d)' for run in re.findall(r'\d{5,}', s)]
+        else:                             # not in 1234.5 or 1/5/10
+            parts.append(rf'(?<![\d/])(?<!\d\.){re.escape(s)}(?![\d]|[./]\d)')
+    return re.compile('|'.join(parts))
+
+
+def _means_something_else(word, before):
+    """Whether what looks like a date, an age or a patient's number is none."""
+    if re.fullmatch(r'[\d.]+', word):                    # AFP: 1200000, LI-RADS v2018.12
+        return bool(_NO_ID.search(before))
+    if re.fullmatch(r'\d+\s?m|\d+\sf', word):            # metres
+        return True
+    month = re.search(_MONTH, word.casefold())
+    if not month:
+        return False
+    written = word[slice(*month.span())]
+    if written == 'may':                                 # may 10 percent, but may 2025
+        return not re.match(rf'\W{{0,3}}{_Y}', word[month.end():])
+    if re.search(_Y, word):
+        return False
+    # OCT, MAR and SEP are techniques as well: without a year only 'Oct 3'
+    return (len(re.findall(r'\d+', word)) == 1 and len(month[0]) <= 4
+            and month[0] not in ('june', 'july', 'mayo') and written != written.capitalize())
+
+
+def found_in_text(text, identifiers):
+    """What in a typed text may tell who the patient is -> the words found, []
+    if none.  It cannot find everything: nicknames, occupations, other people
+    and places, or a name that the header has in another script."""
+    text = unicodedata.normalize('NFC', text)
+    low = _norm(text)
+    if len(low) != len(text):                    # German ß
+        text = low
+    spans = [m.span() for m in _text_pattern(frozenset(identifiers)).finditer(low)]
+    spans += [m.span() for m in _IN_TEXTS.finditer(low)
+              if not _means_something_else(text[m.start():m.end()], low[:m.start()])]
+    out, end = [], 0
+    for a, b in sorted(spans, key=lambda x: (x[0], -x[1])):      # the same words found twice
+        if a >= end:
+            out.append(text[a:b])
+            end = b
+    return list(dict.fromkeys(out))
 
 
 def _leaks(elem, pattern):
