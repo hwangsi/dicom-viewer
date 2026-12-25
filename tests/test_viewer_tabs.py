@@ -12,6 +12,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import pydicom
+
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -396,6 +398,57 @@ class ViewerTabTests(unittest.TestCase):
         self.assertEqual(len(self.win._sessions), 1)
         self.assertTrue(self.on_library())
         self.assertFalse([k for k in dv._header_cache if k.endswith(f'@{rid}')])
+
+    def test_a_case_whose_diagnosis_is_hidden(self):
+        page = self.win.library_page
+        page.add_folders([self.data])
+        self.wait_idle()
+        rid, _ = page.new_collection('Cases', os.path.join(self.tmp, 'home'), purpose='teaching')
+        page.add_to_collection([self.uid_a], rid)
+        end = time.time() + 20
+        while page.copier.busy() and time.time() < end:
+            self.pump(0.02)
+        self.wait_idle()
+        named = lambda s: 'Test study' in s.tip                                     # noqa: E731
+
+        def overlay(session):
+            """What the panels of a tab write over the images."""
+            out = []
+            real = dv.build_overlay
+            with mock.patch.object(dv, 'build_overlay',
+                                   side_effect=lambda *a: out.append(real(*a)) or out[-1]):
+                for p in session.grid.panels:
+                    p.grab()
+            self.assertGreaterEqual(len(out), sum(bool(p.series) for p in session.grid.panels))
+            return str(out)
+        page._library.set_setting('hide_diagnoses', '1')
+        page.reload()
+        self.open_study(self.uid_a)                         # from 'All studies': the folder's
+        page._view = page.proxy.view = ('root', rid)
+        page.reload()
+        self.pump(0.1)
+        self.win._show_library(True)
+        self.open_study(self.uid_a)                         # the collection's
+        folder, case = self.win._sessions
+        self.assertNotEqual(folder.source, case.source)
+        self.assertTrue(named(folder) and 'Test study' in overlay(folder))
+        self.assertFalse(named(case) or 'Test study' in overlay(case))
+        self.assertIn('T2', overlay(case))
+        case.grid.set_layout('2x2' if case.grid._mode != '2x2' else '1x3')
+        self.assertNotIn('Test study', overlay(case))
+        page.hide_diagnoses(False)
+        self.assertTrue(named(case) and 'Test study' in overlay(case))
+        page.hide_diagnoses(True)
+        self.assertFalse(named(case) or 'Test study' in overlay(case))
+        self.assertTrue(named(folder) and 'Test study' in overlay(folder))
+
+    def test_what_the_overlay_leaves_out(self):
+        ds = pydicom.Dataset()
+        ds.StudyDescription, ds.ProtocolName, ds.SeriesDescription = 'HCC follow-up', 'Liver HCC', 'Arterial'
+        self.assertIn('HCC follow-up', str(dv.build_overlay(ds, 0, 1)))
+        self.assertIn('Liver HCC', str(dv.build_overlay(ds, 0, 1)))
+        self.assertNotIn('HCC', str(dv.build_overlay(ds, 0, 1, True)))
+        self.assertIn('Arterial', str(dv.build_overlay(ds, 0, 1, True)))
 
     def test_slices_being_read_ahead_do_not_keep_a_copy_from_the_bin(self):
         page = self.win.library_page

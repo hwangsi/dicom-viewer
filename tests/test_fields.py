@@ -21,7 +21,10 @@ try:
     from PyQt6.QtCore import QPoint, QPointF, Qt
     from PyQt6.QtGui import QWheelEvent
     from PyQt6.QtTest import QTest
-    from PyQt6.QtWidgets import QApplication, QMainWindow, QMenu, QMessageBox, QScrollArea
+    from PyQt6.QtWidgets import (
+        QAbstractButton, QApplication, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
+        QPlainTextEdit, QScrollArea,
+    )
     import hv_library_ui as ui
     HAVE_QT = True
 except ImportError:
@@ -543,8 +546,17 @@ class FieldsPageTests(unittest.TestCase):
             win.resize(100, 700)
             self.pump(0.1)
             least = win.width()
-            for rid in [*views, None, *views[::-1]]:
-                self.show(rid)
+            for rid in [*views, None, *views[::-1], 'hide', *views, None, 'answer', 'show', *views]:
+                if isinstance(rid, str):
+                    if rid == 'answer':
+                        self.show(views[0])
+                        self.select(self.uids[0])
+                        page._show_answer()
+                    else:
+                        page.hide_diagnoses(rid == 'hide')
+                    self.pump(0.1)
+                else:
+                    self.show(rid)
                 self.assertEqual(win.width(), least)
                 self.assertLessEqual(page.layout().totalMinimumSize().width(), page.width())  # no overlap
                 if page.right.isVisible():
@@ -717,6 +729,159 @@ class FieldsPageTests(unittest.TestCase):
         self.page._finish_sync(5)
         man, _digest = hvc.load_manifest(self.lib.root_path(rid))
         self.assertEqual(man['purpose'], 'research')
+
+    def visible_text(self):
+        """All that can be read on the page."""
+        page, hh = self.page, self.page.table.horizontalHeader()
+        out = [getattr(w, '_full', '') or w.text()                      # also what is cut for want of room
+               for kind in (QLabel, QLineEdit, QAbstractButton) for w in page.findChildren(kind)
+               if w.isVisible()]
+        out += [w.toPlainText() for w in page.findChildren(QPlainTextEdit) if w.isVisible()]
+        out += [str(page.proxy.index(r, c).data() or '') for r in range(page.proxy.rowCount())
+                for c in range(page.proxy.columnCount()) if not hh.isSectionHidden(c)]
+        return '\n'.join(out)
+
+    def test_hiding_diagnoses(self):
+        rid, page, form = self.make('teaching'), self.page, self.form
+        ahn, baek, _cho = self.uids
+        answer = {'title': 'aTitle', 'findings': 'aFindings', 'diagnosis': 'aDiagnosis',
+                  'differential': 'aDifferential', 'discussion': 'aDiscussion'}
+        shown = {'history': 'aHistory', 'level': 'advanced', 'category': 'chest'}
+        self.lib.set_fields(rid, [ahn], {**answer, **shown})
+        self.lib.set_comment(ahn, 'aMemo')
+        self.lib.set_tags(ahn, 'aTag')
+        page.reload()
+        self.select(ahn)
+        secret = [*answer.values(), 'aMemo', 'aTag', 'Test study']
+        seen = lambda: [x for x in secret if x in self.visible_text()]              # noqa: E731
+        self.assertEqual(seen(), secret)
+        self.assertTrue(form.hide_btn.isVisible() and not form.show_btn.isVisible())
+        columns, changed = self.columns(), []
+        page.hiding_changed.connect(lambda: changed.append(page.hides_diagnosis(f'study:x@{rid}')))
+        page.table.sortByColumn(next(c for c, f in ui._COL_FIELDS.items() if f == 'diagnosis'),
+                                Qt.SortOrder.AscendingOrder)
+        QTest.mouseClick(form.hide_btn, Qt.MouseButton.LeftButton)
+        self.assertEqual((seen(), changed), ([], [True]))           # at once
+        self.pump(0.12)
+        self.assertEqual(seen(), [])
+        self.assertEqual([c for c in columns if c not in self.columns()],
+                         ['Title', 'Diagnosis', 'Description', 'Memo'])
+        self.assertEqual(page.table.horizontalHeader().sortIndicatorSection(), ui.C_DATE)
+        self.assertIn('aHistory', self.visible_text())
+        self.assertTrue(form._chips['level']['advanced'].isChecked() and form._chips['level']['advanced'].isVisible())
+        # nor does a search give it away
+        for text, found in (*((x, 0) for x in secret), ('ahistory', 1), ('chest advanced', 1), ('ahn', 1),
+                            ('reading', 0)):
+            page.search.setText(text)
+            self.assertEqual(page.proxy.rowCount(), found, text)
+        page.search.clear()
+        self.assertEqual([k for k in (None, '', f'/data/x@{rid}', f'study:x@{rid}1', f'study:x@1{rid}',
+                                      f'study:x@{self.lib.roots()[0]["id"]}') if page.hides_diagnosis(k)], [])
+        # shown for one study, until another is selected
+        self.select(ahn)
+        QTest.mouseClick(form.show_btn, Qt.MouseButton.LeftButton)
+        self.assertEqual(seen(), secret)
+        self.assertNotIn('Diagnosis', self.columns())
+        self.assertFalse(form.show_btn.hasFocus())
+        page.reload()                                       # a scan, say
+        self.pump(0.12)
+        self.assertEqual(seen(), secret)
+        self.select(baek)
+        self.select(ahn)
+        self.assertEqual(seen(), [])
+        self.select(ahn, baek)
+        self.assertFalse(form.show_btn.isEnabled())
+        self.assertEqual(seen(), [])
+        self.select(ahn)
+        page._show_answer()
+        self.assertEqual(seen(), secret)
+        page._show_answer()
+        self.assertEqual(seen(), [])
+        page._show_answer()
+        self.show(None)
+        self.select(ahn)
+        self.assertIn('Test study', page.d_sub._full)
+        for i in range(page.tree.topLevelItem(2).childCount()):
+            page.tree.setCurrentItem(page.tree.topLevelItem(2).child(i))
+        self.assertEqual((page._view, seen()), (('root', rid), []))
+        self.pump(0.12)
+        self.assertEqual(seen(), [])
+        # it is about the teaching collections, all of them, and still so the next time
+        other = self.make('teaching', name='second')
+        self.assertNotIn('Diagnosis', self.columns())
+        self.assertTrue(form.show_btn.isVisible())
+        self.make('research')
+        self.assertFalse(form.hide_btn.isVisible() or form.show_btn.isVisible())
+        self.assertTrue(page.memo.isVisible() and 'Description' in self.columns())
+        again = ui.LibraryPage(self.lib, page._tr, os.path.join(self.tmp, 'thumbs'))
+        self.addCleanup(again.deleteLater)
+        self.addCleanup(again.shutdown)
+        self.assertTrue(again.hides_diagnosis(f'study:x@{other}'))
+        page.set_purpose(other, 'research')
+        self.assertFalse(page.hides_diagnosis(f'study:x@{other}'))
+        self.show(rid)
+        self.select(ahn)
+        QTest.mouseClick(form.hide_btn, Qt.MouseButton.LeftButton)
+        self.pump(0.12)
+        self.assertEqual((seen(), self.columns()), (secret, columns))
+        self.assertFalse(page.hides_diagnosis(f'study:x@{rid}'))
+
+    def test_the_keyboard_is_not_left_in_another_field(self):
+        """When the field that is typed in gets hidden, the list takes over."""
+        rid, page, form = self.make('teaching'), self.page, self.form
+        win = page.window()
+        for w in (*(form.editors[f] for f in ui._ANSWERS), page.memo, page.tags):
+            for hide in (lambda: page.hide_diagnoses(True), page._show_answer):
+                self.select(self.uids[0])
+                if hide == page._show_answer:
+                    page._show_answer()
+                w.setFocus()
+                self.assertIs(win.focusWidget(), w)
+                hide()
+                self.assertIs(win.focusWidget(), page.table)
+                QTest.keyClick(win.focusWidget(), Qt.Key.Key_Down)
+                self.pump(0.12)
+                self.assertEqual(page._current_uid(), self.uids[1])
+            page.hide_diagnoses(False)
+        self.assertEqual([self.stored(rid, u) for u in self.uids], [{}, {}, {}])
+        form.editors['history'].setFocus()                          # this one stays
+        page.hide_diagnoses(True)
+        self.assertIs(win.focusWidget(), form.editors['history'])
+
+    def test_hiding_loses_nothing_that_was_typed(self):
+        rid, page, form = self.make('teaching'), self.page, self.form
+        ahn, baek, _cho = self.uids
+        self.select(ahn)
+        form.editors['diagnosis'].setText('HCC')
+        page.memo.setPlainText('memo')
+        page.tags.setText('tag')
+        page.tags.setModified(True)
+        page.hide_diagnoses(True)                                  # before any timer fired
+        self.pump(0.12)
+        page._show_answer()
+        form.editors['findings'].setPlainText('washout')
+        page.memo.setPlainText('memo 2')
+        page._show_answer()                                        # hidden again while pending
+        self.select(baek)
+        form.editors['history'].setPlainText('fever')
+        self.select(ahn)
+        rows = {s['study_uid']: s for s in self.lib.studies()}
+        self.assertEqual(rows[ahn]['fields'][rid], {'diagnosis': 'HCC', 'findings': 'washout'})
+        self.assertEqual((rows[ahn]['comment'], rows[ahn]['tags']), ('memo 2', 'tag'))
+        self.assertEqual(rows[baek]['fields'][rid], {'history': 'fever'})
+        self.assertEqual((rows[baek]['comment'], rows[baek]['tags']), ('', ''))
+
+    def test_a_memo_not_stored_yet_survives_a_change_of_view(self):
+        self.select(self.uids[0])
+        self.page.memo.setFocus()
+        self.page.memo.setPlainText('just typed')
+        self.page.tree.setFocus()
+        self.page.reload()
+        self.pump(0.12)                                    # sooner than it is stored by itself
+        self.assertEqual(self.page.memo.toPlainText(), 'just typed')
+        self.page._flush_edits()
+        self.assertEqual(self.lib.studies()[0]['comment'] or self.lib.studies()[1]['comment']
+                         or self.lib.studies()[2]['comment'], 'just typed')
 
     def test_deidentified_copies(self):
         self.make('research', ('HCC', 'shift'))

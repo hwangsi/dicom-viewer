@@ -70,6 +70,9 @@ _COL_KEYS += tuple(f'lib_f_{f}' for f in _COL_FIELDS.values())
 _DETAIL_WIDTH = 370         # where it stands below the list
 # Fields that say the same of many studies, and are entered for all that are selected.
 _FIELDS_FOR_MANY = {'group', 'timepoint', 'decision', 'reason', 'level', 'category'}
+# What gives a teaching case away.  While diagnoses are hidden these are, and
+# with them the study's description, tags and memo.
+_ANSWERS = ('title', 'findings', 'diagnosis', 'differential', 'discussion')
 _STATUS_KEYS = {STATUS_UNREAD: 'lib_st_unread', STATUS_ACTIVE: 'lib_st_active',
                 STATUS_DONE: 'lib_st_done'}
 _QUICK = (('all', 'lib_all'), ('today', 'lib_today'), ('7d', 'lib_7d'),
@@ -213,10 +216,16 @@ STRINGS = {
         'lib_an_table_name':  "{name} 연결표",
         'lib_an_table_head':  "번호|등록번호|이름|생년월일|검사일|사본의 검사일|검사명|Accession No.|원본 Study UID|사본 Study UID",
         'lib_an_table_done':  "연결표를 저장했습니다. 환자 이름과 등록번호가 들어 있으니 익명화한 폴더와 함께 보내지 마세요: {path}",
-        'lib_an_table_inside':"익명화 컬렉션 폴더 안에는 연결표를 저장할 수 없습니다. 폴더를 건네면 어느 번호가 누구인지도 함께 넘어갑니다. 다른 위치를 고르세요.",
-        'lib_an_table_synced':"클라우드와 동기화되는 폴더입니다. 환자 이름과 등록번호가 외부 서버로 올라갈 수 있습니다. 그래도 저장할까요?",
-        'lib_an_table_open':  "연결표를 저장하지 못했습니다. 이 파일이 Excel 같은 다른 프로그램에 열려 있으면 닫고 다시 저장하세요. 열려 있지 않으면 저장할 수 있는 다른 위치를 고르세요.",
-        'lib_an_table_failed':"연결표를 저장하지 못했습니다: {error}",
+        'lib_tb_inside':     "익명화 컬렉션 폴더 안에는 저장할 수 없습니다. 이 파일에는 환자 이름과 등록번호가 있어서, 폴더를 건네면 함께 넘어갑니다. 다른 위치를 고르세요.",
+        'lib_tb_synced':     "클라우드와 동기화되는 폴더입니다. 환자 이름과 등록번호가 외부 서버로 올라갈 수 있습니다. 그래도 저장할까요?",
+        'lib_tb_open':       "파일을 저장하지 못했습니다. 이 파일이 Excel 같은 다른 프로그램에 열려 있으면 닫고 다시 저장하세요. 열려 있지 않으면 저장할 수 있는 다른 위치를 고르세요.",
+        'lib_tb_failed':     "파일을 저장하지 못했습니다: {error}",
+        'lib_cl_list':       "검사 목록 저장…",
+        'lib_cl_list_title': "검사 목록을 저장할 파일",
+        'lib_cl_list_name':  "{name} 목록",
+        'lib_cl_list_head':  "환자|ID|성별|나이|검사일|종류|검사명|Accession No.|시리즈|영상",
+        'lib_cl_list_done':  "검사 목록을 저장했습니다: {path}",
+        'lib_cl_list_names': "검사 목록을 저장했습니다. 환자 이름과 ID가 들어 있습니다: {path}",
         'lib_an_nokey':       "'{name}'은(는) 다른 라이브러리에서 만든 익명화 컬렉션입니다. 여기에는 연결표가 없어서, 검사를 추가하면 같은 환자가 다른 번호를 받을 수 있습니다.\n\n컬렉션을 만든 PC에서 '⋯ → 라이브러리 내보내기…'로 저장한 파일을 '⋯ → 라이브러리 가져오기…'로 가져오면 추가할 수 있습니다.",
         'lib_an_left_title':  "넣지 않은 영상",
         'lib_an_left':        "'{name}' 컬렉션에 새로 넣은 영상은 {new}장입니다. 아래 {n}장은 넣지 않았습니다.",
@@ -282,6 +291,10 @@ STRINGS = {
         'lib_v_other':       "기타",
         'lib_f_mixed':       "(서로 다름)",
         'lib_f_private':     "여기에 적은 내용과 태그, 메모는 컬렉션 폴더에 저장되어 사본과 함께 전달됩니다. 환자 이름이나 등록번호를 적지 마세요.",
+        'lib_q_hide':        "진단 가리기",
+        'lib_q_tip':         "제목, 소견, 진단, 감별진단, 토의, 검사명, 태그, 메모를 목록과 뷰어에서 가립니다. 가린 내용은 검색에도 나오지 않습니다. 컬렉션 이름과 시리즈 이름은 그대로 보이고, '전체 스터디' 같은 다른 보기에서는 가리지 않습니다.",
+        'lib_q_show':        "답 보기",
+        'lib_q_cover':       "답 가리기",
         'lib_cl_unwritten':  "검사 {n}개에 적은 내용을 아직 컬렉션 폴더에 저장하지 못했습니다. 드라이브가 연결되지 않았거나 쓸 수 없는 상태입니다. 지금 진행하면 그 내용은 사라집니다.",
     },
     'en': {
@@ -417,10 +430,16 @@ STRINGS = {
         'lib_an_table_name':  "{name} linking table",
         'lib_an_table_head':  "Number|Patient ID|Name|Birth date|Study date|Study date in the copy|Description|Accession No.|Original Study UID|Study UID in the copy",
         'lib_an_table_done':  "Linking table saved. It holds names and patient IDs; do not send it along with the de-identified folder: {path}",
-        'lib_an_table_inside':"The linking table cannot be saved inside a de-identified collection: whoever gets the folder would also learn which number is which patient. Choose another place.",
-        'lib_an_table_synced':"This folder is synced with a cloud service. Patient names and IDs could be uploaded to an outside server. Save it anyway?",
-        'lib_an_table_open':  "The linking table could not be saved. If the file is open in Excel or another program, close it there and save again. If it is not, choose a place you can write to.",
-        'lib_an_table_failed':"The linking table could not be saved: {error}",
+        'lib_tb_inside':     "This file cannot be saved inside a de-identified collection. It holds patient names and IDs, and whoever gets the folder would get them too. Choose another place.",
+        'lib_tb_synced':     "This folder is synced with a cloud service. Patient names and IDs could be uploaded to an outside server. Save it anyway?",
+        'lib_tb_open':       "The file could not be saved. If it is open in Excel or another program, close it there and save again. If it is not, choose a place you can write to.",
+        'lib_tb_failed':     "The file could not be saved: {error}",
+        'lib_cl_list':       "Save list of studies…",
+        'lib_cl_list_title': "File for the list of studies",
+        'lib_cl_list_name':  "{name} studies",
+        'lib_cl_list_head':  "Patient|ID|Sex|Age|Date|Modality|Description|Accession No.|Series|Images",
+        'lib_cl_list_done':  "List of studies saved: {path}",
+        'lib_cl_list_names': "List of studies saved. It holds patient names and IDs: {path}",
         'lib_an_nokey':       "'{name}' is a de-identified collection made in another library. Its linking table is not here, so a patient could get a second number if studies were added.\n\nOn the PC it was made on, use '⋯ → Export library…', then '⋯ → Import library…' here with that file.",
         'lib_an_left_title':  "Images left out",
         'lib_an_left':        "{new} new image(s) went into the collection '{name}'. These {n} did not:",
@@ -486,6 +505,10 @@ STRINGS = {
         'lib_v_other':       "Other",
         'lib_f_mixed':       "(different)",
         'lib_f_private':     "What is entered here, and the tags and memo, is stored in the collection's folder and goes along with the copies. Do not enter patient names or IDs.",
+        'lib_q_hide':        "Hide diagnosis",
+        'lib_q_tip':         "Hides title, findings, diagnosis, differential, discussion, study description, tags and memo in the list and in the viewer. A search does not find them either. The names of the collection and of the series stay visible, and nothing is hidden in other views such as 'All studies'.",
+        'lib_q_show':        "Show answer",
+        'lib_q_cover':       "Hide answer",
         'lib_cl_unwritten':  "What was entered for {n} of its studies has not been saved in the collection's folder: the drive is not connected, or cannot be written to. If you go on now, it is lost.",
     },
     'es': {
@@ -621,10 +644,16 @@ STRINGS = {
         'lib_an_table_name':  "{name} correspondencia",
         'lib_an_table_head':  "Número|ID del paciente|Nombre|Fecha de nacimiento|Fecha del estudio|Fecha en la copia|Descripción|Accession No.|Study UID original|Study UID de la copia",
         'lib_an_table_done':  "Tabla guardada. Contiene nombres e ID de pacientes; no la envíe junto con la carpeta anonimizada: {path}",
-        'lib_an_table_inside':"La tabla no se puede guardar dentro de una colección anonimizada: quien reciba la carpeta sabría qué número es cada paciente. Elija otra ubicación.",
-        'lib_an_table_synced':"Esta carpeta se sincroniza con la nube. Los nombres e ID de pacientes podrían subirse a un servidor externo. ¿Guardar de todos modos?",
-        'lib_an_table_open':  "No se pudo guardar la tabla. Si el archivo está abierto en Excel u otro programa, ciérrelo y guarde de nuevo. Si no lo está, elija otra ubicación en la que pueda escribir.",
-        'lib_an_table_failed':"No se pudo guardar la tabla: {error}",
+        'lib_tb_inside':     "Este archivo no se puede guardar dentro de una colección anonimizada. Contiene nombres e ID de pacientes, y quien reciba la carpeta los recibiría también. Elija otra ubicación.",
+        'lib_tb_synced':     "Esta carpeta se sincroniza con la nube. Los nombres e ID de pacientes podrían subirse a un servidor externo. ¿Guardar de todos modos?",
+        'lib_tb_open':       "No se pudo guardar el archivo. Si está abierto en Excel u otro programa, ciérrelo y guarde de nuevo. Si no lo está, elija otra ubicación en la que pueda escribir.",
+        'lib_tb_failed':     "No se pudo guardar el archivo: {error}",
+        'lib_cl_list':       "Guardar lista de estudios…",
+        'lib_cl_list_title': "Archivo para la lista de estudios",
+        'lib_cl_list_name':  "{name} estudios",
+        'lib_cl_list_head':  "Paciente|ID|Sexo|Edad|Fecha|Modalidad|Descripción|Accession No.|Series|Imágenes",
+        'lib_cl_list_done':  "Lista de estudios guardada: {path}",
+        'lib_cl_list_names': "Lista de estudios guardada. Contiene nombres e ID de pacientes: {path}",
         'lib_an_nokey':       "'{name}' es una colección anonimizada creada en otra biblioteca. Su tabla de correspondencia no está aquí, así que un paciente podría recibir un segundo número al añadir estudios.\n\nEn el PC donde se creó, use '⋯ → Exportar biblioteca…' y después importe aquí ese archivo con '⋯ → Importar biblioteca…'.",
         'lib_an_left_title':  "Imágenes no incluidas",
         'lib_an_left':        "Se añadieron {new} imágenes nuevas a la colección '{name}'. Estas {n} no se incluyeron:",
@@ -690,6 +719,10 @@ STRINGS = {
         'lib_v_other':       "Otro",
         'lib_f_mixed':       "(distintos)",
         'lib_f_private':     "Lo que escriba aquí, las etiquetas y la nota se guardan en la carpeta de la colección y se entregan con las copias. No escriba nombres ni ID de pacientes.",
+        'lib_q_hide':        "Ocultar diagnóstico",
+        'lib_q_tip':         "Oculta título, hallazgos, diagnóstico, diferencial, discusión, descripción del estudio, etiquetas y nota en la lista y en el visor. La búsqueda tampoco los encuentra. Los nombres de la colección y de las series siguen visibles, y en otras vistas, como 'Todos los estudios', no se oculta nada.",
+        'lib_q_show':        "Ver respuesta",
+        'lib_q_cover':       "Ocultar respuesta",
         'lib_cl_unwritten':  "Lo escrito en {n} de sus estudios aún no se ha guardado en la carpeta de la colección: la unidad no está conectada o no admite escritura. Si continúa ahora, se perderá.",
     },
     'ja': {
@@ -825,10 +858,16 @@ STRINGS = {
         'lib_an_table_name':  "{name} 対応表",
         'lib_an_table_head':  "番号|患者 ID|氏名|生年月日|検査日|コピーの検査日|検査名|Accession No.|元の Study UID|コピーの Study UID",
         'lib_an_table_done':  "対応表を保存しました。氏名と患者 ID が含まれるため、匿名化したフォルダと一緒に送らないでください: {path}",
-        'lib_an_table_inside':"匿名化コレクションのフォルダの中には対応表を保存できません。フォルダを渡すと、どの番号が誰なのかも伝わってしまいます。別の場所を選んでください。",
-        'lib_an_table_synced':"クラウドと同期されるフォルダです。患者の氏名と ID が外部サーバーに送られる可能性があります。それでも保存しますか？",
-        'lib_an_table_open':  "対応表を保存できませんでした。ファイルが Excel などで開かれている場合は、閉じてからもう一度保存してください。開いていない場合は、書き込みできる別の場所を選んでください。",
-        'lib_an_table_failed':"対応表を保存できませんでした: {error}",
+        'lib_tb_inside':     "匿名化コレクションのフォルダの中には保存できません。このファイルには患者の氏名と ID が含まれるため、フォルダを渡すと一緒に渡ってしまいます。別の場所を選んでください。",
+        'lib_tb_synced':     "クラウドと同期されるフォルダです。患者の氏名と ID が外部サーバーに送られる可能性があります。それでも保存しますか？",
+        'lib_tb_open':       "ファイルを保存できませんでした。Excel などで開かれている場合は、閉じてからもう一度保存してください。開いていない場合は、書き込みできる別の場所を選んでください。",
+        'lib_tb_failed':     "ファイルを保存できませんでした: {error}",
+        'lib_cl_list':       "検査一覧を保存…",
+        'lib_cl_list_title': "検査一覧の保存先ファイル",
+        'lib_cl_list_name':  "{name} 検査一覧",
+        'lib_cl_list_head':  "患者|ID|性別|年齢|検査日|種別|検査名|Accession No.|シリーズ|画像",
+        'lib_cl_list_done':  "検査一覧を保存しました: {path}",
+        'lib_cl_list_names': "検査一覧を保存しました。患者の氏名と ID が含まれています: {path}",
         'lib_an_nokey':       "「{name}」は別のライブラリで作られた匿名化コレクションです。ここには対応表がないため、検査を追加すると同じ患者に別の番号が付く可能性があります。\n\n作成した PC で「⋯ → ライブラリを書き出す…」で保存したファイルを、ここで「⋯ → ライブラリを読み込む…」で読み込むと追加できます。",
         'lib_an_left_title':  "入れなかった画像",
         'lib_an_left':        "コレクション「{name}」に新しく入れた画像は {new} 枚です。次の {n} 枚は入れませんでした。",
@@ -894,6 +933,10 @@ STRINGS = {
         'lib_v_other':       "その他",
         'lib_f_mixed':       "(異なる値)",
         'lib_f_private':     "ここに入力した内容とタグ、メモはコレクションのフォルダに保存され、コピーと一緒に渡されます。患者の氏名やIDは書かないでください。",
+        'lib_q_hide':        "診断を隠す",
+        'lib_q_tip':         "タイトル、所見、診断、鑑別診断、考察、検査名、タグ、メモを一覧とビューアで隠します。隠した内容は検索にも出ません。コレクション名とシリーズ名はそのまま表示され、「すべての検査」などの他の表示では隠しません。",
+        'lib_q_show':        "答えを見る",
+        'lib_q_cover':       "答えを隠す",
         'lib_cl_unwritten':  "検査{n}件に入力した内容が、まだコレクションのフォルダに保存されていません。ドライブが接続されていないか、書き込めない状態です。このまま続けると、その内容は失われます。",
     },
     'zh': {
@@ -1029,10 +1072,16 @@ STRINGS = {
         'lib_an_table_name':  "{name} 对照表",
         'lib_an_table_head':  "编号|患者 ID|姓名|出生日期|检查日期|副本中的检查日期|检查名称|Accession No.|原 Study UID|副本 Study UID",
         'lib_an_table_done':  "对照表已保存。其中含有患者姓名和 ID，请勿与匿名化文件夹一起发送: {path}",
-        'lib_an_table_inside':"对照表不能保存在匿名合集的文件夹内：收到文件夹的人会知道每个编号是谁。请选择其他位置。",
-        'lib_an_table_synced':"此文件夹会与云服务同步，患者姓名和 ID 可能被上传到外部服务器。仍要保存吗？",
-        'lib_an_table_open':  "无法保存对照表。如果该文件正在 Excel 等程序中打开，请先关闭再保存；如果没有打开，请选择其他可写入的位置。",
-        'lib_an_table_failed':"无法保存对照表: {error}",
+        'lib_tb_inside':     "不能保存在匿名合集的文件夹内。该文件含有患者姓名和 ID，交出文件夹时会一并交出。请选择其他位置。",
+        'lib_tb_synced':     "此文件夹会与云服务同步，患者姓名和 ID 可能被上传到外部服务器。仍要保存吗？",
+        'lib_tb_open':       "无法保存文件。如果该文件正在 Excel 等程序中打开，请先关闭再保存；如果没有打开，请选择其他可写入的位置。",
+        'lib_tb_failed':     "无法保存文件: {error}",
+        'lib_cl_list':       "保存检查列表…",
+        'lib_cl_list_title': "检查列表的保存文件",
+        'lib_cl_list_name':  "{name} 检查列表",
+        'lib_cl_list_head':  "患者|ID|性别|年龄|检查日期|类型|检查名称|Accession No.|序列|图像",
+        'lib_cl_list_done':  "检查列表已保存: {path}",
+        'lib_cl_list_names': "检查列表已保存，其中含有患者姓名和 ID: {path}",
         'lib_an_nokey':       "“{name}”是在另一个资料库中创建的匿名合集。这里没有它的对照表，添加检查时同一患者可能得到另一个编号。\n\n请在创建它的电脑上用“⋯ → 导出资料库…”保存文件，再在这里用“⋯ → 导入资料库…”导入，之后即可添加。",
         'lib_an_left_title':  "未放入的图像",
         'lib_an_left':        "合集“{name}”新放入 {new} 张图像。以下 {n} 张未放入：",
@@ -1098,6 +1147,10 @@ STRINGS = {
         'lib_v_other':       "其他",
         'lib_f_mixed':       "（不相同）",
         'lib_f_private':     "这里填写的内容以及标签、备注保存在合集文件夹中，会随副本一起交出。请勿填写患者姓名或 ID。",
+        'lib_q_hide':        "隐藏诊断",
+        'lib_q_tip':         "在列表和阅片器中隐藏标题、所见、诊断、鉴别诊断、讨论、检查名称、标签和备注。隐藏的内容也不会被搜索到。合集名称和序列名称仍然可见；在“全部检查”等其他视图中不隐藏。",
+        'lib_q_show':        "显示答案",
+        'lib_q_cover':       "隐藏答案",
         'lib_cl_unwritten':  "有 {n} 个检查中填写的内容尚未保存到合集文件夹：驱动器未连接或无法写入。现在继续的话，这些内容将会丢失。",
     },
 }
@@ -1223,13 +1276,15 @@ def _fmt_bytes(n):
 def _field_text(tr, fields, field):
     """What was entered in a field, as it is shown: choices in the user's
     language, and with 'excluded' the reason."""
-    text = fields.get(field, '')
-    kind = hvc.FIELD_KINDS.get(field)
-    if isinstance(kind, tuple) and text in kind:
-        if text == 'exclude' and fields.get('reason'):
-            return f"{tr('lib_v_exclude')}: {fields['reason']}"
-        return tr(f'lib_v_{text}')
+    text = _choice_text(tr, field, fields.get(field, ''))
+    if field == 'decision' and fields.get(field) == 'exclude' and fields.get('reason'):
+        return f"{text}: {fields['reason']}"
     return text
+
+
+def _choice_text(tr, field, text):
+    kind = hvc.FIELD_KINDS.get(field)
+    return tr(f'lib_v_{text}') if isinstance(kind, tuple) and text in kind else text
 
 
 def _to_recycle_bin(path):
@@ -1470,6 +1525,10 @@ class CollectionCopier(QObject):
 # ─────────────────────────────────────────────────────────────
 #  Study table
 # ─────────────────────────────────────────────────────────────
+def _all_text(row):
+    return row['blob']
+
+
 class _StudyModel(QAbstractTableModel):
     def __init__(self, tr, parent=None):
         super().__init__(parent)
@@ -1607,6 +1666,7 @@ class _StudyProxy(QSortFilterProxyModel):
         self.days = None           # None = any date; n = within the last n days
         self.mods = set()
         self.tokens = []
+        self.text_of = _all_text   # of a row: what a search goes through
 
     @staticmethod
     def in_view(row, view, today):
@@ -1634,8 +1694,10 @@ class _StudyProxy(QSortFilterProxyModel):
                 return False
         if self.mods and not (self.mods & row['mod_set']):
             return False
-        blob = row['blob']
-        return all(t in blob for t in self.tokens)
+        if not self.tokens:
+            return True
+        text = self.text_of(row)
+        return all(t in text for t in self.tokens)
 
     def filterAcceptsRow(self, source_row, source_parent):
         return self.accepts(self.sourceModel().rows[source_row], date.today())
@@ -1740,11 +1802,16 @@ class _FieldsForm(QFrame):
         self.setObjectName('pane')
         self._tr = tr
         self._purpose, self._no_subject, self._many = '', False, False
+        self._covered = False                    # without what gives the case away
         self._changed = set()
         self._filling = False
         self._used = {}                          # field -> [button in it, words to offer]
         self.head = QLabel()
         self.head.setObjectName('section')
+        self.hide_btn = chip()                   # for the page, as is the next
+        self.show_btn = QPushButton()
+        # Not by a click: the arrow keys go on to the next case in the list.
+        self.show_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.hint = QLabel()
         self.hint.setObjectName('dim')
         self.hint.setWordWrap(True)
@@ -1775,7 +1842,6 @@ class _FieldsForm(QFrame):
                 w.setTabChangesFocus(True)
                 w.setMinimumHeight(64)
                 w.textChanged.connect(changed)
-                grid.setRowStretch(n, 1)
             elif len(kind) <= 3:
                 w = QWidget()
                 w.setObjectName('fields')
@@ -1802,13 +1868,18 @@ class _FieldsForm(QFrame):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(12, 10, 6, 12)
         outer.setSpacing(8)
-        outer.addWidget(self.head)
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 6, 0)
+        head.addWidget(self.head, 1)
+        head.addWidget(self.hide_btn)
+        outer.addLayout(head)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         scroll.setWidget(body)
         outer.addWidget(scroll, 1)
+        outer.addWidget(self.show_btn, 0, Qt.AlignmentFlag.AlignLeft)
         outer.addWidget(self.hint)
         self._spare = (grid, len(self.editors))
 
@@ -1826,35 +1897,54 @@ class _FieldsForm(QFrame):
         for i in range(1, combo.count()):
             combo.setItemText(i, tr(f'lib_v_{combo.itemData(i)}'))
         self.hint.setText(tr('lib_f_private'))
+        self.hide_btn.setText(tr('lib_q_hide'))
+        self.hide_btn.setToolTip(tr('lib_q_tip'))
+        self.show_btn.setText(tr('lib_q_show' if self._covered else 'lib_q_cover'))
         if self._purpose:
             self.head.setText(tr(f'lib_f_head_{self._purpose}'))
 
     def needed_width(self):
         """The least it can do with, for the fields of either purpose."""
         edge = self.layout().contentsMargins()
-        return (max(w.sizeHint().width() for w in self.labels.values()) + 10
-                + max(w.minimumSizeHint().width() for w in self.editors.values()) + 6
-                + edge.left() + edge.right()
-                + self.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent) + 8)      # borders
+        self.head.ensurePolished()
+        head = (self.head.fontMetrics().horizontalAdvance(self._tr('lib_f_head_teaching')) + 10
+                + self.hide_btn.sizeHint().width())
+        fields = (max(w.sizeHint().width() for w in self.labels.values()) + 10
+                  + max(w.minimumSizeHint().width() for w in self.editors.values())
+                  + self.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent))
+        return max(head, fields) + 6 + edge.left() + edge.right() + 8      # borders
 
-    def set_up(self, purpose, anonymous):
-        """Show the fields of this purpose.  De-identified copies have a number
-        for their patient already."""
+    def set_up(self, purpose, anonymous, hiding):
+        """Get ready for the fields of this purpose, which cover() shows then.
+        De-identified copies have a number for their patient already.  hiding:
+        diagnoses are hidden."""
         self._purpose, self._no_subject = purpose, anonymous
         self.head.setText(self._tr(f'lib_f_head_{purpose}'))
         self.hint.setVisible(anonymous)
-        for field in self.editors:
-            self._show(field, field in hvc.FIELDS[purpose])
+        self.hide_btn.setVisible(purpose == 'teaching')
+        self.hide_btn.setChecked(hiding)
+        self.show_btn.setVisible(hiding)
         grid, last = self._spare             # where nothing grows, the space goes below
         grid.setRowStretch(last, 0 if hvc.TEXT in hvc.FIELDS[purpose].values() else 1)
 
+    def cover(self, on):
+        """Show the fields: without what gives the case away, or all."""
+        self._covered = on
+        self.show_btn.setText(self._tr('lib_q_show' if on else 'lib_q_cover'))
+        for field in self.editors:
+            self._show(field, field in hvc.FIELDS[self._purpose])
+
     def _show(self, field, on):
+        if self._covered and field in _ANSWERS:
+            on = False
         if field == 'subject':
             on = on and not self._no_subject
         elif field == 'reason':
             on = on and self._chips['decision']['exclude'].isChecked()
         self.labels[field].setVisible(on)
         self.editors[field].setVisible(on)
+        if hvc.FIELD_KINDS[field] == hvc.TEXT:       # those that are shown share the height
+            self._spare[0].setRowStretch(list(self.editors).index(field), int(on))
 
     def set_used(self, words):
         """{field: what was entered in it for the studies of the collection}"""
@@ -2169,6 +2259,7 @@ class LibraryPage(QWidget):
     # Studies about to go to the recycle bin: (their cache keys, a list that
     # takes the futures of reads still under way)
     copies_leaving = pyqtSignal(object, object)
+    hiding_changed = pyqtSignal()             # ask hides_diagnosis() again
     _thumb_ready = pyqtSignal(int, str, object)
 
     def __init__(self, library, tr, thumbs_dir, get_executor=None,
@@ -2189,6 +2280,8 @@ class LibraryPage(QWidget):
         self._series_sig = None            # what the series strip is showing
         self._fields_of = None             # (collection id, study UIDs) the fields are shown of
         self._arranged = None              # see _arrange()
+        self._hiding = frozenset()         # teaching collections whose diagnoses are hidden
+        self._answer_shown = False         # but for the selected study
         self._filling = False              # detail widgets being set by code
         self._thumb_gen = 0
         self._thumb_jobs = []
@@ -2481,6 +2574,8 @@ class LibraryPage(QWidget):
 
         self.fields = _FieldsForm(self._tr, self._chip)
         self.fields.edited.connect(self._on_fields_edited)
+        self.fields.hide_btn.clicked.connect(self.hide_diagnoses)
+        self.fields.show_btn.clicked.connect(self._show_answer)
         self._fields_timer = QTimer(self)
         self._fields_timer.setSingleShot(True)
         self._fields_timer.setInterval(700)
@@ -2620,6 +2715,12 @@ class LibraryPage(QWidget):
             self._view = ('root', self._view[1])     # the subfolder is gone
         self._expanded = {v for v in self._expanded if v[1] in self._roots}
         self.proxy.view = self._view
+        hiding = frozenset(
+            r['id'] for r in self._roots.values() if r['purpose'] == 'teaching'
+            and self._is_collection(r['id'])) if self._library.setting('hide_diagnoses') else frozenset()
+        if hiding != self._hiding:
+            self._hiding, self._answer_shown = hiding, False
+            self.hiding_changed.emit()
         self._arrange()
         self.model.set_rows(rows)
         self._rebuild_mod_chips(rows)
@@ -2800,13 +2901,18 @@ class LibraryPage(QWidget):
             rid, purpose = None, ''
         self.model.collection = rid
         anonymous = rid is not None and self._is_anonymous(rid)
-        if (purpose, anonymous) == self._arranged:
+        hiding = rid in self._hiding
+        self.proxy.text_of = self._visible_text if hiding else _all_text
+        if (purpose, anonymous, hiding) == self._arranged:
             return
-        self._arranged = (purpose, anonymous)
+        self._arranged = (purpose, anonymous, hiding)
         hh = self.table.horizontalHeader()
         for col, field in _COL_FIELDS.items():
             hh.setSectionHidden(col, field not in _FIELD_COLS.get(purpose, ())
-                                or (field == 'subject' and anonymous))
+                                or (field == 'subject' and anonymous)
+                                or (hiding and field in _ANSWERS))
+        for col in (C_DESC, C_MEMO):
+            hh.setSectionHidden(col, hiding)
         hh.setSectionHidden(C_LOC, bool(purpose))            # all in the same place
         hh.setSectionHidden(C_ID, bool(purpose) and anonymous)     # the same as the name
         # With more columns than fit, one that takes what is left gets nothing.
@@ -2823,13 +2929,63 @@ class LibraryPage(QWidget):
         self.detail.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed if purpose
                                   else QSizePolicy.Policy.Preferred)
         if purpose:
-            self.fields.set_up(purpose, anonymous)
+            self.fields.set_up(purpose, anonymous, hiding)
             self.right.layout().insertWidget(0, self.detail)
         else:
             self.right.hide()
             self._lower.addWidget(self.detail)
+        self._cover()
         self._fit_columns()
         self.right.setVisible(bool(purpose))
+
+    # hiding the diagnoses of teaching cases
+    def hides_diagnosis(self, key):
+        """Whether the viewer should not show what a study is described as.
+        key: the second argument of open_files, or a path."""
+        return bool(key) and key.startswith('study:') and any(
+            key.endswith(f'@{rid}') for rid in self._hiding)
+
+    def hide_diagnoses(self, on):
+        """In every teaching collection, until it is switched off again."""
+        self._flush_edits()
+        self._library.set_setting('hide_diagnoses', '1' if on else '')
+        self.reload()
+
+    def _show_answer(self):
+        """Show what is hidden, for the selected study and as long as it is."""
+        self._answer_shown = not self._answer_shown
+        self._show_current()
+
+    def _covers(self):
+        return bool(self._arranged and self._arranged[2]) and not self._answer_shown
+
+    def _cover(self):
+        covered, focus = self._covers(), self.window().focusWidget()
+        for w in (self.l_tags, self.tags, self.l_memo, self.memo):
+            w.setVisible(not covered)
+        if self._arranged[0]:
+            self.fields.cover(covered)
+        if focus is not None and self.isAncestorOf(focus) and focus.isHidden():
+            # Qt gives the focus to the next field, where the arrow key that is
+            # meant for the list would choose another category.
+            self.table.setFocus()
+        i = self.model.row_of(self._detail_uid)
+        if i >= 0:                       # now, not when the details are shown again
+            self.d_sub.setText(self._about(self.model.rows[i]))
+
+    def _about(self, row):
+        """The line below the name in the details."""
+        return '  ·  '.join(x for x in (
+            row['patient_id'], row['sexage'], row['date_fmt'], row['mod_text'],
+            '' if self._covers() else row['description']) if x)
+
+    def _visible_text(self, r):
+        """What a search goes through while diagnoses are hidden: what is seen."""
+        fields = {f: text for f, text in r['fields'].get(self.model.collection, {}).items()
+                  if f in hvc.FIELDS['teaching'] and f not in _ANSWERS}
+        return ' '.join((
+            r['patient_name'], r['patient_id'], r['mod_text'], r['date_fmt'], r['study_date'],
+            *(_field_text(self._tr, fields, f) for f in fields))).casefold()
 
     def _least_widths(self):
         """(of the sources, of the details below the list, of the right column,
@@ -2949,7 +3105,9 @@ class LibraryPage(QWidget):
             return
         self._view = view
         self.proxy.view = view
+        self._answer_shown = False
         self._arrange()
+        self._cover()
         self._refilter()
 
     def _on_search(self, text):
@@ -2981,6 +3139,9 @@ class LibraryPage(QWidget):
         same = row is not None and row['study_uid'] == self._detail_uid
         if not same:
             self._flush_edits()
+            self._answer_shown = False
+        self._cover()
+        self.fields.show_btn.setEnabled(len(rows) == 1)
         self._show_fields(rows)
         self._filling = True
         try:
@@ -3005,13 +3166,12 @@ class LibraryPage(QWidget):
                 self.d_title.setText(self._tr('lib_n_selected').format(n=len(rows)))
             else:
                 self.d_title.setText(row['patient_name'] or '—')
-            self.d_sub.setText('  ·  '.join(x for x in (
-                row['patient_id'], row['sexage'], row['date_fmt'], row['mod_text'],
-                row['description']) if x))
+            self.d_sub.setText(self._about(row))
             self.d_loc.setText(row['loc_tip'])
             if not (same and self.tags.hasFocus()):
                 self.tags.setText(row['tags'])
-            if not (same and self.memo.hasFocus()) and self.memo.toPlainText() != row['comment']:
+            typing = same and (self.memo.hasFocus() or self._memo_timer.isActive())
+            if not typing and self.memo.toPlainText() != row['comment']:
                 self.memo.setPlainText(row['comment'])
             self.star_btn.setChecked(row['flagged'])
             self._check_status(row['status'])
@@ -3552,18 +3712,19 @@ class LibraryPage(QWidget):
                 '  '.join(x for x in ('' if number is None else str(number), desc) if x),
                 f"{n:,}", self._tr(f'lib_an_r_{why}'))
 
-    # ── the linking table ─────────────────────────────────────
-    def linking_table_dialog(self, rid):
-        tr, name = self._tr, self._roots[rid]['name']
+    # ── tables to save: who is who, and the studies of a collection ──
+    def _ask_table(self, title, name, names=True):
+        """Ask where to save a table -> the path or ''.  names: it says who the
+        patients are."""
+        tr = self._tr
         kinds = {"Excel (*.xlsx)": '.xlsx', "CSV (*.csv)": '.csv'}
         kind = next(iter(kinds))
-        path = os.path.join(os.path.dirname(_default_collection_home()), hvc.safe_name(
-            tr('lib_an_table_name').format(name=name), 60) + kinds[kind])
+        path = os.path.join(os.path.dirname(_default_collection_home()),
+                            hvc.safe_name(name, 60) + kinds[kind])
         while True:
-            path, kind = QFileDialog.getSaveFileName(
-                self, tr('lib_an_table_title'), path, ';;'.join(kinds), kind)
+            path, kind = QFileDialog.getSaveFileName(self, title, path, ';;'.join(kinds), kind)
             if not path:
-                return
+                return ''
             stem, ext = os.path.splitext(path)
             if ext.lower() == kinds.get(kind, ext.lower()):
                 break
@@ -3571,44 +3732,107 @@ class LibraryPage(QWidget):
             path = (stem if ext.lower() in kinds.values() else path) + kinds[kind]
             if not os.path.exists(path):
                 break                       # else ask again, for the other name
-        if hvc.synced_folder(path) and QMessageBox.question(
-                self, tr('lib_an_table'), tr('lib_an_table_synced'),
+        if names and hvc.synced_folder(path) and QMessageBox.question(
+                self, title, tr('lib_tb_synced'),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
                 QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Yes:
-            return
-        self.save_linking_table(rid, path)
+            return ''
+        return path
 
-    def save_linking_table(self, rid, path):
-        """Write which number is which patient to a file, .xlsx or else CSV
-        -> whether it was."""
+    def _save_table(self, path, rows, names=True):
+        """Write rows, the first of them the heading, to a file, .xlsx or else
+        CSV -> whether it worked."""
         tr = self._tr
-        if any(self._is_anonymous(r) and _is_inside(os.path.abspath(path), root['path'])
-               for r, root in self._roots.items()):
-            self._warn(tr('lib_an_table_inside'))
+        if names and any(self._is_anonymous(r) and _is_inside(os.path.abspath(path), root['path'])
+                         for r, root in self._roots.items()):
+            self._warn(tr('lib_tb_inside'))
             return False
         try:
-            rows = [tr('lib_an_table_head').split('|')] + [
-                [code, pid, who, _fmt_day(birth), _fmt_day(day), _fmt_day(moved)] + rest
-                for code, pid, who, birth, day, moved, *rest in self._library.linking_table(rid)]
             if path.lower().endswith('.xlsx'):
                 data = hv_xlsx.workbook(rows)
                 with open(path, 'wb') as f:
                     f.write(data)
             else:
                 with open(path, 'w', encoding='utf-8-sig', newline='') as f:  # Excel needs the mark
-                    csv.writer(f).writerows(rows)
+                    csv.writer(f).writerows([hv_xlsx.csv_cell(v) for v in row] for row in rows)
+        except PermissionError:
+            self._warn(tr('lib_tb_open'))
+            return False
+        except OSError as exc:
+            self._warn(tr('lib_tb_failed').format(error=exc.strerror or type(exc).__name__))
+            return False
+        return True
+
+    def linking_table_dialog(self, rid):
+        path = self._ask_table(self._tr('lib_an_table_title'),
+                               self._tr('lib_an_table_name').format(name=self._roots[rid]['name']))
+        if path:
+            self.save_linking_table(rid, path)
+
+    def save_linking_table(self, rid, path):
+        """Write which number is which patient to a file -> whether it was."""
+        tr = self._tr
+        try:
+            table = self._library.linking_table(rid)
         except NoLinkingKey:
             self._warn(tr('lib_an_nokey').format(name=self._root_name(rid)))
             return False
-        except PermissionError:
-            self._warn(tr('lib_an_table_open'))
-            return False
-        except OSError as exc:
-            self._warn(tr('lib_an_table_failed').format(
-                error=exc.strerror or type(exc).__name__))
-            return False
-        self.message.emit(tr('lib_an_table_done').format(path=path))
-        return True
+        saved = self._save_table(path, [tr('lib_an_table_head').split('|')] + [
+            [code, pid, who, _fmt_day(birth), _fmt_day(day), _fmt_day(moved)] + rest
+            for code, pid, who, birth, day, moved, *rest in table])
+        if saved:
+            self.message.emit(tr('lib_an_table_done').format(path=path))
+        return saved
+
+    def list_dialog(self, rid):
+        path = self._ask_table(self._tr('lib_cl_list_title'),
+                               self._tr('lib_cl_list_name').format(name=self._roots[rid]['name']),
+                               names=not self._is_anonymous(rid))
+        if path:
+            self.save_list(rid, path)
+
+    def save_list(self, rid, path):
+        """Write a collection's studies, with what was entered for them, to a
+        file -> whether it was."""
+        self._flush_edits()
+        names = not self._is_anonymous(rid)
+        saved = self._save_table(path, self._list_of(rid), names)
+        if saved:
+            self.message.emit(self._tr('lib_cl_list_names' if names else 'lib_cl_list_done')
+                              .format(path=path))
+        return saved
+
+    def _list_of(self, rid):
+        """The rows of that table.  All of the collection, whatever the list
+        shows; a de-identified copy has a number for its patient, and no more."""
+        tr, anonymous = self._tr, self._is_anonymous(rid)
+        fields = [f for f in hvc.FIELDS.get(self._roots[rid]['purpose'], ())
+                  if not (anonymous and f == 'subject')]
+        patient, pid, *image, accession, n_series, n_images = tr('lib_cl_list_head').split('|')
+        table = [[patient, *([] if anonymous else [pid]), *image, *([] if anonymous else [accession]),
+                  n_series, n_images, *(tr(f'lib_f_{f}') for f in fields),
+                  tr('lib_status'), '★', tr('lib_tags'), tr('lib_memo'), 'Study UID']]
+        rows = [r for r in self.model.rows if any(x == rid for x, _n in r['locations'])]
+        entered = {r['study_uid']: r['fields'].get(rid, {}) for r in rows}
+
+        def order(r):
+            subject = '' if anonymous else entered[r['study_uid']].get('subject', '')
+            return (not subject, _natural_key(subject), _natural_key(r['patient_name']),
+                    r['patient_id'], r['study_date'], r['study_time'])
+        for r in sorted(rows, key=order):
+            mine = entered[r['study_uid']]
+            if mine.get('decision') != 'exclude':          # not shown then either
+                mine = {**mine, 'reason': ''}
+            age = int(r['age']) if r['age'].isdecimal() else r['age']       # '6M' stays
+            table.append([
+                r['patient_name'], *([] if anonymous else [r['patient_id']]), r['sex'], age,
+                r['date_fmt'], r['mod_text'], r['description'],
+                *([] if anonymous else [r['accession']]),
+                r['n_series'], dict(r['locations'])[rid],
+                *(_choice_text(tr, f, mine.get(f, '')) for f in fields),
+                tr(_STATUS_KEYS[r['status']]), '★' if r['flagged'] else '',
+                r['tags'], r['comment'], r['study_uid']])
+        return table
 
     def _only_here(self, rid, uids):
         """How many of the studies are in no other registered place.  Looked up
@@ -3822,19 +4046,20 @@ class LibraryPage(QWidget):
         a_scan = menu.addAction(tr('lib_rescan'))
         a_reveal = menu.addAction(tr('lib_reveal'))
         a_reveal.setEnabled(root['online'])
-        a_rename = a_remove = a_anon = a_table = None
+        a_rename = a_remove = a_anon = a_table = a_list = None
         purposes = {}
         if view[0] == 'root':                  # a subfolder is not registered itself
             menu.addSeparator()
             if self._is_anonymous(root['id']):
                 a_table = menu.addAction(tr('lib_an_table'))
                 a_table.setEnabled(bool(root['n_studies']))
-                menu.addSeparator()
             elif copies:
                 a_anon = menu.addAction(tr('lib_an_from'))
                 a_anon.setEnabled(bool(root['online'] and root['n_studies']))
-                menu.addSeparator()
             if copies:
+                a_list = menu.addAction(tr('lib_cl_list'))
+                a_list.setEnabled(bool(root['n_studies']))
+                menu.addSeparator()
                 sub = menu.addMenu(tr('lib_cl_purpose'))
                 for purpose in hvc.PURPOSES:
                     a = sub.addAction(tr(f'lib_pp_{purpose}'))
@@ -3865,6 +4090,8 @@ class LibraryPage(QWidget):
             self.set_purpose(root['id'], purposes[chosen])
         elif chosen is a_table:
             self.linking_table_dialog(root['id'])
+        elif chosen is a_list:
+            self.list_dialog(root['id'])
         elif chosen is a_anon:
             self.new_collection_dialog(
                 [r['study_uid'] for r in self.model.rows

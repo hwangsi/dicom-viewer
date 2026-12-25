@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Hwang Viewer for Radiologic Presentation v4.5.0
+Hwang Viewer for Radiologic Presentation v4.6.0
 ==========================================
 ?ㅼ튂: pip install pydicom pyqt6 numpy pylibjpeg
 
@@ -38,7 +38,7 @@ except ImportError:
     PYDICOM_OK = False
 
 APP_NAME    = "HwangViewer"
-APP_VERSION = "4.5.0"
+APP_VERSION = "4.6.0"
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1052,7 +1052,7 @@ class _ButtonTexts(QTranslator):
         return tr(key) if key else None        # None: Qt's own text
 
 
-def build_overlay(ds, idx, total):
+def build_overlay(ds, idx, total, hiding=False):
     """4-肄붾꼫 ?띿뒪??由ъ뒪??諛섑솚: (top_left, top_right, bot_left, bot_right)"""
     # ?곷떒 醫????섏옄/?ㅽ꽣??
     patient  = _tag(ds, 'PatientName', 'Anonymous')
@@ -1064,13 +1064,14 @@ def build_overlay(ds, idx, total):
 
     top_left = [patient, f"{pat_id}  {sex}  {age}".strip(),
                 f"{study_dt}  {modality}".strip()]
-    sd = _tag(ds, 'StudyDescription', '')
+    # hiding: without what the examination was called ("CT liver, HCC follow-up")
+    sd = '' if hiding else _tag(ds, 'StudyDescription', '')
     if sd:
         top_left.append(sd)
 
     # ?곷떒 ?????쒕━利?
     top_right = []
-    for attr in ('SeriesDescription', 'SequenceName', 'ProtocolName'):
+    for attr in ('SeriesDescription', 'SequenceName', 'ProtocolName')[:2 if hiding else 3]:
         v = _tag(ds, attr, '')
         if v and v not in top_right:
             top_right.append(v)
@@ -1454,6 +1455,7 @@ class DicomPanel(QWidget):
         self._last_render_idx = None   # scroll direction for prefetch
         self.show_tags    = True
         self.show_annotations = True
+        self.hiding       = False      # see ViewerGrid.hide_diagnosis()
         self.cross_link   = False      # cross-reference ?쒖꽦 ?щ?
         self._crosshair   = None       # (row_f, col_f) ?대?吏 醫뚰몴, None=?놁쓬
         self.dwi_info            = None   # DWI position/b-value tables, or None
@@ -1896,7 +1898,7 @@ class DicomPanel(QWidget):
             ds = self._get_ds()
             if ds is not None:
                 v_idx, v_total = self._virtual_idx_total()
-                tl, tr, bl, br = build_overlay(ds, v_idx, v_total)
+                tl, tr, bl, br = build_overlay(ds, v_idx, v_total, self.hiding)
                 # ?곷떒 醫?
                 for i, line in enumerate(tl):
                     draw_text(M, M + LH * i + LH, line)
@@ -3362,6 +3364,7 @@ class ViewerGrid(QWidget):
         self._saved_multi_mode = '2x2'   # 吏곸쟾 multi 紐⑤뱶
         self._saved_multi_active = 0     # 吏곸쟾 ?쒖꽦 ?⑤꼸 ?몃뜳??
         self.sync_manager = None         # set by DicomViewer after construction
+        self.hiding       = False
 
         # ?⑤꼸 widget ?먯껜???대룞 offset (PPT 罹≪쿂??媛?議곗젅)
         # ?묒닔 = 媛?대뜲濡쒕???硫?댁쭚 (媛?利앷?)
@@ -3405,6 +3408,7 @@ class ViewerGrid(QWidget):
             p = DicomPanel(panel_id=i, parent=self)
             p.show_tags  = old_tags
             p.show_annotations = old_ann_vis
+            p.hiding     = self.hiding
             p.cross_link = old_crosslnk
             p.clicked.connect(self._on_clicked)
             if old_crosslnk:
@@ -3737,6 +3741,15 @@ class ViewerGrid(QWidget):
             new_state = (True, True)
         for p in self.panels:
             p.set_overlay_visibility(*new_state)
+
+    def hide_diagnosis(self, on):
+        """A teaching case whose diagnosis is hidden in the library: do not show
+        what the examination was called either."""
+        if on != self.hiding:
+            self.hiding = on
+            for p in self.panels:
+                p.hiding = on
+                p._refresh_overlay_visibility()
 
     def tag_state(self):
         return self.panels[0].show_tags if self.panels else True
@@ -4554,6 +4567,7 @@ class DicomViewer(QMainWindow):
                 export_dir=_program_dir())
             self.library_page.open_files.connect(self._open_from_library)
             self.library_page.copies_leaving.connect(self._close_sources)
+            self.library_page.hiding_changed.connect(self._on_hiding_changed)
             self.library_page.message.connect(
                 lambda m: self.statusBar().showMessage(m, 8000))
             self._stack.addWidget(self.library_page)
@@ -5460,6 +5474,7 @@ class DicomViewer(QMainWindow):
             self._progress_hide()
             return False
         session.source, session.n_files = source, total
+        session.grid.hide_diagnosis(self._hides_diagnosis(source))
         self._activate_session(session)
         self._show_library(False)
 
@@ -5644,7 +5659,8 @@ class DicomViewer(QMainWindow):
         n_images = sum(len(pairs) for _label, pairs in session.series_list)
         session.tip = '\n'.join(x for x in (
             head,
-            '  '.join(x for x in (date, mods, _tag(ds, 'StudyDescription', '')) if x),
+            '  '.join(x for x in (date, mods, '' if session.grid.hiding else
+                                  _tag(ds, 'StudyDescription', '')) if x),
             f"{len(session.series_list)} series, {n_images} images",
             path) if x)
         self._refresh_tab(session)
@@ -5797,6 +5813,14 @@ class DicomViewer(QMainWindow):
                       and self._stack.currentWidget() is self.library_page)
         self._select_tab('library' if on_library else self._session)
         self._update_tab_strip()
+
+    def _hides_diagnosis(self, source):
+        return self.library_page is not None and self.library_page.hides_diagnosis(source)
+
+    def _on_hiding_changed(self):
+        for session in self._sessions:
+            session.grid.hide_diagnosis(self._hides_diagnosis(session.source))
+            self._name_session(session)
 
     def _close_sources(self, sources, reading):
         """Close the tabs of studies whose files are about to be deleted (taken
