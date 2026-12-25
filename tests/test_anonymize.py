@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 import pydicom
+from pydicom._dicom_dict import DicomDictionary
 from pydicom.dataelem import DataElement
 from pydicom.dataset import Dataset
 from pydicom.encaps import encapsulate
@@ -384,6 +385,34 @@ class Formats(Case):
 
 
 class LeftOut(Case):
+    def test_empty_attributes_say_nothing(self):
+        """Philips writes a Conversion Type without a value into every MR image;
+        others do so with other attributes."""
+        def philips(ds):
+            ds.Manufacturer = 'Philips Medical Systems'
+            ds.ImageType = ['ORIGINAL', 'PRIMARY', 'M_SE', 'M', 'SE']
+            ds.ConversionType = ds.SecondaryCaptureDeviceManufacturer = ''
+            ds.SecondaryCaptureDeviceID = ds.BurnedInAnnotation = ''
+            ds.DiffusionBValue = 800
+            block = ds.private_block(0x2001, 'Philips Imaging DD 001', create=True)
+            block.add_new(0x03, 'FL', 800.0)
+            block.add_new(0x10, 'LO', '홍길동')
+        ds = self.copy(self.make(philips, modality='MR'))
+        self.assertEqual(ds.DiffusionBValue, 800)
+        self.assertEqual([e.value for e in ds if e.tag.is_private], ['Philips Imaging DD 001', 800.0])
+
+        def everything(ds):
+            for tag, (vr, _vm, _name, _retired, keyword) in DicomDictionary.items():
+                if keyword and tag >> 16 not in (0, 2, 4, 0xFFFC, 0xFFFE) and tag not in ds:
+                    ds.add_new(tag, vr.split()[0], [] if vr == 'SQ' else None)
+            for element, vr in ((0x10, 'US'), (0x11, 'US'), (0x100, 'US'), (0x3000, 'OW')):
+                ds.add_new((0x6000, element), vr, None)
+        ds = pydicom.dcmread(self.make(everything, name='b.dcm'))
+        self.assertGreater(len(ds), 3000)
+        self.assertEqual(hva.why_not(ds), '')
+        shutil.rmtree(self.out)
+        self.copy(self.make(everything, name='b.dcm'))
+
     def test_reasons(self):
         def tag(**values):
             def change(ds):
@@ -395,6 +424,10 @@ class LeftOut(Case):
             ds.add_new(0x60000010, 'US', 64)
             ds.add_new(0x60000100, 'US', 16)
             ds.add_new(0x60000102, 'US', 12)
+
+        def overlay_said_to_be_elsewhere(ds):
+            overlay_in_pixels(ds)
+            ds.add_new(0x60003000, 'OW', b'')
 
         def no_pixels(ds):
             del ds.PixelData
@@ -410,7 +443,9 @@ class LeftOut(Case):
             (tag(Modality='OT'), {}, 'kind'),
             (tag(PhotometricInterpretation='RGB'), {}, 'colour'),
             (overlay_in_pixels, {}, 'overlay'),
+            (overlay_said_to_be_elsewhere, {}, 'overlay'),
             (no_pixels, {}, 'no_image'),
+            (tag(PixelData=b''), {}, 'no_image'),
             (tag(ImageType=['DERIVED', 'SECONDARY', 'AXIAL', 'MPR'], BurnedInAnnotation='NO'),
              {'series_description': 'Screening low dose'}, 'new'),
         ]
