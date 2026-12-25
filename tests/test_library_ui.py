@@ -400,6 +400,78 @@ class LibraryPageTests(unittest.TestCase):
         self.wait_idle()
         self.assertEqual(self.stored(self.kim)['comment'], '')
 
+    def test_export_then_import_into_an_empty_library(self):
+        self.lib.set_comment(self.kim, 'from the first PC')
+        dest = os.path.join(self.tmp, 'usb', hv_library.PORTABLE_NAME)
+        self.assertEqual(self.page.export_library(dest), dest)
+        self.assertIn('exported', self.messages[-1])
+        self.assertIsNone(self.page.export_library(self.lib.db_path))
+        self.assertIn('in use', self.messages[-1])
+
+        self.page.wipe_all()
+        self.assertEqual(self.shown(), [])
+        self.assertTrue(self.page.import_library(dest))
+        self.assertEqual(len(self.shown()), 3)                # listed at once, from the file
+        self.assertIn('1 folder', self.messages[-1])
+        self.wait_idle()
+        self.assertEqual(len(self.shown()), 3)
+        self.assertEqual(self.stored(self.kim)['comment'], 'from the first PC')
+
+        self.assertFalse(self.page.import_library(os.path.join(self.tmp, 'nothing.db')))
+        self.assertIn('could not be imported', self.messages[-1])
+
+    def test_export_next_to_the_program_carries_on_in_that_file(self):
+        program = os.path.join(self.tmp, 'program')
+        self.page._export_dir = program
+        dest = os.path.join(program, hv_library.PORTABLE_NAME)
+        self.assertEqual(self.page.export_library(dest), dest)
+        self.assertIn('Now using', self.messages[-1])
+        self.lib = self.page._library                         # closed by _close()
+        self.assertEqual(self.lib.db_path, dest)
+        self.wait_idle()
+        self.assertEqual(len(self.shown()), 3)
+        self.select(self.kim)
+        QTest.keyClicks(self.page.memo, 'after the export')
+        self.page._flush_edits()
+        reopened = Library(dest)
+        self.addCleanup(reopened.close)
+        self.assertEqual(next(s for s in reopened.studies()
+                              if s['study_uid'] == self.kim)['comment'], 'after the export')
+
+    def test_folder_tree_in_an_exported_and_in_an_imported_library(self):
+        rid, uids = self.add_research_folder()
+        self.source(('root', rid)).setExpanded(True)
+        self.pump(0.05)
+        self.page.tree.setCurrentItem(self.source(('dir', rid, 'benign')))
+        self.pump(0.1)
+
+        # Carrying on in the file exported next to the program: the tree is
+        # as it was opened and the chosen subfolder still filters the list.
+        program = os.path.join(self.tmp, 'program')
+        self.page._export_dir = program
+        dest = os.path.join(program, hv_library.PORTABLE_NAME)
+        self.assertEqual(self.page.export_library(dest), dest)
+        self.lib = self.page._library                         # closed by _close()
+        self.wait_idle()
+        self.assertEqual(self.page._view, ('dir', rid, 'benign'))
+        self.assertEqual(self.below(self.source(('root', rid))), [('benign', '2'), ('cancer', '1')])
+        self.assertEqual(sorted(self.shown()), sorted([uids['case 2'], uids['case 10']]))
+
+        # Imported into an emptied library: the subfolders come with the index.
+        usb = os.path.join(self.tmp, 'usb', hv_library.PORTABLE_NAME)
+        self.assertEqual(self.page.export_library(usb), usb)
+        self.page.wipe_all()
+        self.assertTrue(self.page.import_library(usb))
+        rid = next(r['id'] for r in self.lib.roots() if r['path'].endswith('research'))
+        root = self.source(('root', rid))
+        root.setExpanded(True)                                # the scan has not reported yet
+        self.assertEqual(self.below(root), [('benign', '2'), ('cancer', '1')])
+        self.wait_idle()                                      # ...and it rebuilds the tree
+        self.assertEqual(self.below(self.source(('root', rid))), [('benign', '2'), ('cancer', '1')])
+        self.page.tree.setCurrentItem(self.source(('dir', rid, 'cancer')))
+        self.pump(0.1)
+        self.assertEqual(self.shown(), [uids['case 9']])
+
     def test_rescan_right_after_stop_is_not_lost(self):
         big, _ = write_study(os.path.join(self.data, 'big'), series=[(1, 'Ax', 400)],
                              patient_id='BIG')

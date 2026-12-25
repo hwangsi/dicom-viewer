@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
@@ -40,6 +41,12 @@ class ViewerTabTests(unittest.TestCase):
         patch = mock.patch.dict(os.environ, {
             'LOCALAPPDATA': os.path.join(self.tmp, 'local'),
             'APPDATA': os.path.join(self.tmp, 'roaming')})
+        patch.start()
+        self.addCleanup(patch.stop)
+        # A library file exported next to the program is used instead of the
+        # per-user one: the program folder is a temporary one here as well.
+        self.program = os.path.join(self.tmp, 'program')
+        patch = mock.patch.object(dv, '_program_dir', lambda: Path(self.program))
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -98,6 +105,15 @@ class ViewerTabTests(unittest.TestCase):
     def click_tab(self, session):
         self.win._tabs.setCurrentIndex(self.win._tab_index(session))
         self.pump(0.05)
+
+    def open_study(self, uid, series_uid=''):
+        """Open a study from the library list, as Enter on its row does."""
+        page = self.win.library_page
+        src = page.model.index(page.model.row_of(uid), 0)
+        page.table.selectRow(page.proxy.mapFromSource(src).row())
+        self.pump(0.1)
+        page.open_current(series_uid)
+        self.pump(0.1)
 
     # ── opening ───────────────────────────────────────────────
     def test_each_study_gets_a_tab_and_keeps_what_was_set_up_in_it(self):
@@ -263,13 +279,7 @@ class ViewerTabTests(unittest.TestCase):
         page.add_folders([self.data])
         self.wait_idle()
         self.assertEqual(page.model.rowCount(), 3)
-
-        def open_study(uid, series_uid=''):
-            src = page.model.index(page.model.row_of(uid), 0)
-            page.table.selectRow(page.proxy.mapFromSource(src).row())
-            self.pump(0.1)
-            page.open_current(series_uid)
-            self.pump(0.1)
+        open_study = self.open_study
 
         open_study(self.uid_a)
         tab_a = win._session
@@ -310,6 +320,35 @@ class ViewerTabTests(unittest.TestCase):
         self.assertEqual(self.titles(), ['뷰어'])
         self.assertTrue(self.on_library())
         self.assertEqual(win._tabs.tabData(win._tabs.currentIndex()), 'library')
+
+    def test_exporting_next_to_the_program_leaves_the_open_tabs_alone(self):
+        win, page = self.win, self.win.library_page
+        win._show_library(True)
+        page.add_folders([self.data])
+        self.wait_idle()
+        self.open_study(self.uid_a)
+        tab_a = win._session
+        panel = win.viewer_grid.panels[0]
+        panel.wl, panel.zoom = 77.0, 1.5
+        win.toggle_library()
+
+        # Exported into the program's folder, the window carries on in that file.
+        dest = os.path.join(self.program, dv.PORTABLE_NAME)
+        self.assertEqual(page.export_library(dest), dest)
+        self.wait_idle()
+        self.assertEqual(page._library.db_path, dest)
+        self.assertEqual(page.model.rowCount(), 3)
+        self.assertEqual(self.titles(), ['KIM YOUNGHEE · MR · 2026-12-24'])
+
+        # The study that was open is still known as open: its tab, as it was.
+        self.open_study(self.uid_a)
+        self.assertIs(win._session, tab_a)
+        self.assertEqual(len(self.titles()), 1)
+        self.assertEqual((panel.wl, panel.zoom), (77.0, 1.5))
+        # ...and another one opens from the new file into a tab of its own.
+        win.toggle_library()
+        self.open_study(self.uid_b)
+        self.assertEqual(self.titles(), ['KIM YOUNGHEE · MR · 2026-12-24', '이철수 · CT · 2026-12-20'])
 
     def test_tab_shortcuts(self):
         win = self.win

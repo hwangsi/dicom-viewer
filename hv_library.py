@@ -20,7 +20,9 @@ transactions; the GUI thread reads and writes the small user edits.
 
 import hashlib
 import os
+import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 from collections import deque
@@ -29,6 +31,15 @@ from datetime import datetime
 from hv_dicom import pydicom, _is_image_header, _NON_DICOM_EXTS, _NON_DICOM_NAMES, _tag
 
 SCHEMA_VERSION = 2      # 2: study_root.subdir
+# Versions whose file, series and study tables are laid out as they are now.
+# The index of such a file can be taken over on import (study_root is worked
+# out again here, so its missing subdir column in version 1 does not matter).
+_IMPORTABLE_VERSIONS = ('1', '2')
+
+# A library file with this name next to the program is used instead of the
+# per-user one, so the program, its library and (optionally) the DICOM folders
+# can travel together on a removable drive.
+PORTABLE_NAME = 'HwangViewer-library.db'
 
 STATUS_UNREAD = 0      # never opened
 STATUS_ACTIVE = 1      # opened, not finished
@@ -50,7 +61,8 @@ CREATE TABLE IF NOT EXISTS root(
     ctype     TEXT,
     added_at  REAL,
     last_scan REAL,
-    n_files   INTEGER NOT NULL DEFAULT 0);
+    n_files   INTEGER NOT NULL DEFAULT 0,
+    rel       TEXT);
 CREATE TABLE IF NOT EXISTS study_user(
     study_uid TEXT PRIMARY KEY,
     status    INTEGER NOT NULL DEFAULT 0,
@@ -336,25 +348,100 @@ def _is_inside(child, parent):
     return c != p and c.startswith(p.rstrip('\\/') + os.sep)
 
 
+def _rel_to(path, home):
+    """`path` relative to the folder `home`, with '/' separators; '' when it
+    is on another drive (no relative path exists)."""
+    drive = os.path.splitdrive(os.path.normcase(path))[0]
+    if drive != os.path.splitdrive(os.path.normcase(home))[0]:
+        return ''
+    try:
+        return os.path.relpath(path, home).replace(os.sep, '/')
+    except ValueError:
+        return ''
+
+
+def _from_rel(home, rel):
+    return os.path.normpath(os.path.join(home, rel.replace('/', os.sep)))
+
+
+def _holds(folder, samples):
+    """Whether `folder` holds the indexed files in `samples` (relpath, size):
+    most of them must be there with the size the index remembers."""
+    hits = 0
+    for rel, size in samples:
+        try:
+            hits += os.path.getsize(_abs(folder, rel)) == size
+        except OSError:
+            pass
+    return bool(samples) and hits * 2 > len(samples)
+
+
+def _moved_with(home, rel, path, samples):
+    """Where a folder registered as `path` is now, given that it was at `rel`
+    from the library file and the library file is now in `home`.
+
+    The new place is only believed when it holds files the index knows
+    (`samples`), because a folder with the right name proves nothing: for
+    rel '.' or '..' one always exists.  A folder that was never indexed is
+    followed only by name, and only below the library file's folder.
+    A folder beside or above the library file (rel starts with '..') keeps its
+    old place while that still exists."""
+    if not rel:
+        return path
+    cand = _from_rel(home, rel)
+    if os.path.normcase(cand) == os.path.normcase(path) or not os.path.isdir(cand):
+        return path
+    outside = rel == '.' or rel.startswith('..')
+    if outside and os.path.isdir(path):
+        return path
+    if samples:
+        return cand if _holds(cand, samples) else path
+    return path if outside else cand
+
+
+def _overlaps(path, others):
+    """Whether `path` is one of `others`, inside one, or around one."""
+    p = os.path.normcase(path)
+    return any(p == os.path.normcase(o) or _is_inside(path, o) or _is_inside(o, path)
+               for o in others)
+
+
+_SAMPLES_SQL = ("SELECT relpath, size FROM file WHERE root_id=? AND series_uid IS NOT NULL "
+                "ORDER BY id LIMIT 8")
+
+
 # ─────────────────────────────────────────────────────────────
 #  Library
 # ─────────────────────────────────────────────────────────────
 class Library:
-    def __init__(self, db_path):
+    def __init__(self, db_path, set_aside=True):
+        """set_aside=False: a file that is not a usable index raises instead
+        of being moved out of the way and replaced by an empty one."""
         self.db_path = str(db_path)
         self._local = threading.local()
         self._online = {}                 # root id -> bool, as last seen
+        self._home = os.path.dirname(_norm_path(self.db_path))
         folder = os.path.dirname(self.db_path)
         if folder:
             os.makedirs(folder, exist_ok=True)
         try:
             self._init_schema()
+        except sqlite3.OperationalError:
+            # Locked, read-only, no access: the file itself may be fine.
+            self.close()
+            raise
         except sqlite3.DatabaseError:
             # Unreadable file: keep it aside and start a new index.  The DICOM
             # files are untouched, so a rescan brings the list back.
             self.close()
+            if not set_aside:
+                raise
             self._set_aside()
             self._init_schema()
+        try:
+            self._follow_moved_roots()
+        except (sqlite3.Error, OSError):
+            pass
 
     # ── connection ────────────────────────────────────────────
     def _conn(self):
@@ -405,6 +492,8 @@ class Library:
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE name='root'").fetchone():
                     conn.execute("UPDATE root SET last_scan=NULL, n_files=0")
             conn.executescript(_SCHEMA)
+            if 'rel' not in {r[1] for r in conn.execute("PRAGMA table_info(root)")}:
+                conn.execute("ALTER TABLE root ADD COLUMN rel TEXT")     # index made before v4.3
             conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
                          (str(SCHEMA_VERSION),))
 
@@ -422,6 +511,32 @@ class Library:
             return True
         except sqlite3.Error:
             return False
+
+    def _follow_moved_roots(self):
+        """Each folder is stored with its path relative to the library file
+        (root.rel).  When the file has been moved together with its folders
+        (a USB stick with another drive letter, a copied directory), point the
+        folders at where they are now.  Nothing is read from disk unless a
+        stored path and its relative path disagree."""
+        conn = self._conn()
+        rows = conn.execute("SELECT id, path, rel FROM root").fetchall()
+        now = {rid: path for rid, path, _rel in rows}
+        updates = []
+        for rid, path, rel in rows:
+            if rel is None:                       # not recorded yet
+                updates.append((path, _rel_to(path, self._home), rid))
+                continue
+            if not rel or os.path.normcase(_from_rel(self._home, rel)) == os.path.normcase(path):
+                continue
+            new = _moved_with(self._home, rel, path,
+                              conn.execute(_SAMPLES_SQL, (rid,)).fetchall())
+            if new == path or _overlaps(new, [p for r, p in now.items() if r != rid]):
+                continue        # not moved (or not here yet): the hint stays for next time
+            now[rid] = new
+            updates.append((new, rel, rid))
+        if updates:
+            with conn:
+                conn.executemany("UPDATE root SET path=?, rel=? WHERE id=?", updates)
 
     # ── roots ─────────────────────────────────────────────────
     def roots(self):
@@ -459,8 +574,9 @@ class Library:
             name = os.path.basename(path) or path
         with conn:
             new_id = conn.execute(
-                "INSERT INTO root(kind, path, name, ctype, added_at) VALUES(?, ?, ?, ?, ?)",
-                (kind, path, name, ctype, time.time())).lastrowid
+                "INSERT INTO root(kind, path, name, ctype, added_at, rel) "
+                "VALUES(?, ?, ?, ?, ?, ?)",
+                (kind, path, name, ctype, time.time(), _rel_to(path, self._home))).lastrowid
             for rid, rpath in inner:
                 prefix = os.path.relpath(rpath, path).replace(os.sep, '/')
                 conn.execute("UPDATE OR REPLACE file SET root_id=?, relpath=? || '/' || relpath "
@@ -778,6 +894,162 @@ class Library:
                 "ON CONFLICT(study_uid) DO UPDATE SET opened_at=excluded.opened_at, "
                 "status=CASE WHEN status=? THEN ? ELSE status END",
                 (study_uid, STATUS_ACTIVE, time.time(), STATUS_UNREAD, STATUS_ACTIVE))
+
+    # ── export / import ───────────────────────────────────────
+    def export_to(self, dest_path):
+        """Write a copy of the whole library (folder list, index, user entries)
+        to `dest_path` as a single file and return its path.
+
+        The copy records each folder relative to its own location, so when it
+        is opened elsewhere the folders that travelled with it are found."""
+        dest = _norm_path(dest_path)
+        if os.path.normcase(dest) == os.path.normcase(_norm_path(self.db_path)):
+            raise ValueError("that is the library in use")
+        home = os.path.dirname(dest)
+        os.makedirs(home, exist_ok=True)
+        tmp = dest + '.tmp'
+        sides = ('', '-wal', '-shm', '-journal')
+        for suffix in sides:
+            if os.path.exists(tmp + suffix):
+                os.remove(tmp + suffix)
+        try:
+            dst = sqlite3.connect(tmp)
+            try:
+                self._conn().backup(dst)
+                rows = dst.execute("SELECT id, path FROM root").fetchall()
+                with dst:
+                    dst.executemany("UPDATE root SET rel=? WHERE id=?",
+                                    [(_rel_to(path, home), rid) for rid, path in rows])
+                dst.execute("PRAGMA journal_mode=DELETE")      # one file, no -wal beside it
+            finally:
+                dst.close()
+            for suffix in sides[1:]:
+                if os.path.exists(dest + suffix):
+                    os.remove(dest + suffix)
+            os.replace(tmp, dest)
+        except BaseException:
+            for suffix in sides:                               # no half-written patient data left
+                try:
+                    os.remove(tmp + suffix)
+                except OSError:
+                    pass
+            raise
+        return dest
+
+    def import_from(self, src_path):
+        """Merge another library file into this one: its folders (found
+        relative to that file when they moved with it), their index, and the
+        user entries.  Nothing already here is removed.
+
+        Returns {'roots': ids of the folders added, 'scan': ids of every
+        folder it touched (scan them), 'entries': number of studies whose
+        status/star/memo/tags came in or changed}."""
+        src_path = _norm_path(src_path)
+        if os.path.normcase(src_path) == os.path.normcase(_norm_path(self.db_path)):
+            raise ValueError("that is the library in use")
+        if not os.path.isfile(src_path):
+            raise FileNotFoundError(src_path)
+        # Work on a private copy (with its -wal, where the newest entries may
+        # still be): the source is not written to, no side files appear next
+        # to it, and it may be on a read-only medium or a network share.
+        tmp_dir = tempfile.mkdtemp(prefix='hv-import-')
+        src = None
+        try:
+            copy = os.path.join(tmp_dir, 'library.db')
+            shutil.copyfile(src_path, copy)
+            if os.path.isfile(src_path + '-wal'):
+                shutil.copyfile(src_path + '-wal', copy + '-wal')
+            src = sqlite3.connect(copy)
+            try:
+                cols = {r[1] for r in src.execute("PRAGMA table_info(root)")}
+                ok = 'path' in cols and src.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='study_user'").fetchone()
+            except sqlite3.DatabaseError:
+                ok = False
+            if not ok:
+                raise ValueError("not a library file")
+            row = src.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+            readable = row is not None and str(row[0]) in _IMPORTABLE_VERSIONS
+            src_home = os.path.dirname(src_path)
+            rel_col = 'rel' if 'rel' in cols else 'NULL'
+            added, scan = [], []
+            for src_id, kind, path, name, ctype, rel in src.execute(
+                    f"SELECT id, kind, path, name, ctype, {rel_col} FROM root").fetchall():
+                samples = src.execute(_SAMPLES_SQL, (src_id,)).fetchall() if readable else []
+                rid, outcome, _detail = self.add_root(
+                    _moved_with(src_home, rel, path, samples), kind=kind or 'folder',
+                    name=name, ctype=ctype)
+                if rid not in scan:
+                    scan.append(rid)
+                if outcome in ('added', 'merged'):
+                    added.append(rid)
+                if outcome == 'added' and readable:
+                    self._copy_index(src, src_id, rid)
+            entries = self._merge_user_entries(src)
+        finally:
+            if src is not None:
+                src.close()
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        return {'roots': added, 'scan': scan, 'entries': entries}
+
+    def _copy_index(self, src, src_root, root_id):
+        """Take over what `src` knows about one folder, so its studies are
+        listed at once; the scan that follows only reads what changed."""
+        mine = "SELECT DISTINCT series_uid FROM file WHERE root_id=? AND series_uid IS NOT NULL"
+        series = src.execute(
+            "SELECT series_uid, study_uid, number, description, modality, body_part "
+            f"FROM series WHERE series_uid IN ({mine})", (src_root,)).fetchall()
+        studies = src.execute(
+            "SELECT study_uid, patient_name, patient_id, birth_date, sex, age, study_date, "
+            "       study_time, description, accession, institution, referring FROM study "
+            f"WHERE study_uid IN (SELECT study_uid FROM series WHERE series_uid IN ({mine}))",
+            (src_root,)).fetchall()
+        files = src.execute(
+            "SELECT relpath, size, mtime_ns, sop_uid, series_uid, instance_number "
+            "FROM file WHERE root_id=?", (src_root,)).fetchall()
+        now = time.time()
+        conn = self._conn()
+        with conn:
+            conn.executemany(
+                "INSERT OR IGNORE INTO study(study_uid, patient_name, patient_id, birth_date, "
+                "sex, age, study_date, study_time, description, accession, institution, "
+                "referring, added_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [s + (now,) for s in studies])
+            conn.executemany(
+                "INSERT OR IGNORE INTO series(series_uid, study_uid, number, description, "
+                "modality, body_part) VALUES(?, ?, ?, ?, ?, ?)", series)
+            conn.executemany(_UPSERT_FILE, [(root_id,) + f for f in files])
+            self._summarise_root(conn, root_id)
+
+    def _merge_user_entries(self, src):
+        """Bring in status, star, memo and tags.  Where both sides have an
+        entry: the further status, a star from either, both tag lists, and the
+        memo already here unless it is empty."""
+        conn = self._conn()
+        changed = 0
+        with conn:
+            for uid, status, flagged, comment, tags, opened in src.execute(
+                    "SELECT study_uid, status, flagged, comment, tags, opened_at "
+                    "FROM study_user").fetchall():
+                comment, tags = comment or '', tags or ''
+                cur = conn.execute(
+                    "SELECT status, flagged, comment, tags, opened_at FROM study_user "
+                    "WHERE study_uid=?", (uid,)).fetchone()
+                if cur is None:
+                    new = (status or 0, flagged or 0, comment, tags, opened)
+                else:
+                    both = [t.strip() for t in (cur[3] + ',' + tags).split(',')]
+                    new = (max(cur[0], status or 0), max(cur[1], flagged or 0),
+                           cur[2] or comment,
+                           ', '.join(dict.fromkeys(t for t in both if t)),
+                           max((t for t in (cur[4], opened) if t is not None), default=None))
+                    if new == tuple(cur):
+                        continue
+                conn.execute(
+                    "INSERT OR REPLACE INTO study_user(study_uid, status, flagged, comment, "
+                    "tags, opened_at) VALUES(?, ?, ?, ?, ?, ?)", (uid,) + new)
+                changed += 1
+        return changed
 
     # ── maintenance ───────────────────────────────────────────
     def clear_index(self):

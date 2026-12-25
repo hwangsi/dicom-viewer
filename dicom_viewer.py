@@ -183,6 +183,35 @@ def _local_data_dir():
     return _app_data_dir()
 
 
+def _program_dir():
+    """The folder the program is in: the EXE's folder, or this file's when run
+    from source.  A library file there travels with the program."""
+    if getattr(sys, 'frozen', False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def _open_library():
+    """The study index -> (Library, whether a portable file was passed over).
+
+    The portable file next to the program when there is one (exported there,
+    or carried on a USB drive), else the per-user one.  A portable file that
+    cannot be opened (write-protected drive, in use, not an index) is left
+    exactly as it is."""
+    portable = _program_dir() / PORTABLE_NAME
+    skipped = False
+    if portable.is_file():
+        try:
+            lib = Library(portable, set_aside=False)
+            _log("[LIBRARY] using the library file next to the program")
+            return lib, False
+        except Exception:
+            skipped = True
+            _log("[LIBRARY] the library file next to the program could not be opened:\n"
+                 + traceback.format_exc())
+    return Library(_local_data_dir() / 'library.db'), skipped
+
+
 _LOG_MAX_BYTES = 1_000_000
 
 
@@ -270,7 +299,7 @@ try:
         QImage, QPixmap, QPainter, QPen, QColor,
         QFont, QFontMetrics, QPalette, QAction, QKeySequence, QCursor, QIcon
     )
-    from hv_library import Library, _person_name
+    from hv_library import Library, PORTABLE_NAME, _person_name
     from hv_library_ui import LibraryPage, STRINGS as _LIBRARY_STRINGS
     PYQT_OK = True
 except ImportError:
@@ -4440,10 +4469,11 @@ class DicomViewer(QMainWindow):
 
         self.library_page = None
         try:
-            data = _local_data_dir()
+            library, self._portable_skipped = _open_library()
             self.library_page = LibraryPage(
-                Library(data / 'library.db'), tr, data / 'thumbs',
-                get_executor=_get_pool, discard_executor=_discard_pool_if, log=_log)
+                library, tr, _local_data_dir() / 'thumbs',
+                get_executor=_get_pool, discard_executor=_discard_pool_if, log=_log,
+                export_dir=_program_dir())
             self.library_page.open_files.connect(self._open_from_library)
             self.library_page.message.connect(
                 lambda m: self.statusBar().showMessage(m, 8000))
@@ -5729,6 +5759,8 @@ class DicomViewer(QMainWindow):
             return
         if show and page.has_folders():
             self._show_library(True)
+        if getattr(self, '_portable_skipped', False):
+            self.statusBar().showMessage(tr('lib_msg_portable_failed'), 20000)
         QTimer.singleShot(1500, page.start)
 
     def _shutdown_library(self):
