@@ -1,7 +1,7 @@
 # Hwang Viewer — Claude Code Context
 
 ## 현재 버전
-v4.2.1 (2026-12-24) — `worklist-storage` 브랜치에서 스터디 라이브러리(worklist) 개발 중. 1단계(스터디 목록, 폴더 계층), 라이브러리 내보내기/가져오기, 뷰어 스터디 탭 구현됨
+v4.3.0 (2026-12-25) — `worklist-storage` 브랜치 (아직 `main`에 병합 전). 스터디 라이브러리 1단계(스터디 목록, 폴더 계층, 내보내기/가져오기)와 뷰어 스터디 탭이 들어온 버전. 다음은 2단계(컬렉션)
 
 ## 파일
 - `dicom_viewer.py` : 메인 창과 뷰어 (6330 lines). `__main__`으로 실행되므로 다른 모듈이 여기서 import할 수 없음
@@ -149,8 +149,8 @@ v4.2.1 (2026-12-24) — `worklist-storage` 브랜치에서 스터디 라이브�
 | `_common_dir()` | hv_library.py:329 | 정렬상 첫·끝 경로로 스터디의 공통 폴더 계산 |
 | `Library.add_root()` / `scan_root()` | hv_library.py:556 / 626 | 폴더 등록 (겹침 처리) / 증분 스캔 |
 | `Library.studies()` / `study_files()` | hv_library.py:756 / 841 | 목록용 스터디 행 / 열 파일 목록 (SOP UID 중복 제거) |
-| `_dir_tree()` / `LibraryPage._attach_dirs()` | hv_library_ui.py:525 / 1319 | 하위 폴더 트리 만들기 / 펼칠 때만 항목 생성 |
-| `LibraryPage.reload()` / `open_selected()` / `add_folders()` | hv_library_ui.py:1246 / 1689 / 1796 | 목록 새로고침 / 선택 스터디 열기(여러 개면 탭 하나씩) / 폴더 등록 + 스캔 |
+| `_dir_tree()` / `LibraryPage._attach_dirs()` | hv_library_ui.py:525 / 1320 | 하위 폴더 트리 만들기 / 펼칠 때만 항목 생성 |
+| `LibraryPage.reload()` / `open_selected()` / `add_folders()` | hv_library_ui.py:1247 / 1700 / 1807 | 목록 새로고침 / 선택 스터디 열기(여러 개면 탭 하나씩) / 폴더 등록 + 스캔 |
 
 ## 뷰어 탭 (여러 스터디 동시에 열기)
 
@@ -212,7 +212,11 @@ v4.2.1 (2026-12-24) — `worklist-storage` 브랜치에서 스터디 라이브�
 - 위치 열과 검색에 하위 폴더 이름이 들어간다 (`등록폴더 › 하위 › 폴더`) — 익명화돼 환자 이름이 같은 데이터도 폴더 이름으로 찾을 수 있다
 - 위: 검색(여러 단어 AND, 이름·ID·설명·메모·태그 등), 기간 칩, 모달리티 칩(있는 것만)
 - 아래: 시리즈 썸네일(더블클릭 → 그 시리즈가 활성 패널), 상세(상태, ★, 태그, 메모 700 ms 자동 저장, 위치)
-- 키: `Enter` 선택한 스터디 열기(여러 개면 탭 하나씩, 한 번에 `_OPEN_MANY_MAX`=6개까지, 포커스 행이 마지막에 열려 화면에 남음), 더블클릭 = 그 행만, `Esc` 검색 지우기, 표에서 글자 입력 → 검색, `Ctrl+F`
+- 키: `Enter` 선택한 스터디 열기(여러 개면 탭 하나씩, 한 번에 `_OPEN_MANY_MAX`=6개까지, 포커스 행이 마지막에 열려 화면에 남음), 더블클릭 = 그 행만, `Esc` 검색 지우기, 표에서 글자 입력 → 검색 (`Backspace`는 검색어 끝 글자 지우기), `Ctrl+F`
+- 표에서 한글(입력기) 입력: 편집할 것이 없는 표는 Qt가 입력기를 꺼서 첫 글자가 영문으로 들어온다. `eventFilter`가 표의 `InputMethodQuery`에 `ImEnabled=True`로 답해 입력기를 켜 두고, `InputMethod` 이벤트의 commit/preedit을 `_compose_search`가 검색란 끝에 넣는다 (조합 중인 글자는 `_ime_tail`). 조합이 끝나면(commit 있고 preedit 없음) 포커스를 검색란으로 넘긴다
+  - **조합 중에는 표에서 포커스를 옮기거나 표를 숨기면 안 된다** — 음절이 깨지고 입력기가 꺼져 키가 죽는다. `ㄱ`은 어떤 검사와도 맞지 않으므로, `_update_stack`은 `_composing_on_list()`인 동안 "조건에 맞는 검사 없음" 화면으로 바꾸지 않고 빈 표를 둔다. 조합이 끝나면 `_compose_search`가 `_update_stack`을 다시 부른다
+  - 합성 `QInputMethodEvent`는 숨겨진 표에도 도착한다. 그래서 테스트는 단계마다 표가 보이고 포커스가 있는지를 확인한다 (이벤트만 보내는 테스트는 실제 입력기의 실패를 잡지 못했다)
+  - 한글 상태에서는 표 위의 `W`도 `ㅈ`으로 검색에 들어간다 (뷰어 전환은 탭 클릭 또는 영문 상태에서 `W`)
 - `W`는 창 단위 `QAction` 단축키. 입력란에서는 글자로 들어간다. 라이브러리 화면에서는 뷰어 전용 액션(T, R, X, P, Space…)을 꺼 둔다 (`_viewer_actions`)
 - 문자열은 `STRINGS`(ko/en/es/ja/zh, 키 `lib_*`)에 있고 시작할 때 `_TRANSLATIONS`에 합쳐진다. 언어를 추가하면 여기도 추가 (테스트가 키 일치를 검사)
 - 스캐너 시그널은 워커 스레드에서 emit → GUI 스레드 슬롯. QPixmap은 GUI 스레드에서만
@@ -243,7 +247,7 @@ v4.2.1 (2026-12-24) — `worklist-storage` 브랜치에서 스터디 라이브�
 
 ## 배포
 - `build.bat` 실행: 가상환경 생성 → 의존성 설치 → PyInstaller 빌드
-- `HwangViewer.spec` 기준 단독 EXE 생성 (~46 MB)
+- `HwangViewer.spec` 기준 단독 EXE 생성 (~47 MB)
 - `build.bat onedir`: `dist\HwangViewer\` 폴더 + `dist\HwangViewer-win64.zip` (실행 시 %TEMP% 압축 해제가 없어 시작이 빠름)
 - UPX 끔 (Qt DLL UPX 압축은 백신 오탐·시작 지연의 흔한 원인)
 - Windows 파일 버전 정보: spec이 `APP_VERSION`을 읽어 생성
