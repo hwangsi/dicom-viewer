@@ -165,9 +165,9 @@ v4.5.0 (2026-12-25) — 스터디 라이브러리 3단계(연구·교육) 중 �
 | `Library.trash_list()` / `forget_copy()` | hv_library.py:1657 / 1677 | 빼기: 휴지통으로 보낼 것 / 색인·`collection.json`에서 지우기 |
 | `Library.create_anonymous()` / `start_anonymous()` / `undo_anonymous()` | hv_library.py:1250 / 1417 / 1459 | 익명화 컬렉션 만들기 / 스터디에 번호·날짜 이동·폴더 배정 / 끝까지 봤는데 넣을 것이 없을 때 되돌리기 |
 | `Library.copy_into()` / `linking_table()` | hv_library.py:1365 / 1520 | 복사 실행 (컬렉션 종류에 맞게) / 연결표 행 |
-| `anonymize_files()` / `anonymize_studies()` | hv_anonymize.py:843 / 860 | 워커 작업 하나 / 복사 작업 전체 |
-| `Library._carry_fields()` / `text_identifiers()` / `found_in_text()` | hv_library.py:1481 / hv_anonymize.py:467 / 513 | 적어 둔 내용을 익명화 사본으로 옮기기 / 글에서 찾을 이름·번호·날짜 / 글 검사 |
-| `why_not()` / `anonymize()` / `_passes()` | hv_anonymize.py:321 / 702 / 741 | 빼야 할 영상인지 / 데이터셋 익명화 / 쓴 파일 다시 검사 |
+| `anonymize_files()` / `anonymize_studies()` | hv_anonymize.py:890 / 907 | 워커 작업 하나 / 복사 작업 전체 |
+| `Library._carry_fields()` / `text_identifiers()` / `found_in_text()` | hv_library.py:1481 / hv_anonymize.py:495 / 564 | 적어 둔 내용을 익명화 사본으로 옮기기 / 글에서 찾을 이름·번호·날짜 / 글 검사 |
+| `why_not()` / `anonymize()` / `_passes()` | hv_anonymize.py:321 / 749 / 788 | 빼야 할 영상인지 / 데이터셋 익명화 / 쓴 파일 다시 검사 |
 | `LibraryPage.save_linking_table()` | hv_library_ui.py:3581 | 연결표 저장 (`.xlsx` 또는 CSV) |
 | `LibraryPage.add_to_collection()` / `take_out()` / `delete_collection()` | hv_library_ui.py:3444 / 3644 / 3721 | 컬렉션에 복사 / 빼기 / 삭제 |
 | `merge_fields()` | hv_collection.py:310 | 입력 칸의 3-way 병합 |
@@ -265,8 +265,8 @@ v4.5.0 (2026-12-25) — 스터디 라이브러리 3단계(연구·교육) 중 �
   - 전에 쓴 값은 칸 안의 ▾로 고른다. `QCompleter`처럼 입력 중에 뜨는 팝업은 쓰지 않는다 (한글 조합과 부딪힐 수 있다)
 - 익명화 컬렉션에서도 입력한 내용은 폴더와 함께 전달된다. 화면에 그 안내가 있다
 - 익명화 사본으로 옮기기 (`copy_plan(…, fields_from)` → `_carry_fields`): 보고 있는 컬렉션(또는 '익명화 사본 만들기…'를 누른 컬렉션)에 적은 내용을 **사본의 용도에 해당하는 칸만** 옮긴다. 대상자 번호, 태그, 메모는 옮기지 않는다. `전체` 같은 보기에서 넣으면 어느 컬렉션의 내용인지 알 수 없으므로 옮기지 않고, 보통 컬렉션끼리의 복사에서도 옮기지 않는다
-  - 글자 칸은 `hva.found_in_text`로 검사한다: 원본 헤더(시리즈마다 한 파일)의 이름·번호·날짜·병원(줄여 쓴 것 포함: `길동`, `가나다대`, `X-990017`의 `990017`), 그리고 연도가 있는 날짜, `N월 N일`, `March 15`, 7자리 이상 숫자, 전화·병리번호, 90세 초과 나이. 검사 수치(`_UNIT`이 뒤따르거나 AFP·DNA 뒤)와 논문·임상시험 번호(`_CITED`)는 걸리지 않게 한다. 패턴을 고칠 때는 `test_anonymize.Texts`의 두 목록(걸려야 할 것, 걸리면 안 될 것)에 예문을 넣을 것. 하나라도 걸리면 **칸 전체**를 두고 `held_back`으로 알린다(`_LeftOutDialog`의 둘째 표). 원본 헤더를 읽지 못하면 글자 칸은 모두 두고 온다. 연도만 있는 것과 선택지는 옮긴다
-  - 알아보지 못하는 것: 별명, 직업, 사는 곳, 다른 사람이나 다른 병원의 이름, 그 환자의 날짜가 아닌 `3/15`(림프절 `3/15`와 구분할 수 없음), 영상 정보와 다른 글자로 적은 이름(DICOM에는 로마자, 글에는 한글). 화면에서 직접 읽어 보라고 안내한다
+  - 글자 칸은 `hva.found_in_text`로 검사한다: 원본 헤더(시리즈마다 한 파일)의 이름·번호·날짜·병원(줄여 쓴 것 포함: `길동 님`, `가나다대`, `X-990017`의 `990017`), 그리고 연도가 있는 날짜, `N월 N일`, `March 15`, 7자리 이상 숫자, 전화·병리번호, 90세 초과 나이. 검사 수치(`_UNIT`이 뒤따르거나 `_NO_ID`의 말 뒤)와 논문·임상시험 번호는 걸리지 않게 한다. 이름의 일부는 흔한 말과 겹친다(지연, 정상, MIN, YOUNG): 한글 이름은 전체이거나 님·씨가 붙었을 때만, 로마자는 `_WORDS`에 든 말이면 다른 부분과 함께일 때만 걸린다(`_names_in_texts`). 패턴을 고칠 때는 `test_anonymize.Texts`의 두 목록(걸려야 할 것, 걸리면 안 될 것)에 예문을 넣을 것. 하나라도 걸리면 **칸 전체**를 두고 `held_back`으로 알린다(`_LeftOutDialog`의 둘째 표). 원본 헤더를 읽지 못하면 글자 칸은 모두 두고 온다. 연도만 있는 것과 선택지는 옮긴다
+  - 알아보지 못하는 것: 별명, 직업, 성을 뺀 이름만 쓴 것(`길동이`), 사는 곳, 다른 사람이나 다른 병원의 이름, 그 환자의 날짜가 아닌 `3/15`(림프절 `3/15`와 구분할 수 없음), 영상 정보와 다른 글자로 적은 이름(DICOM에는 로마자, 글에는 한글). 화면에서 직접 읽어 보라고 안내한다
   - 스터디마다 한 번만. 사본에 `study_fields` 행이나 `collection.json`의 `fields`가 있으면(빈 `{}` 포함) 건드리지 않는다 — 사본에서 지운 내용이 되살아나면 안 된다
 
 ### 익명화 사본 (`hv_anonymize.py`, `Library`의 de-identified copies 부분)

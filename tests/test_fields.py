@@ -306,10 +306,10 @@ class CarriedTests(unittest.TestCase):
         self.lib.scan_root(self.folder)
         self.lib.copy_into(self.src, [self.lib.copy_plan(self.src, two, self.folder)])
         self.lib.scan_root(self.src)
-        self.lib.set_fields(self.src, [two], {'title': '방사선 촬영', 'history': 'ID 40567', 'findings': 'x'})
+        self.lib.set_fields(self.src, [two], {'title': '방사선사 촬영', 'history': 'ID 40567', 'findings': 'x'})
         rid = self.anonymous()
         self.assertEqual([(f, w) for _p, f, w in self.add(rid, two)['held_back']],
-                         [('title', ['방사선']), ('history', ['40567'])])
+                         [('title', ['방사선사']), ('history', ['40567'])])
 
     def test_told_once(self):
         self.lib.set_fields(self.src, [self.kim], {'title': '김영희'})
