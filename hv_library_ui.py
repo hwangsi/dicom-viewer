@@ -1387,10 +1387,20 @@ class LibraryPage(QWidget):
             self._mod_chips[m] = b
         self.proxy.mods = {m for m in checked if m in self._mod_chips}
 
+    def _composing_on_list(self):
+        return bool(self._ime_tail) and self.window().focusWidget() is self.table
+
     def _update_stack(self):
         if not self._roots:
             self.stack.setCurrentIndex(1)
         elif self.proxy.rowCount() == 0:
+            if self._composing_on_list():
+                # "ㄱ" matches nothing, "김" will.  Swapping the list for the
+                # "no studies match" page here would hide the widget that has
+                # the focus: the syllable breaks up and the keyboard goes dead.
+                # The list stays, empty, until the composition ends
+                # (_compose_search calls this again).
+                return
             busy = self.scanner.busy() and not self.model.rows
             self.note.setText(self._tr('lib_indexing' if busy else 'lib_no_match'))
             self.stack.setCurrentIndex(2)
@@ -2071,14 +2081,18 @@ class LibraryPage(QWidget):
             text = text[:-len(self._ime_tail)]
         text += commit + preedit
         self._ime_tail = preedit
-        if text != self.search.text():
-            self.search.setText(text)
         if commit and not preedit and self.window().focusWidget() is self.table:
             # Nothing is being composed any more: carry on in the search box,
             # as after a Latin letter.  Not earlier -- moving the focus while a
             # syllable is composed would break it up.  (Not at all when the
             # focus has gone elsewhere: that is what ended the composition.)
+            # Before the text is set: if it matches nothing the list is hidden,
+            # and the focus must not be on it then.
             self.search.setFocus()
+        if text != self.search.text():
+            self.search.setText(text)
+        if not preedit:
+            self._update_stack()      # the "no match" page was held back while composing
 
     def _ime_rect(self):
         """Where the search box's cursor is, in the list's coordinates: an
@@ -2103,6 +2117,10 @@ class LibraryPage(QWidget):
                 self._compose_search(ev.commitString(), ev.preeditString())
                 ev.accept()
                 return True
+            if ev.type() == QEvent.Type.FocusIn:
+                # No composition survives the list losing the focus; if its
+                # last event never came, forget what was left of it.
+                self._ime_tail = ''
         if ev.type() == QEvent.Type.KeyPress:
             key = ev.key()
             if obj is self.table:

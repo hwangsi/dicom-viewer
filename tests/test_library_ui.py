@@ -171,6 +171,14 @@ class LibraryPageTests(unittest.TestCase):
         for preedit in ('ㄱ', '기', '김'):
             self.compose(preedit=preedit)
             self.assertEqual(page.search.text(), preedit)
+            # "ㄱ" and "기" match nothing.  The list stays where it is all the
+            # same: swapping it for the "no studies match" page hid the widget
+            # with the focus, and with the real Windows input method that
+            # broke the syllable up and left the keyboard dead.
+            self.assertEqual(self.shown(), [self.kim] if preedit == '김' else [])
+            self.assertEqual(page.stack.currentIndex(), 0)
+            self.assertTrue(page.table.isVisible())
+            self.assertIs(page.focusWidget(), page.table)
         self.assertEqual(self.shown(), [self.kim])           # filtered while the syllable is composed
         self.assertIs(page.focusWidget(), page.table)        # the focus has not moved: it would break the syllable
         self.compose(commit='김', preedit='ㅇ')
@@ -193,6 +201,28 @@ class LibraryPageTests(unittest.TestCase):
         self.compose(commit='철')
         self.assertEqual(page.search.text(), '이철')
         self.assertEqual(self.shown(), [self.lee])
+
+        # A syllable that still matches nothing when it is finished: only
+        # then the "no studies match" page -- and the keys go on working, in
+        # the search box.
+        page.search.clear()
+        page.table.setFocus()
+        self.pump(0.05)
+        self.compose(preedit='ㅋ')
+        self.compose(preedit='쿄')
+        self.assertEqual(page.stack.currentIndex(), 0)
+        self.assertIs(page.focusWidget(), page.table)
+        self.compose(commit='쿄')
+        self.assertEqual(page.search.text(), '쿄')
+        self.assertEqual(page.stack.currentIndex(), 2)
+        self.assertIs(page.focusWidget(), page.search)
+        QTest.keyClick(page.focusWidget(), Qt.Key.Key_Backspace)
+        self.pump(0.05)
+        self.assertEqual(page.search.text(), '')
+        self.assertEqual(page.stack.currentIndex(), 0)
+        self.assertEqual(len(self.shown()), 3)
+        QTest.keyClick(page.focusWidget(), Qt.Key.Key_Down)  # back to the list, as ever
+        self.assertIs(page.focusWidget(), page.table)
 
         # A syllable taken back with Backspace leaves nothing behind...
         page.search.clear()
