@@ -548,15 +548,23 @@ def _clean(ds, secret, days, many):
             elem.value = new if len(new) > 1 else (new or [''])[0]
 
 
+def _day(ds, tag):
+    """A date of the original as (year, month, day), None unless it is one:
+    00000000 is often written where nothing is known."""
+    m = re.match(r'(\d{4})\D?(\d\d)\D?(\d\d)', ''.join(_texts(ds, tag)[:1]))
+    try:
+        return date(*map(int, m.groups())).timetuple()[:3] if m else None
+    except ValueError:
+        return None
+
+
 def _age(ds):
     """PatientAge for the copy, from the dates of the original if it has none."""
     text = ''.join(_texts(ds, _AGE)[:1]).upper()
     if not re.fullmatch(r'\d{1,3}[YMWD]', text):
-        born = re.match(r'(\d{4})\D?(\d\d)\D?(\d\d)', ''.join(_texts(ds, _BIRTH_DATE)[:1]))
-        when = re.match(r'(\d{4})\D?(\d\d)\D?(\d\d)', ''.join(_texts(ds, 0x00080020)[:1]))
-        if not born or not when:
+        b, w = _day(ds, _BIRTH_DATE), _day(ds, 0x00080020)
+        if not b or not w:
             return ''
-        b, w = tuple(map(int, born.groups())), tuple(map(int, when.groups()))
         years = w[0] - b[0] - (w[1:] < b[1:])
         if years < 0 or years > 130:
             return ''

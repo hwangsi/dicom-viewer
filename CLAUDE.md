@@ -1,7 +1,7 @@
 # Hwang Viewer — Claude Code Context
 
 ## 현재 버전
-v4.4.0 (2026-12-25) — 스터디 라이브러리 2단계(컬렉션)가 들어온 버전. 1단계(스터디 목록, 폴더 계층, 내보내기/가져오기)와 뷰어 스터디 탭은 v4.3.0. 3단계(연구·교육) 중 익명화 사본이 `main`에 들어와 있고 아직 릴리스하지 않음 (v4.4.0에는 없음)
+v4.5.0 (2026-12-25) — 스터디 라이브러리 3단계(연구·교육) 중 익명화 사본이 들어온 버전. 1단계(스터디 목록, 폴더 계층, 내보내기/가져오기)와 뷰어 스터디 탭은 v4.3.0, 2단계(컬렉션)는 v4.4.0
 
 ## 파일
 - `dicom_viewer.py` : 메인 창과 뷰어 (6379 lines). `__main__`으로 실행되므로 다른 모듈이 여기서 import할 수 없음
@@ -163,8 +163,8 @@ v4.4.0 (2026-12-25) — 스터디 라이브러리 2단계(컬렉션)가 들어�
 | `Library.trash_list()` / `forget_copy()` | hv_library.py:1500 / 1520 | 빼기: 휴지통으로 보낼 것 / 색인·`collection.json`에서 지우기 |
 | `Library.create_anonymous()` / `start_anonymous()` / `undo_anonymous()` | hv_library.py:1161 / 1321 / 1363 | 익명화 컬렉션 만들기 / 스터디에 번호·날짜 이동·폴더 배정 / 끝까지 봤는데 넣을 것이 없을 때 되돌리기 |
 | `Library.copy_into()` / `linking_table()` | hv_library.py:1271 / 1380 | 복사 실행 (컬렉션 종류에 맞게) / 연결표 행 |
-| `anonymize_files()` / `anonymize_studies()` | hv_anonymize.py:720 / 737 | 워커 작업 하나 / 복사 작업 전체 |
-| `why_not()` / `anonymize()` / `_passes()` | hv_anonymize.py:321 / 579 / 618 | 빼야 할 영상인지 / 데이터셋 익명화 / 쓴 파일 다시 검사 |
+| `anonymize_files()` / `anonymize_studies()` | hv_anonymize.py:728 / 745 | 워커 작업 하나 / 복사 작업 전체 |
+| `why_not()` / `anonymize()` / `_passes()` | hv_anonymize.py:321 / 587 / 626 | 빼야 할 영상인지 / 데이터셋 익명화 / 쓴 파일 다시 검사 |
 | `LibraryPage.save_linking_table()` | hv_library_ui.py:2814 | 연결표 저장 (`.xlsx` 또는 CSV) |
 | `LibraryPage.add_to_collection()` / `take_out()` / `delete_collection()` | hv_library_ui.py:2699 / 2877 / 2948 | 컬렉션에 복사 / 빼기 / 삭제 |
 | `DicomViewer._close_sources()` | 5801 | 휴지통으로 갈 사본을 열어 둔 탭 닫기 |

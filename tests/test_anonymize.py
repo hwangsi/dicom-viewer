@@ -219,7 +219,9 @@ class Identity(Case):
         for k, (tags, age) in enumerate([
                 (dict(birth_date='19300101'), '090Y'), (dict(age='095Y'), '090Y'),
                 (dict(age='089Y'), '089Y'), (dict(age='006M'), '006M'),
-                (dict(birth_date='20250901'), '006M'), (dict(birth_date=''), None)]):
+                (dict(birth_date='20250901'), '006M'), (dict(birth_date=''), None),
+                (dict(birth_date='00000000', study_date='00000000'), None),
+                (dict(birth_date='19700000'), None)]):
             with self.subTest(tags):
                 shutil.rmtree(self.out, True)
                 ds = self.copy(self.make(name=f'{k}.dcm', **tags))
