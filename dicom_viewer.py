@@ -28,6 +28,7 @@ import traceback
 import numpy as np
 from pathlib import Path
 from datetime import datetime
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
 
 try:
@@ -41,146 +42,14 @@ APP_VERSION = "4.2.1"
 
 
 # ─────────────────────────────────────────────────────────────
-#  DICOM I/O helpers
-#  Top-level and Qt-free: they run inside ProcessPoolExecutor workers
-#  (must be picklable) and inside the prefetch threads.
+#  DICOM I/O helpers live in hv_dicom.py (Qt-free, shared with the study
+#  library).  Imported here, above the freeze_support() call, so the names
+#  the pool workers and prefetch threads use are unchanged.
 # ─────────────────────────────────────────────────────────────
-_MEDIA_STORAGE_DIRECTORY = '1.2.840.10008.1.3.10'   # DICOMDIR SOP Class
-
-
-def _is_image_header(ds):
-    """True for a real DICOM image header.
-
-    dcmread(force=True) "succeeds" on almost any file, so without this check the
-    viewer.exe / *.dll / autorun.inf / html files that PACS CDs and USB exports
-    ship with end up as a bogus 'unknown' series.  DICOMDIR is rejected too.
-    """
-    sop = str(getattr(ds, 'SOPClassUID', '') or '')
-    if not sop:
-        meta = getattr(ds, 'file_meta', None)
-        if meta is not None:
-            sop = str(getattr(meta, 'MediaStorageSOPClassUID', '') or '')
-    if sop == _MEDIA_STORAGE_DIRECTORY:
-        return False
-    if getattr(ds, 'SeriesInstanceUID', None):
-        return True
-    return 'Rows' in ds and 'Columns' in ds
-
-
-def _read_dicom_header(path_str: str):
-    """Header-only read of one file -> (path_str, ds) or None."""
-    try:
-        ds = pydicom.dcmread(path_str, stop_before_pixels=True, force=True)
-        if not _is_image_header(ds):
-            return None
-        _ = str(getattr(ds, 'SeriesInstanceUID', None) or '')
-        return (path_str, ds)
-    except Exception:
-        return None
-
-
-def _read_dicom_headers(path_strs):
-    """Batch of header reads -> (n_attempted, [(path_str, ds), ...]).
-
-    One task per batch instead of per file keeps the inter-process round trips
-    (expensive on Windows) low."""
-    out = []
-    for s in path_strs:
-        r = _read_dicom_header(s)
-        if r:
-            out.append(r)
-    return len(path_strs), out
-
-
-def _read_pixel_array(path_str: str):
-    """Decode one file -> float32 array with RescaleSlope/Intercept applied, or None."""
-    try:
-        ds  = pydicom.dcmread(path_str, force=True)
-        arr = ds.pixel_array.astype(np.float32)
-        slope     = float(getattr(ds, 'RescaleSlope',     1))
-        intercept = float(getattr(ds, 'RescaleIntercept', 0))
-        return arr * slope + intercept
-    except Exception:
-        return None
-
-
-def _thumbnail_gray8(path_str: str):
-    """Thumbnail source for one slice -> (w, h, Grayscale8 bytes) or None.
-
-    Runs in a worker process, so it stops at raw bytes; the QPixmap is built on
-    the GUI thread (_gray8_to_pixmap)."""
-    arr = _read_pixel_array(path_str)
-    if arr is None:
-        return None
-    try:
-        # multi-channel / multi-frame: same reduction as DicomPanel._render
-        if arr.ndim == 3:
-            if arr.shape[2] in (3, 4):
-                arr = (arr[..., 0] * 0.299
-                       + arr[..., 1] * 0.587
-                       + arr[..., 2] * 0.114)
-            else:
-                arr = arr[arr.shape[0] // 2]
-        elif arr.ndim == 4:
-            f0 = arr[arr.shape[0] // 2]
-            if f0.ndim == 3 and f0.shape[2] in (3, 4):
-                arr = (f0[..., 0] * 0.299
-                       + f0[..., 1] * 0.587
-                       + f0[..., 2] * 0.114)
-            else:
-                arr = f0[f0.shape[0] // 2] if f0.ndim == 3 else f0
-        elif arr.ndim != 2:
-            return None
-
-        # auto W/L (5-95 percentile)
-        p5, p95 = np.percentile(arr, [5, 95])
-        wl = (p5 + p95) / 2.0
-        ww = max(1.0, float(p95 - p5))
-        lo = wl - ww / 2.0
-        hi = wl + ww / 2.0
-        arr8 = ((np.clip(arr, lo, hi) - lo) / (hi - lo) * 255).astype(np.uint8)
-        arr8 = np.ascontiguousarray(arr8)
-        h, w = arr8.shape
-        return (w, h, arr8.tobytes())
-    except Exception:
-        return None
-
-
-# Files that are never DICOM.  Skipping them up front matters on PACS CDs/USB
-# exports, which carry a whole Windows viewer program next to the images.
-_NON_DICOM_EXTS = frozenset({
-    '.exe', '.dll', '.ocx', '.sys', '.msi', '.cab', '.inf', '.ini', '.cfg',
-    '.config', '.manifest', '.bat', '.cmd', '.ps1', '.vbs', '.lnk', '.reg',
-    '.htm', '.html', '.xhtml', '.js', '.css', '.xml', '.xsl', '.xslt', '.json',
-    '.txt', '.log', '.rtf', '.pdf', '.doc', '.docx', '.chm', '.hlp', '.md',
-    '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.ico', '.tif', '.tiff', '.svg',
-    '.zip', '.7z', '.rar', '.gz', '.db', '.mdb', '.sqlite', '.jar', '.class',
-    '.mp4', '.avi', '.wmv', '.wav', '.mp3', '.swf', '.py', '.pyc',
-})
-# DICOMDIR is only an index (and can be several MB to parse); the rest is OS clutter.
-_NON_DICOM_NAMES = frozenset({'dicomdir', 'thumbs.db', 'desktop.ini', 'autorun.inf'})
-
-
-def _collect_dicom_candidates(p: Path):
-    """Files to header-scan under p.
-
-    *.dcm files win if there are any, otherwise every file that is not obviously
-    something else.  Extensions are compared case-insensitively in a single walk:
-    the old rglob("*.dcm") + rglob("*.DCM") matched every file twice on Windows,
-    whose glob ignores case, doubling the scan and every slice in the stack."""
-    if p.is_file():
-        return [p]
-    dcm, other = [], []
-    for root, _dirs, files in os.walk(p):
-        for name in files:
-            if name.startswith('.'):
-                continue
-            ext = os.path.splitext(name)[1].lower()
-            if ext == '.dcm':
-                dcm.append(Path(root, name))
-            elif ext not in _NON_DICOM_EXTS and name.lower() not in _NON_DICOM_NAMES:
-                other.append(Path(root, name))
-    return sorted(dcm) if dcm else sorted(other)
+from hv_dicom import (
+    _read_dicom_header, _read_dicom_headers, _read_pixel_array,
+    _thumbnail_gray8, _collect_dicom_candidates, _tag, _fmt_date,
+)
 
 
 # ── Worker pool, started ahead of time ──────────────────────
@@ -259,6 +128,15 @@ def _discard_pool():
             pass
 
 
+def _discard_pool_if(pool):
+    """Discard the workers only if `pool` is still the one in use.
+
+    The library scanner calls this from its own thread when a batch fails; by
+    then the GUI thread may already have replaced the pool for a load."""
+    if pool is not None and pool is _POOL:
+        _discard_pool()
+
+
 # Pixel prefetch for smooth scrolling.  Threads are enough here: the pixel
 # decoders (openjpeg, libjpeg, numpy) release the GIL while they work.
 _PREFETCH_POOL = None
@@ -291,6 +169,18 @@ def _app_data_dir():
     if base:
         return Path(base) / APP_NAME
     return Path.home() / f".{APP_NAME.lower()}"
+
+
+def _local_data_dir():
+    """%LOCALAPPDATA%\\HwangViewer: the study index and the thumbnail cache.
+
+    Not %APPDATA%: on domain PCs that folder is often redirected to a network
+    share, where an SQLite database can get corrupted, and a cache that a
+    rescan rebuilds should not roam with the profile anyway."""
+    base = os.environ.get('LOCALAPPDATA')
+    if base:
+        return Path(base) / APP_NAME
+    return _app_data_dir()
 
 
 _LOG_MAX_BYTES = 1_000_000
@@ -358,7 +248,11 @@ def _install_crash_logging():
         pass
 
 
-_header_cache: dict = {}  # {resolved folder path: (n_files, [(Path, ds), ...])}
+# {folder path or 'study:<uid>@<root>': (n_files, [(Path, ds), ...])}, most recent last.
+# Bounded: with the library a session opens many studies, and each entry
+# holds every header of one of them.
+_header_cache: OrderedDict = OrderedDict()
+_HEADER_CACHE_MAX = 6
 
 try:
     from PyQt6.QtWidgets import (
@@ -367,13 +261,15 @@ try:
         QListWidget, QFileDialog, QMessageBox, QInputDialog,
         QToolBar, QToolButton, QMenu, QProgressBar,
         QListWidgetItem, QPushButton,
-        QDialog, QTextBrowser, QDialogButtonBox
+        QDialog, QTextBrowser, QDialogButtonBox, QStackedWidget
     )
     from PyQt6.QtCore import Qt, QObject, pyqtSignal, QSize, QEvent, QRect, QPoint, QTimer
     from PyQt6.QtGui import (
         QImage, QPixmap, QPainter, QPen, QColor,
         QFont, QFontMetrics, QPalette, QAction, QKeySequence, QCursor, QIcon
     )
+    from hv_library import Library
+    from hv_library_ui import LibraryPage, STRINGS as _LIBRARY_STRINGS
     PYQT_OK = True
 except ImportError:
     PYQT_OK = False
@@ -436,6 +332,7 @@ _SHORTCUTS_HTML = {
 </table>
 <h3>🖼️ Display</h3>
 <table cellpadding='4'>
+<tr><td><b>W</b></td><td>라이브러리 ↔ 뷰어 전환</td></tr>
 <tr><td><b>T</b></td><td>표시 3단계 전환<br><span style='color:#888;'>태그+annotation → annotation만 → 모두 숨김</span></td></tr>
 <tr><td><b>R</b></td><td>활성 패널 W/L 리셋 (zoom/pan은 유지)</td></tr>
 <tr><td><b>Ctrl+G</b></td><td>Reset Position — 모든 패널의 Gap / Zoom / Pan / W/L 리셋</td></tr>
@@ -506,6 +403,7 @@ Smooth: 1px per 4px mouse</span></td></tr>
 </table>
 <h3>🖼️ Display</h3>
 <table cellpadding='4'>
+<tr><td><b>W</b></td><td>Switch between the library and the viewer</td></tr>
 <tr><td><b>T</b></td><td>3-step display cycle<br><span style='color:#888;'>Tags+annotations → annotations only → hide both</span></td></tr>
 <tr><td><b>R</b></td><td>Reset W/L of active panel (zoom/pan preserved)</td></tr>
 <tr><td><b>Ctrl+G</b></td><td>Reset Position — all panels Gap / Zoom / Pan / W/L</td></tr>
@@ -566,6 +464,7 @@ Suave: 1px por cada 4px de ratón</span></td></tr>
 </table>
 <h3>🖼️ Display</h3>
 <table cellpadding='4'>
+<tr><td><b>W</b></td><td>Cambiar entre la biblioteca y el visor</td></tr>
 <tr><td><b>T</b></td><td>Superposición DICOM ON/OFF (incluye WL/WW)</td></tr>
 <tr><td><b>R</b></td><td>Reset W/L del panel activo (zoom/pan preservados)</td></tr>
 <tr><td><b>Ctrl+G</b></td><td>Reset Position — todos los paneles Gap / Zoom / Pan / W/L</td></tr>
@@ -628,6 +527,7 @@ Suave: 1px por cada 4px de ratón</span></td></tr>
 </table>
 <h3>🖼️ Display</h3>
 <table cellpadding='4'>
+<tr><td><b>W</b></td><td>ライブラリ ↔ ビューア切り替え</td></tr>
 <tr><td><b>T</b></td><td>DICOMタグオーバーレイ ON/OFF (WL/WW含む)</td></tr>
 <tr><td><b>R</b></td><td>アクティブパネルのW/Lリセット (zoom/pan保持)</td></tr>
 <tr><td><b>Ctrl+G</b></td><td>Reset Position — 全パネルのGap / Zoom / Pan / W/L</td></tr>
@@ -690,6 +590,7 @@ Suave: 1px por cada 4px de ratón</span></td></tr>
 </table>
 <h3>🖼️ Display</h3>
 <table cellpadding='4'>
+<tr><td><b>W</b></td><td>在资料库与查看器之间切换</td></tr>
 <tr><td><b>T</b></td><td>DICOM标签叠加 ON/OFF (含WL/WW)</td></tr>
 <tr><td><b>R</b></td><td>重置活动面板W/L (保留zoom/pan)</td></tr>
 <tr><td><b>Ctrl+G</b></td><td>Reset Position — 所有面板的Gap / Zoom / Pan / W/L</td></tr>
@@ -943,6 +844,10 @@ _TRANSLATIONS = {
     },
 }
 
+if PYQT_OK:
+    for _lang, _strings in _LIBRARY_STRINGS.items():
+        _TRANSLATIONS.setdefault(_lang, {}).update(_strings)
+
 
 def _read_settings():
     for path in (_SETTINGS_PATH, _LEGACY_SETTINGS_PATH):
@@ -1001,84 +906,6 @@ class LocaleManager(QObject):
 
 def tr(key):
     return LocaleManager.instance().tr(key)
-
-
-def _dicom_text(value, default=''):
-    s = str(value).strip()
-    if not s:
-        return default
-
-    candidates = [s]
-    # Recover Korean text if pydicom had to decode bytes with a fallback charset.
-    for src_enc in ('latin1', 'cp1252'):
-        try:
-            raw = s.encode(src_enc)
-        except Exception:
-            continue
-        for dst_enc in ('cp949', 'euc-kr', 'utf-8'):
-            try:
-                cand = raw.decode(dst_enc).strip()
-            except Exception:
-                continue
-            if cand and cand not in candidates:
-                candidates.append(cand)
-
-    def score(text):
-        bad = text.count('\ufffd') * 8 + text.count('?') * 3
-        bad += sum(1 for ch in text if ord(ch) < 32 and ch not in '\t\n\r')
-        has_hangul = any('\uac00' <= ch <= '\ud7a3' for ch in text)
-        return (bad, 0 if has_hangul else 1)
-
-    return min(candidates, key=score) or default
-
-
-def _decode_dicom_bytes(raw, default=''):
-    if isinstance(raw, str):
-        return _dicom_text(raw, default)
-    if not isinstance(raw, (bytes, bytearray)):
-        return default
-    for enc in ('utf-8', 'cp949', 'euc-kr', 'latin1'):
-        try:
-            text = bytes(raw).decode(enc).strip()
-        except Exception:
-            continue
-        if text:
-            return _dicom_text(text, default)
-    return default
-
-
-# ?????????????????????????????????????????????????????????????
-#  ?ы띁: DICOM ?쒓렇 ??臾몄옄??
-# ?????????????????????????????????????????????????????????????
-def _tag(ds, attr, default=''):
-    try:
-        raw_text = ''
-        if hasattr(ds, 'data_element'):
-            elem = ds.data_element(attr)
-            if elem is not None:
-                raw_value = elem.value
-                if hasattr(raw_value, 'original_string'):
-                    raw_text = _decode_dicom_bytes(raw_value.original_string, default)
-                elif isinstance(raw_value, (bytes, bytearray)):
-                    raw_text = _decode_dicom_bytes(raw_value, default)
-        v = getattr(ds, attr, default)
-        if v is None:
-            return raw_text or default
-        if isinstance(v, (list, tuple)) or v.__class__.__name__ == 'MultiValue':
-            v = v[0]
-        text = _dicom_text(v, default)
-        if raw_text and (text == default or text.count('?') > raw_text.count('?')):
-            return raw_text
-        return text
-    except Exception:
-        return default
-
-
-def _fmt_date(raw):
-    try:
-        return datetime.strptime(raw, '%Y%m%d').strftime('%Y-%m-%d')
-    except Exception:
-        return raw
 
 
 def build_overlay(ds, idx, total):
@@ -4414,10 +4241,13 @@ class DicomViewer(QMainWindow):
         self._loading_hide()
 
     def _build_ui(self):
-        central = QWidget()
-        self.setCentralWidget(central)
+        # Two pages in one window: the viewer and the study library (W toggles).
+        self._viewer_page = QWidget()
+        self._stack = QStackedWidget()
+        self._stack.addWidget(self._viewer_page)
+        self.setCentralWidget(self._stack)
 
-        hbox = QHBoxLayout(central)
+        hbox = QHBoxLayout(self._viewer_page)
         hbox.setSpacing(4)
         hbox.setContentsMargins(4, 4, 4, 4)
 
@@ -4432,6 +4262,22 @@ class DicomViewer(QMainWindow):
 
         hbox.addWidget(self.sidebar)
         hbox.addWidget(self.viewer_grid, 1)
+
+        self.library_page = None
+        try:
+            data = _local_data_dir()
+            self.library_page = LibraryPage(
+                Library(data / 'library.db'), tr, data / 'thumbs',
+                get_executor=_get_pool, discard_executor=_discard_pool_if, log=_log)
+            self.library_page.open_files.connect(self._open_from_library)
+            self.library_page.message.connect(
+                lambda m: self.statusBar().showMessage(m, 8000))
+            self._stack.addWidget(self.library_page)
+        except Exception:
+            # The viewer works without the library (e.g. the data folder is
+            # not writable): note why and carry on.
+            self.library_page = None
+            _log("[LIBRARY] unavailable:\n" + traceback.format_exc())
 
         # statusBar 醫뚯륫???곴뎄 progress bar (?됱냼???④?)
         self._progress = QProgressBar()
@@ -4449,15 +4295,16 @@ class DicomViewer(QMainWindow):
         mb = self.menuBar()
 
         fm = mb.addMenu("File")
-        self._act(fm, "Open File...",    "Ctrl+O",       self.open_file)
-        self._act(fm, "Open Folder...",  "Ctrl+Shift+O", self.open_folder)
+        # Actions that stay enabled while the library page is shown.
+        keep = [self._act(fm, "Open File...",    "Ctrl+O",       self.open_file),
+                self._act(fm, "Open Folder...",  "Ctrl+Shift+O", self.open_folder)]
         fm.addSeparator()
         self._act(fm, "Save Img...",    "Ctrl+S",       self.save_active)
         self._act(fm, "Save Scr...",    "Ctrl+Shift+S", self.save_all)
         fm.addSeparator()
         self._act(fm, "Save Area...", "Ctrl+Alt+S", self.save_area)
         fm.addSeparator()
-        self._act(fm, "Quit", "Ctrl+Q", self.close)
+        keep.append(self._act(fm, "Quit", "Ctrl+Q", self.close))
 
         em = mb.addMenu("Edit")
         self._act(em, "Copy Img",     "Ctrl+C",       self.copy_active)
@@ -4467,6 +4314,10 @@ class DicomViewer(QMainWindow):
         self._act(em, "Save Area...", "Ctrl+Alt+S", self.save_area)
 
         vm = mb.addMenu("View")
+        self._library_action = self._act(vm, "Library / Viewer", "W", self.toggle_library)
+        self._library_action.setEnabled(self.library_page is not None)
+        keep.append(self._library_action)
+        vm.addSeparator()
         # ?? Layout ?쒕툕硫붾돱 (1횞1 ~ 3횞3 9醫? ???????????????
         lm = vm.addMenu("Layout")
         self._act(lm, "1 x 1",  "Ctrl+1", lambda: self._change_layout('1x1'))
@@ -4498,6 +4349,8 @@ class DicomViewer(QMainWindow):
         am.addSeparator()
         am.addAction(self._clear_annotation_action)
         am.addAction(self._clear_all_annotation_action)
+        self._viewer_menus = (fm, em, vm, am)
+        self._always_actions = keep
 
         hm = mb.addMenu("Help")
         self._act(hm, "Keyboard & Mouse Shortcuts...", "F1", self._show_shortcuts)
@@ -4688,6 +4541,8 @@ class DicomViewer(QMainWindow):
         self._update_lang_marks()
         self.sidebar.retranslate()
         self.viewer_grid.update()
+        if self.library_page is not None:
+            self.library_page.retranslate()
 
     def _loading_show(self, label, value=0, total=100):
         if getattr(self, '_loading_window', None):
@@ -4842,9 +4697,13 @@ class DicomViewer(QMainWindow):
         self._page_action = act("  Series  -  ")
 
         # ?? Flat ordered list of ALL toolbar items ????????????????
-        self._all_tb_actions = [
-            act("📁 File",         self.open_file),
-            act("📁 Folder",       self.open_folder),
+        tb_file   = act("📁 File",   self.open_file)
+        tb_folder = act("📁 Folder", self.open_folder)
+        tb_lib    = act("📚 Library", self.toggle_library)
+        self._always_actions += [tb_file, tb_folder, tb_lib]
+        self._all_tb_actions = ([tb_lib, sep()] if self.library_page is not None else []) + [
+            tb_file,
+            tb_folder,
             sep(),
             self._layout_action,
             act("⊞ Fill",          self._fill_grid_with_series),
@@ -4933,11 +4792,13 @@ class DicomViewer(QMainWindow):
             QMenuBar::item:selected {{ background:#333; }}
             QMenu       {{ background:#2a2a2a;color:#ccc;border:1px solid #444;font-size:{fs_u}px; }}
             QMenu::item:selected {{ background:#004a8f; }}
+            QMenu::item:disabled {{ color:#666; }}
             QToolBar    {{ background:#1e1e1e;border-bottom:1px solid #333;
                           spacing:{sp}px;padding:{tbp}px; }}
             QToolButton {{ color:#ccc;padding:{pv}px {ph}px;border-radius:4px;font-size:{fs}px; }}
             QToolButton:hover   {{ background:#333; }}
             QToolButton:pressed {{ background:#004a8f; }}
+            QToolButton:disabled {{ color:#5a5a5a; }}
             QProgressBar {{
                 background:#222; color:#ddd; border:1px solid #333;
                 border-radius:3px; text-align:center; font-size:{fs_p}px;
@@ -5185,6 +5046,8 @@ class DicomViewer(QMainWindow):
             self._load_path(path)
 
     def _load_path(self, path):
+        """Open a file or a folder (everything under it) in the viewer."""
+        self._show_library(False)
         self._loading_show("Scanning DICOM files", 0, 100)
         self.statusBar().showMessage(tr('status_scanning').format(path=path))
         QApplication.processEvents()
@@ -5196,8 +5059,15 @@ class DicomViewer(QMainWindow):
             self._loading_hide()
             self.statusBar().showMessage(tr('status_no_dicom_found'))
             QMessageBox.warning(self, tr('dlg_error_title'), tr('dlg_no_dicom'))
-            return
+            return False
+        return self._load_candidates(candidates, str(p.resolve()) if p.is_dir() else None)
 
+    def _load_candidates(self, candidates, cache_key=None):
+        """Stages 1-4 for a list of files -> True if they were loaded.
+
+        Opening a folder passes everything found under it; the library passes
+        the files of one study.  cache_key names the entry in the header cache."""
+        self._show_library(False)
         total = len(candidates)
         self._progress_show("Header scan", 0, total)
         self.statusBar().showMessage(tr('status_header_scan').format(total=total))
@@ -5207,7 +5077,6 @@ class DicomViewer(QMainWindow):
         # ?? 1?④퀎: ?ㅻ뜑 蹂묐젹 ?쎄린 (罹먯떆 ?곗꽑) ??????????????????
         _t0       = time.perf_counter()  # ??TIMER: ?ㅻ뜑 ?ㅼ틪 ?쒖옉
         file_headers: list = []
-        cache_key = str(p.resolve()) if p.is_dir() else None
         cache_hit = False
 
         if cache_key and cache_key in _header_cache:
@@ -5215,13 +5084,16 @@ class DicomViewer(QMainWindow):
             if cached_n == total:
                 file_headers = list(cached_headers)
                 cache_hit    = True
+                _header_cache.move_to_end(cache_key)
             else:
-                del _header_cache[cache_key]   # ?뚯씪 ??蹂寃???罹먯떆 臾댄슚??
+                del _header_cache[cache_key]   # file count changed
 
         if not file_headers:
             file_headers = self._scan_headers(candidates)
             if cache_key and file_headers:
                 _header_cache[cache_key] = (total, list(file_headers))
+                while len(_header_cache) > _HEADER_CACHE_MAX:
+                    _header_cache.popitem(last=False)
 
         _t1 = time.perf_counter()  # ??TIMER: ?ㅻ뜑 ?ㅼ틪 醫낅즺
         _log(f"[TIMER] 1단계 헤더 스캔:     {_t1-_t0:.3f}s  "
@@ -5232,7 +5104,7 @@ class DicomViewer(QMainWindow):
             self._progress_hide()
             self.statusBar().showMessage(tr('status_no_dicom_readable'))
             QMessageBox.warning(self, tr('dlg_error_title'), tr('dlg_no_dicom'))
-            return
+            return False
 
         # ?? 2?④퀎: SeriesInstanceUID 湲곗? 洹몃９??????????????????
         _t0 = time.perf_counter()  # ??TIMER: 洹몃９???쒖옉
@@ -5304,6 +5176,89 @@ class DicomViewer(QMainWindow):
         self._update_page_label()
         self._progress_hide()
         self.statusBar().showMessage(msg + tr('status_multi_hint'))
+        return True
+
+    # ── Library page ───────────────────────────────────────────
+    def toggle_library(self):
+        if self.library_page is not None:
+            self._show_library(self._stack.currentWidget() is not self.library_page)
+
+    def _show_library(self, on):
+        """Switch between the study list and the viewer."""
+        if self.library_page is None:
+            return
+        on = bool(on)
+        if on == (self._stack.currentWidget() is self.library_page):
+            return
+        self._stack.setCurrentWidget(self.library_page if on else self._viewer_page)
+        # The viewer's single-key shortcuts (T, R, X, P, Space...) must not act
+        # on the hidden panels, and those letters should reach the search box.
+        for a in self._viewer_actions():
+            a.setEnabled(not on)
+        if on:
+            self.library_page.focus_list()
+            self.statusBar().showMessage(tr('lib_status_hint'))
+        else:
+            self.statusBar().clearMessage()
+            panel = self.viewer_grid.active_panel
+            if panel is not None:
+                panel.setFocus()
+
+    def _viewer_actions(self):
+        acts = []
+
+        def walk(menu):
+            for a in menu.actions():
+                if a.menu() is not None:
+                    walk(a.menu())
+                elif not a.isSeparator():
+                    acts.append(a)
+
+        for m in self._viewer_menus:
+            walk(m)
+        acts += [a for a in self._all_tb_actions if not a.isSeparator()]
+        return [a for a in dict.fromkeys(acts) if a not in self._always_actions]
+
+    def _open_from_library(self, paths, cache_key, series_uid):
+        """A study chosen in the library: load its files, then bring the series
+        that was double-clicked (if any) to the active panel."""
+        if not self._load_candidates([Path(p) for p in paths], cache_key):
+            self._show_library(True)
+            return
+        if series_uid:
+            self._focus_series(series_uid)
+
+    def _focus_series(self, series_uid):
+        idx = next((i for i, (_label, pairs) in enumerate(self._series_list)
+                    if pairs and str(getattr(pairs[0][1], 'SeriesInstanceUID', ''))
+                    == series_uid), None)
+        if idx is None:
+            return
+        panels = self.viewer_grid.panels
+        if len(panels) > 1:
+            ps = self._page_size()
+            if idx // ps != self._series_page:
+                self._series_page = idx // ps
+                self._load_current_page()
+            if idx % ps < len(panels):
+                self.viewer_grid._activate(panels[idx % ps])
+        elif len(self._series_list) > 1:
+            self.viewer_grid.load_to_active(self._series_list[idx][1])
+        self.sidebar.lw.setCurrentRow(idx)
+
+    def start_library(self, show):
+        """After launch: start on the study list when folders are registered
+        (unless a path was given), and refresh the index in the background."""
+        page = self.library_page
+        if page is None:
+            return
+        if show and page.has_folders():
+            self._show_library(True)
+        QTimer.singleShot(1500, page.start)
+
+    def _shutdown_library(self):
+        if self.library_page is not None:
+            self.library_page.shutdown()
 
     @staticmethod
     def _auto_pick_layout(n_series):
@@ -5771,6 +5726,8 @@ def main():
     start_path = next((a for a in sys.argv[1:] if os.path.exists(a)), None)
     if start_path:
         QTimer.singleShot(0, lambda: win._load_path(start_path))
+    win.start_library(show=not start_path)
+    app.aboutToQuit.connect(win._shutdown_library)    # stop indexing before the workers go
     app.aboutToQuit.connect(_shutdown_pools)
     sys.exit(app.exec())
 
