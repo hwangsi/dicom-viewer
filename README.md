@@ -68,7 +68,24 @@ python dicom_viewer.py "D:\PACS\CT_20260101"     # 폴더/파일을 바로 열�
 
 ## 라이선스
 
-Apache License 2.0으로 배포됩니다. 사용, 수정, 배포가 가능하며 라이선스 고지와 저작권 표시를 유지해야 합니다. 자세한 내용은 `LICENSE` 파일을 참고하세요.
+이 저장소의 소스 코드는 Apache License 2.0으로 배포됩니다. 사용, 수정, 배포가 가능하며 라이선스 고지와 저작권 표시를 유지해야 합니다. 자세한 내용은 `LICENSE` 파일을 참고하세요.
+
+### 배포용 EXE와 GPL v3
+
+릴리스의 `HwangViewer.exe`에는 GPL v3 라이브러리인 **PyQt6**와 **pylibjpeg-libjpeg**가 들어 있습니다. 그래서 **EXE 전체에는 [GNU GPL v3](https://www.gnu.org/licenses/gpl-3.0.html)가 적용됩니다.** EXE를 그대로, 또는 고쳐서 다시 배포할 때는 GPL v3에 따라 라이선스 고지를 유지하고 해당 버전의 소스도 받을 수 있게 해야 합니다. EXE를 사용하는 데에는 제한이 없습니다.
+
+EXE의 소스는 이 저장소에서 같은 버전의 태그(예: `v4.3.0`)로 받을 수 있고, 빌드 방법은 `build.bat`과 `HwangViewer.spec`에 있습니다.
+
+EXE에 들어 있는 주요 라이브러리:
+
+| 라이브러리 | 라이선스 |
+|------------|----------|
+| [PyQt6](https://www.riverbankcomputing.com/software/pyqt/) (Riverbank Computing) | GPL v3 (또는 상용 라이선스) |
+| [pylibjpeg-libjpeg](https://github.com/pydicom/pylibjpeg-libjpeg) | GPL v3 |
+| [Qt 6](https://www.qt.io/) (The Qt Company) | LGPL v3 |
+| [PyQt6-sip](https://github.com/Python-SIP/sip) | BSD 2-Clause |
+| [pydicom](https://github.com/pydicom/pydicom), [pylibjpeg](https://github.com/pydicom/pylibjpeg), [pylibjpeg-openjpeg](https://github.com/pydicom/pylibjpeg-openjpeg) | MIT |
+| [NumPy](https://numpy.org/) | BSD 3-Clause 등 |
 
 ---
 
