@@ -1,5 +1,6 @@
 """Tests for collections on the library page.  Runs without a display."""
 
+import csv
 import json
 import os
 import shutil
@@ -22,10 +23,11 @@ try:
     from PyQt6.QtTest import QTest
     from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox
     import hv_library_ui
-    from hv_library_ui import LibraryPage, _NewCollectionDialog
+    from hv_library_ui import LibraryPage, _LeftOutDialog, _NewCollectionDialog
     HAVE_QT = True
 except ImportError:
     HAVE_QT = False
+import hv_anonymize as hva                          # noqa: E402
 import hv_collection as hvc                         # noqa: E402
 from hv_library import Library                      # noqa: E402
 from make_dicom import write_study                  # noqa: E402
@@ -107,11 +109,14 @@ class CollectionPageTests(unittest.TestCase):
         self.pump(0.15)
 
     def item(self, rid):
+        return self.item_of(('root', rid))
+
+    def item_of(self, view):
         tree = self.page.tree
         for i in range(tree.topLevelItemCount()):
             top = tree.topLevelItem(i)
             for k in range(top.childCount()):
-                if top.child(k).data(0, Qt.ItemDataRole.UserRole) == ('root', rid):
+                if top.child(k).data(0, Qt.ItemDataRole.UserRole) == view:
                     return top.child(k)
         self.fail('not in the tree')
 
@@ -169,8 +174,8 @@ class CollectionPageTests(unittest.TestCase):
             self.assertIn('cloud', dlg.problem.text())
         made = []
 
-        def create(name, home):
-            rid, problem = self.page.new_collection(name, home)
+        def create(name, home, anon):
+            rid, problem = self.page.new_collection(name, home, anon)
             made.append(rid)
             return problem
         dlg = _NewCollectionDialog(self.page._tr, self.home, create, self.page)
@@ -226,6 +231,155 @@ class CollectionPageTests(unittest.TestCase):
         targets, out = self.page._collection_actions(QMenu(self.page))
         self.assertEqual([x.isEnabled() for x in targets], [False, True, True])
         self.assertTrue(out.isEnabled())
+
+    # ── de-identified copies ──────────────────────────────────
+    def make_anonymous(self, name='HCC', prefix='HCC', dates=hva.SHIFT):
+        rid, problem = self.page.new_collection(name, self.home, (prefix, dates))
+        self.assertEqual(problem, '')
+        return rid
+
+    def rows_in(self, rid):
+        return sorted((r for r in self.page.model.rows if any(x == rid for x, _n in r['locations'])),
+                      key=lambda r: r['patient_id'])
+
+    def test_dialog_for_deidentified_copies(self):
+        got = []
+        dlg = _NewCollectionDialog(self.page._tr, self.home,
+                                   lambda *a: got.append(a) or '', self.page)
+        dlg.show()
+        self.assertFalse(dlg.prefix.isVisible() or dlg.no_dates.isVisible())
+        self.assertIn('not changed', dlg.about.text())
+        dlg.name.setText('LI-RADS 증례')
+        dlg.anonymous.setChecked(True)
+        self.assertTrue(dlg.prefix.isVisible() and dlg.no_dates.isVisible())
+        self.assertIn('ultrasound', dlg.about.text())
+        self.assertEqual(dlg.prefix.text(), 'LI')               # from the name ...
+        dlg.name.setText('간암')
+        self.assertEqual(dlg.prefix.text(), 'CASE')
+        dlg.prefix.clear()
+        QTest.keyClicks(dlg.prefix, 'hcc')                      # ... until one is typed
+        dlg.name.setText('Liver')
+        self.assertEqual(dlg.prefix.text(), 'hcc')
+        self.assertIn('HCC-001', dlg.example.text())
+        dlg.prefix.setText('???')
+        dlg._on_prefix('???')
+        self.assertFalse(dlg.ok.isEnabled())
+        dlg.prefix.setText('hcc')
+        dlg._on_prefix('hcc')
+        dlg.no_dates.click()
+        self.assertIn('SUV', dlg.about_dates.text())
+        dlg.accept()
+        self.assertEqual(got, [('Liver', self.home, ('HCC', hva.REMOVE))])
+
+    def test_dropping_studies_gives_numbered_copies(self):
+        rid = self.make_anonymous()
+        self.page.add_to_collection([self.lee, self.kim], rid)
+        self.wait()
+        rows = self.rows_in(rid)
+        self.assertEqual([(r['patient_name'], r['patient_id'], r['n_images']) for r in rows],
+                         [('HCC-001', 'HCC-001', 5), ('HCC-002', 'HCC-002', 7)])
+        self.assertIn('de-identified', self.item(rid).text(0))
+        self.assertTrue(any('12 new' in m for m in self.messages), self.messages)
+        self.assertEqual(self.warnings, [])
+        self.assertEqual([x for x in self.logged if 'HCC' in x or '김' in x], [])
+        # adding them again is no news, and no second copy
+        self.page.add_to_collection([self.kim], rid)
+        self.wait()
+        self.assertEqual(len(self.rows_in(rid)), 2)
+        # not two more studies to read
+        self.assertEqual(self.item_of(('quick', 'unread')).text(1), '2')
+        self.assertEqual(self.item_of(('quick', 'all')).text(1), '4')
+
+    def test_what_was_left_out_is_listed(self):
+        us, _ = write_study(os.path.join(self.data, 'us'), series=[(3, 'Liver US', 2)],
+                            patient_name='박민수', patient_id='P3', modality='US',
+                            study_date='20260105')
+        self.page.rescan()
+        self.wait()
+        rid = self.make_anonymous()
+        self.page.add_to_collection([self.kim, us], rid)
+        self.wait()
+        (dlg,) = self.page.findChildren(_LeftOutDialog)
+        item = dlg.list.topLevelItem(0)
+        self.assertEqual(dlg.list.topLevelItemCount(), 1)
+        self.assertEqual([item.text(c) for c in range(4)],
+                         ['박민수  (P3)  2026-01-05', '3  Liver US', '2',
+                          'A kind of image that usually has text in it'])
+        self.assertEqual(self.warnings, [])
+        self.assertTrue(any('2 left out' in x for x in self.logged), self.logged)
+        dlg.accept()
+        self.assertEqual([r['patient_id'] for r in self.rows_in(rid)], ['HCC-001'])
+
+    def test_a_whole_collection_deidentified(self):
+        plain = self.make('Liver')
+        self.page.add_to_collection([self.kim, self.lee], plain)
+        self.wait()
+        seen = []
+
+        def fill(dlg):
+            seen.append((dlg.name.text(), dlg.anonymous.isChecked()))
+            dlg.accept()
+            return dlg.result()
+
+        def choose(menu, _pos):
+            return next(a for a in menu.actions() if a.text() == 'Make a de-identified copy…')
+        with mock.patch.object(_NewCollectionDialog, 'exec', fill), \
+                mock.patch.object(QMenu, 'exec', choose):
+            self.page._source_menu(self.page.tree.visualItemRect(self.item(plain)).center())
+        self.wait()
+        self.assertEqual(seen, [('Liver de-identified', True)])
+        rid = next(r['id'] for r in self.lib.roots() if r['name'] == 'Liver de-identified')
+        self.assertEqual({r['patient_id'] for r in self.rows_in(rid)}, {'LIVER-001', 'LIVER-002'})
+        self.assertEqual(len(self.rows_in(plain)), 2)
+
+    def test_linking_table(self):
+        rid = self.make_anonymous()
+        self.page.add_to_collection([self.kim, self.lee], rid)
+        self.wait()
+        path = os.path.join(self.tmp, 'who.csv')
+        self.assertTrue(self.page.save_linking_table(rid, path))
+        with open(path, encoding='utf-8-sig', newline='') as f:
+            head, *rows = list(csv.reader(f))
+        self.assertEqual(head[:3], ['Number', 'Patient ID', 'Name'])
+        self.assertEqual([r[:3] for r in rows], [['HCC-001', 'P1', '김영희'], ['HCC-002', 'P2', '이철수']])
+        self.assertEqual(rows[0][4], date.today().isoformat())
+        self.assertLess(rows[0][5], rows[0][4])
+        inside = os.path.join(self.lib.root_path(rid), 'who.csv')
+        self.assertFalse(self.page.save_linking_table(rid, inside))
+        self.assertFalse(os.path.exists(inside))
+        self.assertIn('inside', self.warnings[-1])
+        self.assertFalse(self.page.save_linking_table(rid, os.path.join(self.tmp, 'no', 'x.csv')))
+        self.assertNotIn(self.tmp, self.warnings[-1])
+
+    def test_nothing_is_added_without_the_linking_table(self):
+        rid = self.make_anonymous()
+        folder = self.lib.root_path(rid)
+        self.page.add_to_collection([self.kim], rid)
+        self.wait()
+        conn = self.lib._conn()
+        with conn:                                   # as in another library
+            conn.execute("DELETE FROM anon_set")
+            conn.execute("DELETE FROM anon_study")
+        before = self.on_disk(folder)
+        self.page.add_to_collection([self.lee], rid)
+        self.wait()
+        self.assertIn('another library', self.warnings[-1])
+        self.assertEqual(self.on_disk(folder), before)
+
+    def on_disk(self, folder):
+        return sorted(n for _d, _s, names in os.walk(folder) for n in names if n.endswith('.dcm'))
+
+    def test_last_copy_warning_looks_at_the_original(self):
+        rid = self.make_anonymous()
+        self.page.add_to_collection([self.kim, self.lee], rid)
+        self.wait()
+        uids = [r['study_uid'] for r in self.rows_in(rid)]
+        self.assertEqual(self.page._only_here(rid, uids), 0)
+        shutil.rmtree(os.path.join(self.data, 'kim'))
+        self.assertEqual(self.page._only_here(rid, uids), 1)
+        self.assertTrue(self.page.take_out(rid, uids[:1]))
+        self.assertEqual([r['patient_id'] for r in self.rows_in(rid)], ['HCC-002'])
+        self.assertEqual(len(self.trashed), 1)
 
     # ── drag and drop ─────────────────────────────────────────
     def drag(self, mime, pos, kind):

@@ -25,6 +25,10 @@ import unicodedata
 
 MANIFEST = 'collection.json'
 _FORMAT  = 'hwangviewer-collection'
+# Collections that only take de-identified copies.  Under another format name,
+# because v4.4.0 would copy originals into any collection it recognises; this
+# one it takes for an ordinary folder, which it only reads.
+_FORMAT_ANONYMOUS = 'hwangviewer-anonymized-collection'
 _VERSION = 1
 
 _PART         = '.hv-copy-'            # half-written copies; a dot file is never indexed
@@ -94,8 +98,15 @@ class DamagedManifest(ValueError):
     pass
 
 
+def set_of(ctype):
+    """The set id of an anonymised collection ('anonymized:<id>'), else ''."""
+    kind, _sep, set_id = str(ctype or '').partition(':')
+    return set_id if kind == 'anonymized' else ''
+
+
 def new_manifest(name, ctype='general'):
-    return {'format': _FORMAT, 'version': _VERSION, 'name': name, 'type': ctype,
+    return {'format': _FORMAT_ANONYMOUS if set_of(ctype) else _FORMAT,
+            'version': _VERSION, 'name': name, 'type': ctype,
             'created': time.strftime('%Y-%m-%dT%H:%M:%S'), 'studies': {}}
 
 
@@ -112,7 +123,8 @@ def load_manifest(folder):
         return None, ''
     try:
         data = json.loads(raw.decode('utf-8-sig'))
-        if data['format'] != _FORMAT:
+        anonymous = bool(set_of(data.get('type')))
+        if data['format'] != (_FORMAT_ANONYMOUS if anonymous else _FORMAT):
             raise ValueError
         studies = data.setdefault('studies', {})
         if not isinstance(studies, dict) or not all(
@@ -135,7 +147,7 @@ def save_manifest(folder, data):
             os.fsync(f.fileno())
         os.replace(tmp, path)
     except OSError:
-        _remove_quietly(tmp)
+        remove_quietly(tmp)
         raise
     return hashlib.sha1(raw).hexdigest()
 
@@ -248,11 +260,25 @@ def merge_user(base, mine, theirs):
 # ─────────────────────────────────────────────────────────────
 #  Copying
 # ─────────────────────────────────────────────────────────────
-def _remove_quietly(path):
+def remove_quietly(path):
     try:
         os.remove(path)
     except OSError:
         pass
+
+
+def part_name(folder):
+    """Where a file is written before it gets its name."""
+    return os.path.join(folder, f"{_PART}{os.getpid()}.part")
+
+
+def drop_empty_dirs(folder):
+    """Remove `folder` and the folders in it as far as they are empty."""
+    for d, _subdirs, _files in os.walk(folder, topdown=False):
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
 
 
 class _SourceError(Exception):
@@ -266,7 +292,7 @@ def _copy_file(src, folder, name):
     The copy is written under a temporary name and renamed when it is
     complete: a file with its final name is always whole.  Attributes are not
     copied, or files from a CD would come out read-only."""
-    tmp = os.path.join(folder, f"{_PART}{os.getpid()}.part")
+    tmp = part_name(folder)
     sha = hashlib.sha1()
     size = 0
     try:
@@ -297,7 +323,7 @@ def _copy_file(src, folder, name):
         os.replace(tmp, final)
         return True
     finally:
-        _remove_quietly(tmp)
+        remove_quietly(tmp)
 
 
 def is_clutter(name):
@@ -324,34 +350,59 @@ def _present(plan, folder):
     return names, {sop for sop, path in plan['have'] if os.path.exists(path)}
 
 
-def copy_studies(root, plans, register, is_cancelled=lambda: False, progress=None):
-    """Copy the planned studies (Library.copy_plan) into the collection `root`.
+def new_result():
+    """What a copy job reports.  'error' is None, 'space' or the text of what
+    stopped it."""
+    return {'new': 0, 'old': 0, 'failed': 0, 'cancelled': False, 'error': None,
+            'need': 0, 'free': 0}
 
-    register(plan) is called before a study's first file is written, to enter
-    it in collection.json.  Returns counts; 'error' is None, 'space' or the
-    text of what stopped the copy.  What was copied until then stays, and
-    copying the same studies again completes them."""
-    res = {'new': 0, 'old': 0, 'failed': 0, 'cancelled': False, 'error': None,
-           'need': 0, 'free': 0}
-    todo = []                                     # (plan, files to copy)
+
+def missing_files(root, plans, res, is_cancelled):
+    """-> [(plan, those of its files that are not in the collection yet)]."""
+    todo = []
     for plan in plans:
-        names, sops = _present(plan, os.path.join(root, plan['dir']))
+        if is_cancelled():
+            res['cancelled'] = True
+            break
+        names, sops = (_present(plan, os.path.join(root, plan['dir'])) if plan['dir']
+                       else ((), ()))
         files = [f for f in plan['files']
                  if not (f['sop'] and (f['sop'] in sops or file_name(f['sop']) in names))]
         res['old'] += len(plan['files']) - len(files)
         res['need'] += sum(f['size'] or 0 for f in files)
         todo.append((plan, files))
-        if is_cancelled():
-            res['cancelled'] = True
-            return res
+    return todo
+
+
+def has_room(root, res, total):
+    res['free'] = shutil.disk_usage(root).free
+    if total and res['need'] + _SPACE_MARGIN > res['free']:
+        res['error'] = 'space'
+    return not res['error']
+
+
+def stop_reason(exc):
+    """What stopped a copy on the collection's side: disk full, write-protected,
+    unplugged.  strerror only: the exception's own text holds the path, and
+    with it the patient's name."""
+    return ('space' if exc.errno in (errno.ENOSPC, getattr(errno, 'EDQUOT', -1))
+            else exc.strerror or type(exc).__name__)
+
+
+def copy_studies(root, plans, register, is_cancelled=lambda: False, progress=None):
+    """Copy the planned studies (Library.copy_plan) into the collection `root`.
+
+    register(plan) is called before a study's first file is written, to enter
+    it in collection.json.  Returns new_result() filled in.  What was copied
+    until an error stays, and copying the same studies again completes them."""
+    res = new_result()
+    todo = missing_files(root, plans, res, is_cancelled)
     total = sum(len(files) for _p, files in todo)
     done = 0
     if progress:
         progress(0, total)
     try:
-        res['free'] = shutil.disk_usage(root).free
-        if total and res['need'] + _SPACE_MARGIN > res['free']:
-            res['error'] = 'space'
+        if res['cancelled'] or not has_room(root, res, total):
             return res
         for plan, files in todo:
             if files:           # the folder first: an entry without one is taken for a leftover
@@ -372,9 +423,5 @@ def copy_studies(root, plans, register, is_cancelled=lambda: False, progress=Non
                 if progress:
                     progress(done, total)
     except OSError as exc:
-        # The collection's side: disk full, write-protected, unplugged.
-        # strerror only: the exception's own text holds the path, and with it
-        # the patient's name.
-        res['error'] = ('space' if exc.errno in (errno.ENOSPC, getattr(errno, 'EDQUOT', -1))
-                        else exc.strerror or type(exc).__name__)
+        res['error'] = stop_reason(exc)
     return res

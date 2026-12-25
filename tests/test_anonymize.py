@@ -1,0 +1,481 @@
+"""De-identification of single files (hv_anonymize): python -m unittest discover -s tests"""
+
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+import pydicom
+from pydicom.dataelem import DataElement
+from pydicom.dataset import Dataset
+from pydicom.encaps import encapsulate
+from pydicom.uid import ImplicitVRLittleEndian, JPEG2000Lossless, generate_uid
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import hv_anonymize as hva                 # noqa: E402
+from make_dicom import write_file          # noqa: E402
+
+SECRET = b'k' * 32
+STUDY, SERIES = '1.2.410.200001.1.1', '1.2.410.200001.1.2'
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix='hv-anon-')
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.out = os.path.join(self.dir, 'out')
+
+    def make(self, change=None, name='a.dcm', **tags):
+        """Write one image, changed by change(dataset) -> its path."""
+        path = os.path.join(self.dir, 'src', name)
+        args = dict(study_uid=STUDY, series_uid=SERIES, patient_name='홍^길동',
+                    patient_id='12345678', birth_date='19700315', study_date='20260302',
+                    accession='A2603020001', institution='Seoul Test Hospital')
+        args.update(tags)
+        write_file(path, **args)
+        if change:
+            ds = pydicom.dcmread(path)
+            change(ds)
+            ds.save_as(path, enforce_file_format=True)
+        return path
+
+    def job(self, days=-1000, code='HCC-001', study=STUDY):
+        return {'folder': self.out, 'secret': SECRET, 'code': code, 'days': days,
+                'study_uid': study}
+
+    def run_one(self, path, series=SERIES, **job):
+        sop = str(pydicom.dcmread(path, force=True, stop_before_pixels=True)
+                  .get('SOPInstanceUID', '')) or None
+        (what,), trouble = hva.anonymize_files(self.job(**job), [(path, sop, series)])
+        self.assertIsNone(trouble)
+        return what
+
+    def written(self):
+        return sorted(os.path.join(d, n) for d, _s, names in os.walk(self.out) for n in names)
+
+    def copy(self, path, **job):
+        self.assertEqual(self.run_one(path, **job), 'new')
+        (out,) = self.written()
+        return pydicom.dcmread(out)
+
+    def header_bytes(self):
+        """The written file without its pixels."""
+        (out,) = self.written()
+        n = len(pydicom.dcmread(out).PixelData)
+        with open(out, 'rb') as f:
+            return f.read()[:-n]
+
+
+class Identity(Case):
+    def test_patient_becomes_the_number(self):
+        path = self.make(sex='F')
+        before = pydicom.dcmread(path)
+        ds = self.copy(path)
+        self.assertEqual(str(ds.PatientName), 'HCC-001')
+        self.assertEqual(ds.PatientID, 'HCC-001')
+        self.assertEqual(ds.PatientBirthDate, '')
+        self.assertEqual(ds.PatientSex, 'F')
+        self.assertEqual(ds.PatientAge, '055Y')            # worked out from the two dates
+        self.assertEqual(ds.AccessionNumber, '')
+        self.assertNotIn('InstitutionName', ds)
+        self.assertEqual(ds.PatientIdentityRemoved, 'YES')
+        self.assertEqual([c.CodeValue for c in ds.DeidentificationMethodCodeSequence],
+                         ['113100', '113105', '113107', '113108'])
+        self.assertEqual(ds.LongitudinalTemporalInformationModified, 'MODIFIED')
+        self.assertEqual(ds.PixelData, before.PixelData)
+        self.assertEqual(ds.file_meta.TransferSyntaxUID, before.file_meta.TransferSyntaxUID)
+        self.assertEqual(ds.file_meta.MediaStorageSOPInstanceUID, ds.SOPInstanceUID)
+        for tag in ('Rows', 'Columns', 'PixelSpacing', 'RescaleSlope', 'RescaleIntercept',
+                    'ImagePositionPatient', 'SliceThickness', 'SeriesNumber', 'InstanceNumber',
+                    'SeriesDescription', 'StudyDescription', 'Modality'):
+            self.assertEqual(ds[tag].value, before[tag].value, tag)
+
+    def test_nothing_of_the_patient_is_left_in_the_file(self):
+        """The needles are put everywhere a scanner or a PACS might put them."""
+        def change(ds):
+            ds.preamble = b'HONG 12345678'.ljust(128, b'\0')
+            ds.file_meta.SourceApplicationEntityTitle = 'NEEDLE_AE'
+            ds.OtherPatientIDs = ['12345678', '87654321']
+            ds.OtherPatientNames = 'HONG^GILDONG'
+            ds.PatientAddress = 'NEEDLE street 1'
+            ds.PatientTelephoneNumbers = '010-1234-5678'
+            ds.ReferringPhysicianName = 'NEEDLE^REFERRER'
+            ds.OperatorsName = 'NEEDLE^OPERATOR'
+            ds.StationName = 'NEEDLE_ST'
+            ds.DeviceSerialNumber = 'NEEDLE77'
+            ds.PatientComments = 'NEEDLE'
+            ds.ImageComments = 'NEEDLE'
+            ds.AdditionalPatientHistory = 'NEEDLE'
+            item = Dataset()
+            item.PatientID = '12345678'
+            item.RequestedProcedureDescription = 'NEEDLE'
+            item.AccessionNumber = 'A2603020001'
+            ds.RequestAttributesSequence = [item]
+            ds.add_new(0x00091010, 'LO', 'NEEDLE creator')
+            ds.private_block(0x0029, 'SIEMENS CSA HEADER', create=True).add_new(
+                0x10, 'OB', b'NEEDLE 12345678 ')
+            inner = Dataset()
+            inner.PatientName = 'HONG^GILDONG'
+            ds.private_block(0x0031, 'NEEDLE PRIV', create=True).add_new(0x01, 'SQ', [inner])
+            ds.add_new(0x60000010, 'US', 64)
+            ds.add_new(0x60000011, 'US', 64)
+            ds.add_new(0x60000022, 'LO', 'NEEDLE overlay')
+            ds.add_new(0x60003000, 'OW', b'NEEDLE'.ljust(512, b'\0'))
+            ds.add_new(0x50000005, 'US', 1)
+            ds.add_new(0x50003000, 'OW', b'NEEDLE')
+            icon = Dataset()
+            icon.Rows = icon.Columns = icon.BitsAllocated = 8
+            icon.PixelData = b'NEEDLE'
+            ds.IconImageSequence = [icon]
+            ds.add_new(0xFFFCFFFC, 'OB', b'NEEDLE')
+        self.copy(self.make(change))
+        raw = self.header_bytes()
+        for needle in ('NEEDLE', '12345678', '87654321', 'HONG', 'GILDONG', '1234-5678',
+                       'A2603020001', '20260302', '19700315', STUDY, SERIES, 'Seoul'):
+            self.assertNotIn(needle.encode(), raw, needle)
+        for enc in ('utf-8', 'cp949'):
+            self.assertNotIn('길동'.encode(enc), raw)
+
+    def test_descriptions_stay_unless_they_name_the_patient(self):
+        cases = {
+            'Liver dynamic, HONG': True, 'liver hong protocol': True, '간 MRI 홍길동': True,
+            'recheck 12345678': True, 'CT 2026-03-02': True, 'CT 260302': True,
+            'born 700315': True, 'Seoul Test Hospital CT': True, 'tel 010-9999-8888': True,
+            '700315-1234567': True, 'reader@hospital.org': True,
+            'HONGKONG protocol': False, 'HBP 20 min': False, '123456789 b': False,
+            '조영증강 간 MRI': False,
+        }
+        for k, (text, goes) in enumerate(cases.items()):
+            with self.subTest(text):
+                shutil.rmtree(self.out, True)
+                ds = self.copy(self.make(
+                    lambda d: setattr(d, 'OtherPatientNames', 'HONG^GILDONG'),
+                    name=f'{k}.dcm', series_description=text))
+                self.assertEqual('SeriesDescription' in ds, not goes)
+                self.assertEqual('StudyDescription' in ds, True)
+
+    def test_names_that_are_words_of_ours(self):
+        """What we write about the cleaning is not the patient's name."""
+        for k, name in enumerate(('TEST^PATIENT', 'BASIC^DICOM', 'DATES^MODIFIED', 'HCC-001')):
+            with self.subTest(name):
+                shutil.rmtree(self.out, True)
+                ds = self.copy(self.make(name=f'{k}.dcm', patient_name=name))
+                self.assertEqual(len(ds.DeidentificationMethodCodeSequence), 4)
+
+    def test_a_name_in_a_wrongly_declared_character_set(self):
+        """Korean bytes in a file that says it is plain ASCII."""
+        def change(ds):
+            ds.SpecificCharacterSet = 'ISO_IR 100'
+            ds.PatientName = '홍길동'.encode('cp949').decode('latin1')
+            ds.SeriesDescription = 'Liver ' + '홍길동'.encode('cp949').decode('latin1')
+        ds = self.copy(self.make(change))
+        self.assertNotIn('SeriesDescription', ds)
+        self.assertNotIn('홍길동'.encode('cp949'), self.header_bytes())
+
+    def test_a_name_that_only_one_of_two_places_decodes(self):
+        mojibake = 'Liver ' + '홍길동'.encode('cp949').decode('latin1')
+        pattern = hva._pattern(frozenset(['홍길동']))
+        self.assertTrue(hva._leaks(DataElement(0x0008103E, 'LO', mojibake), pattern))
+        self.assertFalse(hva._leaks(DataElement(0x0008103E, 'LO', 'Liver'), pattern))
+
+    def test_descriptions_inside_sequences_are_searched(self):
+        def change(ds):
+            item = Dataset()
+            item.CodeValue, item.CodingSchemeDesignator = 'X1', '99LOCAL'
+            item.CodeMeaning = 'Liver of 12345678'
+            ds.ProcedureCodeSequence = [item]
+        ds = self.copy(self.make(change))
+        self.assertNotIn('CodeMeaning', ds.ProcedureCodeSequence[0])
+        self.assertEqual(ds.ProcedureCodeSequence[0].CodeValue, 'X1')
+
+    def test_attributes_no_one_knows_go(self):
+        def change(ds):
+            ds.add_new(0x00089999, 'LO', 'something')
+            ds.SecondaryReviewerName = 'KIM^DOCTOR'     # and more that the table does not list
+            ds.PatientBirthDateInAlternativeCalendar = 'Showa 45'
+            ds.CommentsOnTheScheduledProcedureStep = 'worked at the harbour'
+            ds.RetrieveURL = 'http://pacs.example/x'
+            ds.FillerOrderNumberProcedure = 'O77'
+            ds.NTPSourceAddress = '10.1.2.3'
+            issuer = Dataset()
+            issuer.LocalNamespaceEntityID = 'Harbour Hospital'
+            ds.IssuerOfAccessionNumberSequence = [issuer]
+            ds.EncryptedAttributesSequence = [Dataset()]
+            ds.VisitStatusID = 'ADMITTED'
+            ds.ConvolutionKernel = 'B30f'
+        ds = self.copy(self.make(change))
+        for gone in (0x00089999, 'SecondaryReviewerName', 'PatientBirthDateInAlternativeCalendar',
+                     'CommentsOnTheScheduledProcedureStep', 'RetrieveURL',
+                     'FillerOrderNumberProcedure', 'IssuerOfAccessionNumberSequence',
+                     'EncryptedAttributesSequence', 'VisitStatusID', 'NTPSourceAddress'):
+            self.assertNotIn(gone, ds)
+        self.assertEqual(ds.ConvolutionKernel, 'B30f')
+
+    def test_high_age_and_childrens_age(self):
+        for k, (tags, age) in enumerate([
+                (dict(birth_date='19300101'), '090Y'), (dict(age='095Y'), '090Y'),
+                (dict(age='089Y'), '089Y'), (dict(age='006M'), '006M'),
+                (dict(birth_date='20250901'), '006M'), (dict(birth_date=''), None)]):
+            with self.subTest(tags):
+                shutil.rmtree(self.out, True)
+                ds = self.copy(self.make(name=f'{k}.dcm', **tags))
+                self.assertEqual(ds.get('PatientAge'), age)
+
+
+class Dates(Case):
+    def change(self, ds):
+        ds.SeriesDate, ds.SeriesTime = '20260302', '101500'
+        ds.AcquisitionDateTime = '20260302101501.250000+0900'
+        ds.AcquisitionTime = '101501'
+        ds.ContentDate = '20260303'
+        ds.DateOfLastCalibration = ['20260101', '20260201']
+        item = Dataset()
+        item.RadiopharmaceuticalStartDateTime = '20260302093000'
+        ds.RadiopharmaceuticalInformationSequence = [item]
+        ds.StudyUpdateDateTime = '20260304'                 # not in the table
+
+    def test_all_dates_move_by_the_same_days(self):
+        ds = self.copy(self.make(self.change), days=-1000)
+        self.assertEqual(ds.StudyDate, '20230606')
+        self.assertEqual(ds.StudyTime, '093000')
+        self.assertEqual((ds.SeriesDate, ds.SeriesTime), ('20230606', '101500'))
+        self.assertEqual(ds.AcquisitionDateTime, '20230606101501.250000+0900')
+        self.assertEqual(ds.ContentDate, '20230607')
+        self.assertEqual(list(ds.DateOfLastCalibration), ['20230407', '20230508'])
+        self.assertEqual(ds.RadiopharmaceuticalInformationSequence[0]
+                         .RadiopharmaceuticalStartDateTime, '20230606093000')
+        self.assertEqual(ds.StudyUpdateDateTime, '20230608')
+        self.assertNotIn(b'2026', self.header_bytes().replace(b'PS3.15 2026e', b''))
+
+    def test_dates_and_times_can_go(self):
+        ds = self.copy(self.make(self.change), days=None)
+        self.assertEqual((ds.StudyDate, ds.StudyTime), ('', ''))
+        for tag in ('SeriesDate', 'SeriesTime', 'AcquisitionDateTime', 'AcquisitionTime',
+                    'StudyUpdateDateTime', 'DateOfLastCalibration'):
+            self.assertNotIn(tag, ds)
+        self.assertEqual(ds.PatientAge, '055Y')
+        self.assertEqual(ds.LongitudinalTemporalInformationModified, 'REMOVED')
+        self.assertNotIn('113107', [c.CodeValue for c in ds.DeidentificationMethodCodeSequence])
+        raw = self.header_bytes().replace(b'PS3.15 2026e', b'')
+        for left in (b'2026', b'1015', b'0930'):
+            self.assertNotIn(left, raw)
+
+    def test_shift_date(self):
+        self.assertEqual(hva.shift_date('20240301', -1), '20240229')
+        self.assertEqual(hva.shift_date('2024.03.01', 1), '20240302')
+        for bad in ('', '2024', '202403', '20241301', 'abc', '20240301x'):
+            self.assertEqual(hva.shift_date(bad, 5), '', bad)
+
+
+class Uids(Case):
+    def test_references_still_fit_and_classes_stay(self):
+        frame, other = generate_uid(), generate_uid()
+
+        def change(ds):
+            ds.FrameOfReferenceUID = frame
+            ref = Dataset()
+            ref.ReferencedSOPClassUID = ds.SOPClassUID
+            ref.ReferencedSOPInstanceUID = other
+            ds.ReferencedImageSequence = [ref]
+        path = self.make(change)
+        before = pydicom.dcmread(path)
+        ds = self.copy(path)
+        self.assertEqual(ds.SOPClassUID, before.SOPClassUID)
+        self.assertEqual(ds.StudyInstanceUID, hva.new_uid(SECRET, STUDY))
+        self.assertEqual(ds.FrameOfReferenceUID, hva.new_uid(SECRET, frame))
+        ref = ds.ReferencedImageSequence[0]
+        self.assertEqual(ref.ReferencedSOPClassUID, before.SOPClassUID)
+        self.assertEqual(ref.ReferencedSOPInstanceUID, hva.new_uid(SECRET, other))
+        self.assertTrue(ds.SOPInstanceUID.is_valid)
+        self.assertNotEqual(hva.new_uid(b'x' * 32, STUDY), hva.new_uid(SECRET, STUDY))
+
+    def test_uids_that_everyone_shares_stay(self):
+        private_class, talairach = '1.3.46.670589.11.0.0.12.1', '1.2.840.10008.1.4.1.1'
+
+        def change(ds):
+            ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = private_class
+            ds.FrameOfReferenceUID = talairach
+        ds = self.copy(self.make(change))
+        self.assertEqual((ds.SOPClassUID, ds.file_meta.MediaStorageSOPClassUID,
+                          ds.FrameOfReferenceUID), (private_class, private_class, talairach))
+
+    def test_a_second_copy_is_not_written(self):
+        path = self.make()
+        self.copy(path)
+        self.assertEqual(self.run_one(path), 'old')
+        self.assertEqual(len(self.written()), 1)
+
+    def test_files_without_uids(self):
+        def change(ds):
+            del ds.StudyInstanceUID, ds.SeriesInstanceUID
+        path = self.make(change)
+        ds = pydicom.dcmread(path)
+        del ds.SOPInstanceUID
+        ds.save_as(path)
+        ds = self.copy(path, study='x2-study-1', series='x2-series-1')
+        self.assertEqual(ds.StudyInstanceUID, hva.new_uid(SECRET, 'x2-study-1'))
+        self.assertEqual(ds.SeriesInstanceUID, hva.new_uid(SECRET, 'x2-series-1'))
+        self.assertEqual(self.run_one(path, study='x2-study-1', series='x2-series-1'), 'old')
+
+
+class Formats(Case):
+    def test_diffusion_values_survive(self):
+        def change(ds):
+            ds.private_block(0x0019, 'SIEMENS MR HEADER', create=True).add_new(0x0C, 'IS', '800')
+            ds.private_block(0x0019, 'SIEMENS MR HEADER').add_new(0x08, 'CS', 'NEEDLE')
+            ds.private_block(0x0043, 'GEMS_PARM_01', create=True).add_new(
+                0x39, 'IS', ['1000000800', '8', '0', '0'])
+            ds.private_block(0x2001, 'Philips Imaging DD 001', create=True).add_new(0x03, 'FL', 800.0)
+            ds.DiffusionBValue = 800.0
+        ds = self.copy(self.make(change, modality='MR'))
+        self.assertEqual(ds.private_block(0x0019, 'SIEMENS MR HEADER')[0x0C].value, 800)
+        self.assertNotIn(0x08, ds.private_block(0x0019, 'SIEMENS MR HEADER'))
+        self.assertEqual(ds.private_block(0x0043, 'GEMS_PARM_01')[0x39].value[0], 1000000800)
+        self.assertEqual(ds.private_block(0x2001, 'Philips Imaging DD 001')[0x03].value, 800.0)
+        self.assertEqual(ds.DiffusionBValue, 800.0)
+        self.assertIn('113111', [c.CodeValue for c in ds.DeidentificationMethodCodeSequence])
+
+    def test_compressed_pixels_are_copied_as_they_are(self):
+        data = encapsulate([bytes(range(200)) * 3])
+
+        def change(ds):
+            ds.file_meta.TransferSyntaxUID = JPEG2000Lossless
+            ds.PixelData = data
+            ds['PixelData'].VR = 'OB'
+            ds['PixelData'].is_undefined_length = True
+        ds = self.copy(self.make(change))
+        self.assertEqual(ds.file_meta.TransferSyntaxUID, JPEG2000Lossless)
+        self.assertEqual(ds.PixelData, data)
+
+    def test_implicit_file_without_a_header(self):
+        """As some old exports are: no preamble, no file meta information."""
+        path = self.make()
+        ds = pydicom.dcmread(path)
+        pixels = ds.PixelData
+        bare = Dataset()
+        bare.update(ds)
+        with open(path, 'wb') as f:
+            pydicom.dcmwrite(f, bare, implicit_vr=True, little_endian=True, enforce_file_format=False)
+        ds = self.copy(path)
+        self.assertEqual(ds.file_meta.TransferSyntaxUID, ImplicitVRLittleEndian)
+        self.assertEqual(ds.PixelData, pixels)
+
+    def test_multi_frame_keeps_what_it_requires(self):
+        def change(ds):
+            ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = '1.2.840.10008.5.1.4.1.1.4.1'
+            shared, frame, content = Dataset(), Dataset(), Dataset()
+            content.FrameAcquisitionDateTime = '20260302101500'
+            content.FrameComments = 'NEEDLE'
+            frame.FrameContentSequence = [content]
+            ds.SharedFunctionalGroupsSequence = [shared]
+            ds.PerFrameFunctionalGroupsSequence = [frame]
+            ds.NumberOfFrames = 1
+            ds.DeviceSerialNumber = 'NEEDLE77'
+        ds = self.copy(self.make(change, modality='MR'), days=-1000)
+        content = ds.PerFrameFunctionalGroupsSequence[0].FrameContentSequence[0]
+        self.assertEqual(content.FrameAcquisitionDateTime, '20230606101500')
+        self.assertNotIn('FrameComments', content)
+        self.assertEqual(ds.DeviceSerialNumber, 'ANONYMIZED')
+        shutil.rmtree(self.out)                    # and someone cleaned it before
+        self.copy(self.make(change, name='b.dcm', modality='MR', patient_name='ANONYMIZED'))
+
+
+class LeftOut(Case):
+    def test_reasons(self):
+        def tag(**values):
+            def change(ds):
+                for k, v in values.items():
+                    setattr(ds, k, v)
+            return change
+
+        def overlay_in_pixels(ds):
+            ds.add_new(0x60000010, 'US', 64)
+            ds.add_new(0x60000100, 'US', 16)
+            ds.add_new(0x60000102, 'US', 12)
+
+        def no_pixels(ds):
+            del ds.PixelData
+        capture = '1.2.840.10008.5.1.4.1.1.7'
+        cases = [
+            (tag(BurnedInAnnotation='YES'), {}, 'marked'),
+            (tag(SOPClassUID=capture), {}, 'capture'),
+            (tag(ImageType=['DERIVED', 'SECONDARY', 'SCREEN SAVE']), {}, 'capture'),
+            (tag(ImageType=['DERIVED', 'SECONDARY', 'OTHER', 'CT_SOM5 PROT']), {}, 'capture'),
+            (tag(ConversionType='WSD'), {}, 'capture'),
+            (None, {'series_description': 'Dose Report'}, 'capture'),
+            (None, {'modality': 'US'}, 'kind'),
+            (tag(Modality='OT'), {}, 'kind'),
+            (tag(PhotometricInterpretation='RGB'), {}, 'colour'),
+            (overlay_in_pixels, {}, 'overlay'),
+            (no_pixels, {}, 'no_image'),
+            (tag(ImageType=['DERIVED', 'SECONDARY', 'AXIAL', 'MPR'], BurnedInAnnotation='NO'),
+             {'series_description': 'Screening low dose'}, 'new'),
+        ]
+        for k, (change, tags, expected) in enumerate(cases):
+            with self.subTest(expected, k=k):
+                self.assertEqual(self.run_one(self.make(change, name=f'{k}.dcm', **tags)), expected)
+        self.assertEqual(len(self.written()), 1)
+
+    def test_a_file_that_changed_since_it_was_indexed(self):
+        path = self.make()
+        self.assertEqual(self.run_one(path, study='1.2.3.4'), 'failed')
+        (what,), _ = hva.anonymize_files(self.job(), [(path, '1.2.3.4.5', SERIES)])
+        self.assertEqual(what, 'failed')
+        self.assertEqual(self.written(), [])
+
+    def test_unreadable_files(self):
+        path = os.path.join(self.dir, 'broken.dcm')
+        with open(path, 'wb') as f:
+            f.write(b'not a dicom file')
+        items = [(path, None, 'x'), (os.path.join(self.dir, 'gone.dcm'), None, 'x')]
+        outcomes, trouble = hva.anonymize_files(self.job(), items)
+        self.assertNotIn('new', outcomes)
+        self.assertIsNone(trouble)
+        self.assertEqual(self.written(), [])
+
+    def test_a_copy_that_does_not_pass_is_not_kept(self):
+        """Should the cleaning miss something, the check of the written file
+        stops it."""
+        real = hva._drop_leaks
+        hva._drop_leaks = lambda ds, pattern: None
+        self.addCleanup(setattr, hva, '_drop_leaks', real)
+        self.assertEqual(self.run_one(self.make(series_description='for 12345678')), 'failed')
+        hva._drop_leaks = real
+        clean = hva._clean
+
+        def forgetful(ds, *args):
+            private = [ds[t] for t in ds.keys() if t.is_private]
+            clean(ds, *args)
+            for e in private:
+                ds.add(e)
+        hva._clean = forgetful
+        self.addCleanup(setattr, hva, '_clean', clean)
+        self.assertEqual(self.run_one(self.make(
+            lambda ds: ds.add_new(0x00091010, 'LO', 'x'), name='b.dcm')), 'failed')
+        self.assertEqual(self.written(), [])
+
+    def test_trouble_on_the_side_of_the_copies_is_told_without_the_path(self):
+        with open(self.out, 'w') as f:
+            f.write('a file where the folder should be')
+        outcomes, trouble = hva.anonymize_files(self.job(), [(self.make(), None, SERIES)] * 2)
+        self.assertEqual(outcomes, [])
+        self.assertNotIn(self.dir, trouble[1])
+
+
+class Table(unittest.TestCase):
+    def test_table_is_whole(self):
+        """Table E.1-1 of the 2026e edition: 653 plain tags."""
+        self.assertEqual(len(hva._ACTIONS), 653)
+        self.assertEqual(hva._ACTIONS[0x00100010], 'Z')
+        self.assertEqual(hva._ACTIONS[0x00100020], 'Z/D')
+        self.assertEqual(hva._ACTIONS[0x0020000D], 'U')
+        self.assertEqual(hva._ACTIONS[0x00104000], 'X')
+        self.assertTrue(all(t in hva._ACTIONS for t in hva._DATES | hva._KEPT))
+        self.assertNotIn(0x00100030, hva._DATES)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -8,6 +8,7 @@ The host passes in what this module must not import from dicom_viewer.py
 (which runs as __main__): the tr() function and access to the worker pool.
 """
 
+import csv
 import hashlib
 import os
 import re
@@ -33,11 +34,15 @@ from PyQt6.QtWidgets import (
     QTreeWidget, QTreeWidgetItem, QTableView, QHeaderView, QAbstractItemView,
     QListWidget, QListWidgetItem, QListView, QPlainTextEdit, QSplitter,
     QStackedWidget, QButtonGroup, QMenu, QFileDialog, QMessageBox,
-    QInputDialog, QFrame, QSizePolicy, QGridLayout, QDialog,
+    QInputDialog, QFrame, QSizePolicy, QGridLayout, QDialog, QDialogButtonBox,
 )
 
 from hv_dicom import _thumbnail_gray8
-from hv_library import Library, STATUS_UNREAD, STATUS_ACTIVE, STATUS_DONE, PORTABLE_NAME
+from hv_library import (
+    Library, NoLinkingKey, STATUS_UNREAD, STATUS_ACTIVE, STATUS_DONE, PORTABLE_NAME,
+    _is_inside, anon_prefix,
+)
+import hv_anonymize as hva
 import hv_collection as hvc
 
 THUMB_PX        = 144
@@ -121,7 +126,7 @@ STRINGS = {
         'lib_msg_switched':   "이제 프로그램 옆의 라이브러리 파일을 사용합니다: {path}",
         'lib_db_file':        "라이브러리 파일: {path}",
         'lib_wipe':           "라이브러리 데이터 모두 지우기…",
-        'lib_wipe_confirm':   "폴더 목록, 색인, 상태·메모·태그, 썸네일을 이 PC에서 모두 지웁니다.\n되돌릴 수 없습니다.\n\nDICOM 파일은 지워지지 않습니다. 컬렉션 폴더도 그 안의 복사본·메모와 함께 디스크에 남습니다. 계속할까요?",
+        'lib_wipe_confirm':   "폴더 목록, 색인, 상태·메모·태그, 익명화 컬렉션의 연결표, 썸네일을 이 PC에서 모두 지웁니다.\n되돌릴 수 없습니다.\n\nDICOM 파일은 지워지지 않습니다. 컬렉션 폴더도 그 안의 복사본·메모와 함께 디스크에 남습니다. 계속할까요?",
         'lib_offline':        "오프라인",
         'lib_scan_listing':   "파일 확인 중: {name}",
         'lib_scan_reading':   "색인 중: {name}  {done} / {total}",
@@ -175,6 +180,41 @@ STRINGS = {
         'lib_cl_msg_error':   "'{name}' 컬렉션 폴더에 쓸 수 없어 복사를 멈췄습니다: {error}",
         'lib_cl_msg_there':   "이미 이 컬렉션에 들어 있는 검사입니다.",
         'lib_cl_msg_trash_failed':"'{name}': 휴지통으로 보내지 못한 파일이 있습니다. 그 파일은 그대로 남아 있습니다.\n\n네트워크 드라이브나 USB처럼 휴지통이 없는 위치이거나, 파일이 사용 중일 수 있습니다. 탐색기에서 직접 지울 수 있습니다.",
+        'lib_an_copies':      "복사본",
+        'lib_an_plain':       "그대로",
+        'lib_an_make':        "환자 정보 지우기 (익명화)",
+        'lib_an_prefix':      "환자 번호",
+        'lib_an_prefix_eg':   "이름과 등록번호 대신 {code}-001, {code}-002 …",
+        'lib_an_prefix_bad':  "번호 앞에 붙일 영문자나 숫자를 입력하세요.",
+        'lib_an_dates':       "검사 날짜",
+        'lib_an_shift':       "환자마다 옮기기",
+        'lib_an_remove':      "모두 지우기",
+        'lib_an_shift_about': "환자마다 다른 일수만큼 옮깁니다. 검사 사이의 간격과 촬영 시각은 그대로입니다.",
+        'lib_an_remove_about':"날짜와 시각을 모두 지웁니다. 시기별 촬영 간격이나 PET SUV를 계산할 수 없게 됩니다.",
+        'lib_an_about':       "컬렉션에 넣은 검사는 이름, 등록번호, 병원, 의사, 날짜 등을 지운 새 파일로 복사됩니다. 원본은 바뀌지 않습니다.\n\n글자가 찍혀 있을 수 있는 영상(초음파, 캡처 화면, 선량 보고서 등)은 빼고 목록으로 알려 드립니다.\n\n어느 번호가 누구인지는 이 라이브러리에만 남고 컬렉션 폴더에는 들어가지 않습니다.",
+        'lib_an_mark':        "{name}  (익명)",
+        'lib_an_from':        "익명화 사본 만들기…",
+        'lib_an_from_name':   "{name} 익명",
+        'lib_an_table':       "연결표 저장…",
+        'lib_an_table_title': "연결표를 저장할 파일",
+        'lib_an_table_name':  "{name} 연결표",
+        'lib_an_table_head':  "번호|등록번호|이름|생년월일|검사일|사본의 검사일|검사명|Accession No.|원본 Study UID|사본 Study UID",
+        'lib_an_table_done':  "연결표를 저장했습니다. 환자 이름과 등록번호가 들어 있으니 익명화한 폴더와 함께 보내지 마세요: {path}",
+        'lib_an_table_inside':"익명화 컬렉션 폴더 안에는 연결표를 저장할 수 없습니다. 폴더를 건네면 어느 번호가 누구인지도 함께 넘어갑니다. 다른 위치를 고르세요.",
+        'lib_an_table_synced':"클라우드와 동기화되는 폴더입니다. 환자 이름과 등록번호가 외부 서버로 올라갈 수 있습니다. 그래도 저장할까요?",
+        'lib_an_table_failed':"연결표를 저장하지 못했습니다: {error}",
+        'lib_an_nokey':       "'{name}'은(는) 다른 라이브러리에서 만든 익명화 컬렉션입니다. 여기에는 연결표가 없어서, 검사를 추가하면 같은 환자가 다른 번호를 받을 수 있습니다.\n\n컬렉션을 만든 PC에서 '⋯ → 라이브러리 내보내기…'로 저장한 파일을 '⋯ → 라이브러리 가져오기…'로 가져오면 추가할 수 있습니다.",
+        'lib_an_left_title':  "넣지 않은 영상",
+        'lib_an_left':        "'{name}' 컬렉션에 새로 넣은 영상은 {new}장입니다. 아래 {n}장은 넣지 않았습니다.",
+        'lib_an_failed':      "파일 {failed}개는 읽지 못했거나, 환자 정보가 다 지워졌는지 확인되지 않아 넣지 않았습니다.",
+        'lib_an_look':        "사본을 건네기 전에 영상을 한 번 넘겨 보세요. 영상 안에 찍힌 글자는 프로그램이 읽지 못합니다.",
+        'lib_an_left_head':   "검사|시리즈|영상|이유",
+        'lib_an_r_marked':    "글자가 찍혀 있다고 표시된 영상",
+        'lib_an_r_capture':   "캡처 화면이나 보고서",
+        'lib_an_r_kind':      "글자가 찍혀 나오는 종류의 영상",
+        'lib_an_r_colour':    "컬러 영상 (글자나 색 막대가 있을 수 있음)",
+        'lib_an_r_overlay':   "픽셀 안에 그림이 겹쳐 있음",
+        'lib_an_r_no_image':  "영상이 아닌 자료 (리포트, 구조 등)",
     },
     'en': {
         'lib_quick':          "Quick views",
@@ -234,7 +274,7 @@ STRINGS = {
         'lib_msg_switched':   "Now using the library file next to the program: {path}",
         'lib_db_file':        "Library file: {path}",
         'lib_wipe':           "Erase all library data…",
-        'lib_wipe_confirm':   "This erases the folder list, the index, every status, memo and tag, and the thumbnails from this PC.\nIt cannot be undone.\n\nDICOM files are not deleted. Collection folders stay on disk too, with their copies and memos. Continue?",
+        'lib_wipe_confirm':   "This erases the folder list, the index, every status, memo and tag, the linking tables of de-identified collections, and the thumbnails from this PC.\nIt cannot be undone.\n\nDICOM files are not deleted. Collection folders stay on disk too, with their copies and memos. Continue?",
         'lib_offline':        "Offline",
         'lib_scan_listing':   "Checking files: {name}",
         'lib_scan_reading':   "Indexing: {name}  {done} / {total}",
@@ -288,6 +328,41 @@ STRINGS = {
         'lib_cl_msg_error':   "Copying stopped: the folder of '{name}' cannot be written to ({error})",
         'lib_cl_msg_there':   "Already in this collection.",
         'lib_cl_msg_trash_failed':"'{name}': some files could not be moved to the recycle bin. They are still there.\n\nThe place may have no recycle bin (network drive, USB drive), or a file is in use. You can delete them in Explorer.",
+        'lib_an_copies':      "Copies",
+        'lib_an_plain':       "As they are",
+        'lib_an_make':        "No patient information (de-identified)",
+        'lib_an_prefix':      "Patient number",
+        'lib_an_prefix_eg':   "{code}-001, {code}-002 … in place of name and ID",
+        'lib_an_prefix_bad':  "Enter letters or digits to go before the number.",
+        'lib_an_dates':       "Study dates",
+        'lib_an_shift':       "Move, per patient",
+        'lib_an_remove':      "Remove",
+        'lib_an_shift_about': "Each patient's dates move by a different number of days. The intervals between studies and the times of day stay.",
+        'lib_an_remove_about':"All dates and times go. The timing of dynamic phases and PET SUV can then no longer be worked out.",
+        'lib_an_about':       "Studies added to the collection are copied into new files without the name, ID, hospital, physicians and dates. The originals are not changed.\n\nImages that may have text burned in (ultrasound, screen captures, dose reports) are left out, and you get a list of them.\n\nWhich number is which patient stays in this library only, not in the collection's folder.",
+        'lib_an_mark':        "{name}  (de-identified)",
+        'lib_an_from':        "Make a de-identified copy…",
+        'lib_an_from_name':   "{name} de-identified",
+        'lib_an_table':       "Save linking table…",
+        'lib_an_table_title': "File for the linking table",
+        'lib_an_table_name':  "{name} linking table",
+        'lib_an_table_head':  "Number|Patient ID|Name|Birth date|Study date|Study date in the copy|Description|Accession No.|Original Study UID|Study UID in the copy",
+        'lib_an_table_done':  "Linking table saved. It holds names and patient IDs; do not send it along with the de-identified folder: {path}",
+        'lib_an_table_inside':"The linking table cannot be saved inside a de-identified collection: whoever gets the folder would also learn which number is which patient. Choose another place.",
+        'lib_an_table_synced':"This folder is synced with a cloud service. Patient names and IDs could be uploaded to an outside server. Save it anyway?",
+        'lib_an_table_failed':"The linking table could not be saved: {error}",
+        'lib_an_nokey':       "'{name}' is a de-identified collection made in another library. Its linking table is not here, so a patient could get a second number if studies were added.\n\nOn the PC it was made on, use '⋯ → Export library…', then '⋯ → Import library…' here with that file.",
+        'lib_an_left_title':  "Images left out",
+        'lib_an_left':        "{new} new image(s) went into the collection '{name}'. These {n} did not:",
+        'lib_an_failed':      "{failed} file(s) were left out because they could not be read, or because it was not certain that all patient information was gone.",
+        'lib_an_look':        "Page through the images before you pass the copies on. Text inside a picture is not something the program can read.",
+        'lib_an_left_head':   "Study|Series|Images|Reason",
+        'lib_an_r_marked':    "Marked as having text burned in",
+        'lib_an_r_capture':   "Screen capture or report",
+        'lib_an_r_kind':      "A kind of image that usually has text in it",
+        'lib_an_r_colour':    "Colour image (may have text or a colour bar)",
+        'lib_an_r_overlay':   "Has graphics hidden in the pixels",
+        'lib_an_r_no_image':  "Not an image (report, structures, …)",
     },
     'es': {
         'lib_quick':          "Vistas rápidas",
@@ -347,7 +422,7 @@ STRINGS = {
         'lib_msg_switched':   "Ahora se usa el archivo de biblioteca junto al programa: {path}",
         'lib_db_file':        "Archivo de biblioteca: {path}",
         'lib_wipe':           "Borrar todos los datos de la biblioteca…",
-        'lib_wipe_confirm':   "Se borrarán de este PC la lista de carpetas, el índice, todos los estados, notas y etiquetas, y las miniaturas.\nNo se puede deshacer.\n\nLos archivos DICOM no se eliminan. Las carpetas de colecciones también se conservan en el disco, con sus copias y notas. ¿Continuar?",
+        'lib_wipe_confirm':   "Se borrarán de este PC la lista de carpetas, el índice, todos los estados, notas y etiquetas, las tablas de correspondencia de las colecciones anonimizadas y las miniaturas.\nNo se puede deshacer.\n\nLos archivos DICOM no se eliminan. Las carpetas de colecciones también se conservan en el disco, con sus copias y notas. ¿Continuar?",
         'lib_offline':        "Sin conexión",
         'lib_scan_listing':   "Comprobando archivos: {name}",
         'lib_scan_reading':   "Indexando: {name}  {done} / {total}",
@@ -401,6 +476,41 @@ STRINGS = {
         'lib_cl_msg_error':   "La copia se detuvo: no se puede escribir en la carpeta de '{name}' ({error})",
         'lib_cl_msg_there':   "Ya está en esta colección.",
         'lib_cl_msg_trash_failed':"'{name}': algunos archivos no se pudieron mover a la papelera. Siguen en su sitio.\n\nPuede que la ubicación no tenga papelera (unidad de red, USB) o que un archivo esté en uso. Puede eliminarlos en el Explorador.",
+        'lib_an_copies':      "Copias",
+        'lib_an_plain':       "Tal cual",
+        'lib_an_make':        "Sin datos del paciente (anonimizadas)",
+        'lib_an_prefix':      "Número de paciente",
+        'lib_an_prefix_eg':   "{code}-001, {code}-002 … en lugar del nombre y el ID",
+        'lib_an_prefix_bad':  "Escriba letras o cifras para poner delante del número.",
+        'lib_an_dates':       "Fechas de estudio",
+        'lib_an_shift':       "Desplazar por paciente",
+        'lib_an_remove':      "Quitar",
+        'lib_an_shift_about': "Las fechas de cada paciente se desplazan un número de días distinto. Se conservan los intervalos entre estudios y las horas.",
+        'lib_an_remove_about':"Se quitan todas las fechas y horas. Ya no se podrán calcular los tiempos de las fases dinámicas ni el SUV de PET.",
+        'lib_an_about':       "Los estudios añadidos se copian en archivos nuevos sin nombre, ID, hospital, médicos ni fechas. Los originales no se modifican.\n\nLas imágenes que pueden llevar texto grabado (ecografía, capturas de pantalla, informes de dosis) se dejan fuera y se muestran en una lista.\n\nQué número corresponde a cada paciente queda solo en esta biblioteca, no en la carpeta de la colección.",
+        'lib_an_mark':        "{name}  (anónima)",
+        'lib_an_from':        "Crear una copia anonimizada…",
+        'lib_an_from_name':   "{name} anónima",
+        'lib_an_table':       "Guardar tabla de correspondencia…",
+        'lib_an_table_title': "Archivo para la tabla de correspondencia",
+        'lib_an_table_name':  "{name} correspondencia",
+        'lib_an_table_head':  "Número|ID del paciente|Nombre|Fecha de nacimiento|Fecha del estudio|Fecha en la copia|Descripción|Accession No.|Study UID original|Study UID de la copia",
+        'lib_an_table_done':  "Tabla guardada. Contiene nombres e ID de pacientes; no la envíe junto con la carpeta anonimizada: {path}",
+        'lib_an_table_inside':"La tabla no se puede guardar dentro de una colección anonimizada: quien reciba la carpeta sabría qué número es cada paciente. Elija otra ubicación.",
+        'lib_an_table_synced':"Esta carpeta se sincroniza con la nube. Los nombres e ID de pacientes podrían subirse a un servidor externo. ¿Guardar de todos modos?",
+        'lib_an_table_failed':"No se pudo guardar la tabla: {error}",
+        'lib_an_nokey':       "'{name}' es una colección anonimizada creada en otra biblioteca. Su tabla de correspondencia no está aquí, así que un paciente podría recibir un segundo número al añadir estudios.\n\nEn el PC donde se creó, use '⋯ → Exportar biblioteca…' y después importe aquí ese archivo con '⋯ → Importar biblioteca…'.",
+        'lib_an_left_title':  "Imágenes no incluidas",
+        'lib_an_left':        "Se añadieron {new} imágenes nuevas a la colección '{name}'. Estas {n} no se incluyeron:",
+        'lib_an_failed':      "{failed} archivo(s) no se incluyeron porque no se pudieron leer o porque no era seguro que se hubieran quitado todos los datos del paciente.",
+        'lib_an_look':        "Revise las imágenes antes de entregar las copias. El programa no puede leer el texto que está dentro de una imagen.",
+        'lib_an_left_head':   "Estudio|Serie|Imágenes|Motivo",
+        'lib_an_r_marked':    "Marcada como imagen con texto grabado",
+        'lib_an_r_capture':   "Captura de pantalla o informe",
+        'lib_an_r_kind':      "Tipo de imagen que suele llevar texto",
+        'lib_an_r_colour':    "Imagen en color (puede tener texto o barra de color)",
+        'lib_an_r_overlay':   "Tiene gráficos ocultos en los píxeles",
+        'lib_an_r_no_image':  "No es una imagen (informe, estructuras…)",
     },
     'ja': {
         'lib_quick':          "クイック表示",
@@ -460,7 +570,7 @@ STRINGS = {
         'lib_msg_switched':   "プログラムの隣のライブラリファイルを使用します: {path}",
         'lib_db_file':        "ライブラリファイル: {path}",
         'lib_wipe':           "ライブラリのデータをすべて消去…",
-        'lib_wipe_confirm':   "フォルダ一覧、インデックス、状態・メモ・タグ、サムネイルをこの PC からすべて消去します。\n元に戻せません。\n\nDICOM ファイルは削除されません。コレクションのフォルダも、中のコピーとメモと一緒にディスクに残ります。続行しますか？",
+        'lib_wipe_confirm':   "フォルダ一覧、インデックス、状態・メモ・タグ、匿名化コレクションの対応表、サムネイルをこの PC からすべて消去します。\n元に戻せません。\n\nDICOM ファイルは削除されません。コレクションのフォルダも、中のコピーとメモと一緒にディスクに残ります。続行しますか？",
         'lib_offline':        "オフライン",
         'lib_scan_listing':   "ファイルを確認中: {name}",
         'lib_scan_reading':   "インデックス作成中: {name}  {done} / {total}",
@@ -514,6 +624,41 @@ STRINGS = {
         'lib_cl_msg_error':   "「{name}」のフォルダに書き込めないため、コピーを中止しました: {error}",
         'lib_cl_msg_there':   "すでにこのコレクションに入っています。",
         'lib_cl_msg_trash_failed':"「{name}」: ごみ箱に移動できなかったファイルがあります。そのファイルはそのまま残っています。\n\nネットワークドライブや USB のようにごみ箱がない場所か、ファイルが使用中の可能性があります。エクスプローラーで直接削除できます。",
+        'lib_an_copies':      "コピー",
+        'lib_an_plain':       "そのまま",
+        'lib_an_make':        "患者情報を消す（匿名化）",
+        'lib_an_prefix':      "患者番号",
+        'lib_an_prefix_eg':   "氏名と ID の代わりに {code}-001、{code}-002 …",
+        'lib_an_prefix_bad':  "番号の前に付ける英字か数字を入力してください。",
+        'lib_an_dates':       "検査日",
+        'lib_an_shift':       "患者ごとにずらす",
+        'lib_an_remove':      "すべて消す",
+        'lib_an_shift_about': "患者ごとに異なる日数だけずらします。検査の間隔と撮影時刻はそのままです。",
+        'lib_an_remove_about':"日付と時刻をすべて消します。ダイナミック撮影の時間間隔や PET の SUV は計算できなくなります。",
+        'lib_an_about':       "コレクションに入れた検査は、氏名、ID、病院、医師、日付などを消した新しいファイルとしてコピーされます。元のファイルは変わりません。\n\n文字が写り込んでいる可能性のある画像（超音波、画面キャプチャ、線量レポートなど）は除き、一覧でお知らせします。\n\nどの番号が誰なのかはこのライブラリにだけ残り、コレクションのフォルダには入りません。",
+        'lib_an_mark':        "{name}  (匿名)",
+        'lib_an_from':        "匿名化コピーを作成…",
+        'lib_an_from_name':   "{name} 匿名",
+        'lib_an_table':       "対応表を保存…",
+        'lib_an_table_title': "対応表の保存先ファイル",
+        'lib_an_table_name':  "{name} 対応表",
+        'lib_an_table_head':  "番号|患者 ID|氏名|生年月日|検査日|コピーの検査日|検査名|Accession No.|元の Study UID|コピーの Study UID",
+        'lib_an_table_done':  "対応表を保存しました。氏名と患者 ID が含まれるため、匿名化したフォルダと一緒に送らないでください: {path}",
+        'lib_an_table_inside':"匿名化コレクションのフォルダの中には対応表を保存できません。フォルダを渡すと、どの番号が誰なのかも伝わってしまいます。別の場所を選んでください。",
+        'lib_an_table_synced':"クラウドと同期されるフォルダです。患者の氏名と ID が外部サーバーに送られる可能性があります。それでも保存しますか？",
+        'lib_an_table_failed':"対応表を保存できませんでした: {error}",
+        'lib_an_nokey':       "「{name}」は別のライブラリで作られた匿名化コレクションです。ここには対応表がないため、検査を追加すると同じ患者に別の番号が付く可能性があります。\n\n作成した PC で「⋯ → ライブラリを書き出す…」で保存したファイルを、ここで「⋯ → ライブラリを読み込む…」で読み込むと追加できます。",
+        'lib_an_left_title':  "入れなかった画像",
+        'lib_an_left':        "コレクション「{name}」に新しく入れた画像は {new} 枚です。次の {n} 枚は入れませんでした。",
+        'lib_an_failed':      "{failed} 個のファイルは、読み取れなかったか、患者情報がすべて消えたことを確認できなかったため、入れませんでした。",
+        'lib_an_look':        "コピーを渡す前に、画像をひととおり確認してください。画像の中に写り込んだ文字はプログラムでは読み取れません。",
+        'lib_an_left_head':   "検査|シリーズ|画像|理由",
+        'lib_an_r_marked':    "文字の写り込みありと記録された画像",
+        'lib_an_r_capture':   "画面キャプチャまたはレポート",
+        'lib_an_r_kind':      "文字が写り込むことの多い種類の画像",
+        'lib_an_r_colour':    "カラー画像（文字やカラーバーの可能性）",
+        'lib_an_r_overlay':   "画素の中に図形が重ねられている",
+        'lib_an_r_no_image':  "画像ではないデータ（レポート、構造など）",
     },
     'zh': {
         'lib_quick':          "快速查看",
@@ -573,7 +718,7 @@ STRINGS = {
         'lib_msg_switched':   "现在使用程序旁边的资料库文件: {path}",
         'lib_db_file':        "资料库文件: {path}",
         'lib_wipe':           "清除所有资料库数据…",
-        'lib_wipe_confirm':   "将从此电脑清除文件夹列表、索引、所有状态、备注和标签以及缩略图。\n此操作无法撤销。\n\nDICOM 文件不会被删除。合集文件夹及其中的副本和备注也会保留在磁盘上。是否继续？",
+        'lib_wipe_confirm':   "将从此电脑清除文件夹列表、索引、所有状态、备注和标签、匿名合集的对照表以及缩略图。\n此操作无法撤销。\n\nDICOM 文件不会被删除。合集文件夹及其中的副本和备注也会保留在磁盘上。是否继续？",
         'lib_offline':        "离线",
         'lib_scan_listing':   "正在检查文件: {name}",
         'lib_scan_reading':   "正在建立索引: {name}  {done} / {total}",
@@ -627,6 +772,41 @@ STRINGS = {
         'lib_cl_msg_error':   "无法写入“{name}”的文件夹，复制已停止: {error}",
         'lib_cl_msg_there':   "该检查已在此合集中。",
         'lib_cl_msg_trash_failed':"“{name}”: 有些文件无法移到回收站，仍保留在原处。\n\n该位置可能没有回收站（网络驱动器、U 盘），或文件正在使用中。可以在资源管理器中直接删除。",
+        'lib_an_copies':      "副本",
+        'lib_an_plain':       "原样",
+        'lib_an_make':        "去除患者信息（匿名化）",
+        'lib_an_prefix':      "患者编号",
+        'lib_an_prefix_eg':   "以 {code}-001、{code}-002 … 代替姓名和 ID",
+        'lib_an_prefix_bad':  "请输入编号前的字母或数字。",
+        'lib_an_dates':       "检查日期",
+        'lib_an_shift':       "按患者移动",
+        'lib_an_remove':      "全部去除",
+        'lib_an_shift_about': "每位患者移动不同的天数。检查之间的间隔和拍摄时间保持不变。",
+        'lib_an_remove_about':"去除所有日期和时间。之后无法再计算动态增强各期的时间间隔和 PET SUV。",
+        'lib_an_about':       "加入合集的检查会复制为新文件，其中的姓名、ID、医院、医生和日期等均已去除。原文件不会改变。\n\n可能带有烧录文字的图像（超声、屏幕截图、剂量报告等）不会放入，并会列出清单。\n\n哪个编号对应哪位患者只保存在此资料库中，不会写入合集文件夹。",
+        'lib_an_mark':        "{name}  (匿名)",
+        'lib_an_from':        "创建匿名副本…",
+        'lib_an_from_name':   "{name} 匿名",
+        'lib_an_table':       "保存对照表…",
+        'lib_an_table_title': "对照表的保存文件",
+        'lib_an_table_name':  "{name} 对照表",
+        'lib_an_table_head':  "编号|患者 ID|姓名|出生日期|检查日期|副本中的检查日期|检查名称|Accession No.|原 Study UID|副本 Study UID",
+        'lib_an_table_done':  "对照表已保存。其中含有患者姓名和 ID，请勿与匿名化文件夹一起发送: {path}",
+        'lib_an_table_inside':"对照表不能保存在匿名合集的文件夹内：收到文件夹的人会知道每个编号是谁。请选择其他位置。",
+        'lib_an_table_synced':"此文件夹会与云服务同步，患者姓名和 ID 可能被上传到外部服务器。仍要保存吗？",
+        'lib_an_table_failed':"无法保存对照表: {error}",
+        'lib_an_nokey':       "“{name}”是在另一个资料库中创建的匿名合集。这里没有它的对照表，添加检查时同一患者可能得到另一个编号。\n\n请在创建它的电脑上用“⋯ → 导出资料库…”保存文件，再在这里用“⋯ → 导入资料库…”导入，之后即可添加。",
+        'lib_an_left_title':  "未放入的图像",
+        'lib_an_left':        "合集“{name}”新放入 {new} 张图像。以下 {n} 张未放入：",
+        'lib_an_failed':      "有 {failed} 个文件无法读取，或无法确认患者信息已全部去除，因此未放入。",
+        'lib_an_look':        "交出副本之前，请先浏览一遍图像。程序无法读取图像中的文字。",
+        'lib_an_left_head':   "检查|序列|图像|原因",
+        'lib_an_r_marked':    "标记为带有烧录文字",
+        'lib_an_r_capture':   "屏幕截图或报告",
+        'lib_an_r_kind':      "通常带有文字的图像类型",
+        'lib_an_r_colour':    "彩色图像（可能有文字或色条）",
+        'lib_an_r_overlay':   "像素中叠加了图形",
+        'lib_an_r_no_image':  "不是图像（报告、结构等）",
     },
 }
 
@@ -901,13 +1081,15 @@ class LibraryScanner(QObject):
 
 class CollectionCopier(QObject):
     """Copies studies into collections, one job after another, on a worker
-    thread.  A job is (collection id, its folder, plans from Library.copy_plan)."""
+    thread.  A job is (collection id, plans from Library.copy_plan)."""
     progress = pyqtSignal(int, int, int)     # collection id, files done, total
-    job_done = pyqtSignal(int, dict)         # collection id, copy_studies() result
+    job_done = pyqtSignal(int, dict)         # collection id, Library.copy_into() result
 
-    def __init__(self, library, parent=None):
+    def __init__(self, library, get_executor=None, discard_executor=None, parent=None):
         super().__init__(parent)
         self._library = library
+        self._get_executor = get_executor
+        self._discard_executor = discard_executor
         self._queue = deque()
         self._lock = threading.Lock()
         self._thread = None
@@ -921,9 +1103,9 @@ class CollectionCopier(QObject):
         with self._lock:
             return self._current == root_id or any(j[0] == root_id for j in self._queue)
 
-    def enqueue(self, root_id, folder, plans):
+    def enqueue(self, root_id, plans):
         with self._lock:
-            self._queue.append((root_id, folder, plans))
+            self._queue.append((root_id, plans))
             if self._thread is None:
                 self._cancel = threading.Event()
                 self._thread = threading.Thread(target=self._run, args=(self._cancel,),
@@ -949,7 +1131,7 @@ class CollectionCopier(QObject):
                         return
                     if cancel.is_set():          # queued after a stop: a job of its own
                         cancel = self._cancel = threading.Event()
-                    rid, folder, plans = self._queue.popleft()
+                    rid, plans = self._queue.popleft()
                     self._current = rid
                 last = [0.0]
 
@@ -960,13 +1142,12 @@ class CollectionCopier(QObject):
                         self.progress.emit(rid, done, total)
 
                 try:
-                    res = hvc.copy_studies(
-                        folder, plans, lambda plan, rid=rid: self._library.register_copy(rid, plan),
-                        cancel.is_set, on_progress)
+                    res = self._library.copy_into(
+                        rid, plans, cancel.is_set, on_progress,
+                        self._get_executor, self._discard_executor)
                 except Exception as exc:
                     # Type only: the text can hold a path with a patient's name.
-                    res = {'new': 0, 'old': 0, 'failed': 0, 'cancelled': False,
-                           'error': type(exc).__name__, 'need': 0, 'free': 0}
+                    res = {**hvc.new_result(), 'error': type(exc).__name__}
                 self.job_done.emit(rid, res)
         finally:
             self._library.close()                # this thread's connection
@@ -1111,7 +1292,7 @@ class _StudyProxy(QSortFilterProxyModel):
         if key == '7d':
             return row['day'] is not None and row['day'] >= today - timedelta(days=6)
         if key == 'unread':
-            return row['status'] == STATUS_UNREAD
+            return row['status'] == STATUS_UNREAD and not row['anonymous']
         if key == 'flagged':
             return row['flagged']
         return True
@@ -1199,23 +1380,23 @@ class _SourceTree(QTreeWidget):
 
 
 class _NewCollectionDialog(QDialog):
-    """Name and place of a new collection.  create(name, home) -> '' or what
-    is wrong, in which case the dialog stays open."""
+    """Name and place of a new collection, and whether its copies are
+    de-identified.  create(name, home, None or (prefix, what happens to dates))
+    -> '' or what is wrong, in which case the dialog stays open."""
 
-    def __init__(self, tr, home, create, parent=None):
+    def __init__(self, tr, home, create, parent=None, name='', anonymous=False):
         super().__init__(parent)
         self._tr, self._create = tr, create
         self.home = home
         self.setWindowTitle(tr('lib_cl_title'))
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(640)
         grid = QGridLayout(self)
         grid.setContentsMargins(18, 16, 18, 16)
         grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(10)
-        self.name = QLineEdit()
+        self.name = QLineEdit(name)
         self.name.setPlaceholderText(tr('lib_cl_name_ph'))
         self.name.setMaxLength(80)
-        self.name.textChanged.connect(self._check)
         grid.addWidget(QLabel(tr('lib_cl_name')), 0, 0)
         grid.addWidget(self.name, 0, 1, 1, 2)
         self.where = _ElideLabel(Qt.TextElideMode.ElideMiddle)
@@ -1225,14 +1406,41 @@ class _NewCollectionDialog(QDialog):
         grid.addWidget(QLabel(tr('lib_cl_where')), 1, 0)
         grid.addWidget(self.where, 1, 1)
         grid.addWidget(change, 1, 2)
-        about = QLabel(tr('lib_cl_about'))
-        about.setObjectName('dim')
-        about.setWordWrap(True)
-        grid.addWidget(about, 2, 0, 1, 3)
+
+        plain, self.anonymous = self._choice(grid, 2, tr('lib_an_plain'), tr('lib_an_make'))
+        (self.anonymous if anonymous else plain).setChecked(True)
+        grid.addWidget(QLabel(tr('lib_an_copies')), 2, 0)
+        self.prefix = QLineEdit()
+        self.prefix.setMaxLength(12)
+        self.prefix.setFixedWidth(130)
+        self._own_prefix = False            # typed by the user, not taken from the name
+        self.example = QLabel()
+        self.example.setObjectName('dim')
+        numbers = QHBoxLayout()
+        numbers.setSpacing(10)
+        numbers.addWidget(self.prefix)
+        numbers.addWidget(self.example, 1)
+        grid.addLayout(numbers, 3, 1, 1, 2)
+        shift, self.no_dates = self._choice(grid, 4, tr('lib_an_shift'), tr('lib_an_remove'))
+        shift.setChecked(True)
+        self.about_dates = QLabel()
+        self.about_dates.setObjectName('dim')
+        self.about_dates.setWordWrap(True)
+        grid.addWidget(self.about_dates, 5, 1, 1, 2)
+        labels = [QLabel(tr('lib_an_prefix')), QLabel(tr('lib_an_dates'))]
+        grid.addWidget(labels[0], 3, 0)
+        grid.addWidget(labels[1], 4, 0)
+        self._only_anonymous = labels + [self.prefix, self.example, shift, self.no_dates,
+                                         self.about_dates]
+
+        self.about = QLabel()
+        self.about.setObjectName('dim')
+        self.about.setWordWrap(True)
+        grid.addWidget(self.about, 6, 0, 1, 3)
         self.problem = QLabel()
         self.problem.setWordWrap(True)
         self.problem.setStyleSheet("color:#e8a23c;")
-        grid.addWidget(self.problem, 3, 0, 1, 3)
+        grid.addWidget(self.problem, 7, 0, 1, 3)
         row = QHBoxLayout()
         row.setSpacing(8)
         row.addStretch(1)
@@ -1245,14 +1453,63 @@ class _NewCollectionDialog(QDialog):
         self.ok.clicked.connect(self.accept)
         row.addWidget(cancel)
         row.addWidget(self.ok)
-        grid.addLayout(row, 4, 0, 1, 3)
+        grid.addLayout(row, 8, 0, 1, 3)
         grid.setColumnStretch(1, 1)
+        self.name.textChanged.connect(self._check)
+        self.prefix.textEdited.connect(self._on_prefix)
+        self.anonymous.toggled.connect(self._check)
+        self.no_dates.toggled.connect(self._check)
+        self._check()
+
+    def _choice(self, grid, line, *texts):
+        """Buttons of which one is down."""
+        group = QButtonGroup(self)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        for text in texts:
+            b = QPushButton(text)
+            b.setCheckable(True)
+            b.setAutoDefault(False)
+            b.setProperty('chip', True)
+            group.addButton(b)
+            row.addWidget(b)
+        row.addStretch(1)
+        grid.addLayout(row, line, 1, 1, 2)
+        return group.buttons()
+
+    def _on_prefix(self, text):
+        self._own_prefix = bool(text)
         self._check()
 
     def _check(self):
+        tr = self._tr
         self.where.setText(self.home)
-        self.ok.setEnabled(bool(hvc.collection_dir_name(self.name.text())))
-        self.problem.setText(self._tr('lib_cl_synced') if hvc.synced_folder(self.home) else '')
+        anonymous = self.anonymous.isChecked()
+        for w in self._only_anonymous:
+            w.setVisible(anonymous)
+        self.about.setText(tr('lib_an_about' if anonymous else 'lib_cl_about'))
+        self.about_dates.setText(tr('lib_an_remove_about' if self.no_dates.isChecked()
+                                    else 'lib_an_shift_about'))
+        if not self._own_prefix:            # 'HCC LI-RADS cases' -> HCC
+            word = re.search(r'[A-Za-z][A-Za-z0-9]*', self.name.text())
+            self.prefix.setText(anon_prefix(word[0] if word else 'CASE')[:8])
+        code = anon_prefix(self.prefix.text())
+        self.example.setText(tr('lib_an_prefix_eg').format(code=code) if code
+                             else tr('lib_an_prefix_bad'))
+        self.ok.setEnabled(bool(hvc.collection_dir_name(self.name.text())
+                                and (code or not anonymous)))
+        self.problem.setText(tr('lib_cl_synced') if hvc.synced_folder(self.home) else '')
+        self._fit()
+
+    def _fit(self):
+        """As tall as the wrapped texts need: a dialog does not follow them."""
+        self.layout().activate()
+        self.resize(self.width(), max(self.layout().totalHeightForWidth(self.width()),
+                                      self.minimumSizeHint().height()))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._fit()                         # the fonts are only known now
 
     def _change(self):
         start = self.home
@@ -1266,11 +1523,50 @@ class _NewCollectionDialog(QDialog):
     def accept(self):
         if not self.ok.isEnabled():
             return
-        problem = self._create(self.name.text().strip(), self.home)
+        anon = ((anon_prefix(self.prefix.text()),
+                 hva.REMOVE if self.no_dates.isChecked() else hva.SHIFT)
+                if self.anonymous.isChecked() else None)
+        problem = self._create(self.name.text().strip(), self.home, anon)
         if problem:
             self.problem.setText(problem)
         else:
             super().accept()
+
+
+class _LeftOutDialog(QDialog):
+    """The images that did not go into a de-identified collection, and why."""
+
+    def __init__(self, tr, texts, rows, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setWindowTitle(tr('lib_an_left_title'))
+        self.resize(920, 460)
+        box = QVBoxLayout(self)
+        box.setContentsMargins(18, 16, 18, 16)
+        box.setSpacing(12)
+        for text in texts[:-1]:
+            box.addWidget(self._label(text))
+        self.list = QTreeWidget()
+        self.list.setHeaderLabels(tr('lib_an_left_head').split('|'))
+        self.list.setRootIsDecorated(False)
+        self.list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        for row in rows:
+            item = QTreeWidgetItem(self.list, list(row))
+            for c, text in enumerate(row):
+                item.setToolTip(c, text)
+        for c, width in enumerate((290, 180, 80)):
+            self.list.setColumnWidth(c, width)
+        box.addWidget(self.list, 1)
+        box.addWidget(self._label(texts[-1]))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
+        buttons.accepted.connect(self.accept)
+        box.addWidget(buttons)
+
+    @staticmethod
+    def _label(text):
+        label = QLabel(text)
+        label.setWordWrap(True)
+        return label
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1311,7 +1607,7 @@ class LibraryPage(QWidget):
         self.scanner.changed.connect(self.reload)
         self.scanner.root_done.connect(self._on_root_done)
         self.scanner.idle.connect(self._on_scan_idle)
-        self.copier = CollectionCopier(library, self)
+        self.copier = CollectionCopier(library, get_executor, discard_executor, self)
         self.copier.progress.connect(self._on_copy_progress)
         self.copier.job_done.connect(self._on_copied)
         self._scan_text = self._copy_text = ''
@@ -1658,7 +1954,7 @@ class LibraryPage(QWidget):
                 continue
             sub = r['subdirs'].get(rid, '')
             name = root['name']
-            if sub and root['kind'] != 'collection':
+            if sub and root['kind'] == 'folder':
                 name = f"{name} › {sub.replace('/', ' › ')}"
             path = os.path.join(root['path'], *sub.split('/')) if sub else root['path']
             if root['online']:
@@ -1669,6 +1965,9 @@ class LibraryPage(QWidget):
                 names.append(f"{name} ({tr('lib_offline')})")
                 tips.append(f"{path}  ({tr('lib_offline')})")
         r['online'] = online
+        # A de-identified copy is a study of its own to the index; it is not
+        # one more study to read.
+        r['anonymous'] = all(self._is_anonymous(rid) for rid, _n in r['locations'])
         r['loc_text'] = ', '.join(names)
         r['loc_tip'] = '\n'.join(tips)
         r['sexage'] = ' / '.join(x for x in (r['sex'], r['age']) if x)
@@ -1740,11 +2039,12 @@ class LibraryPage(QWidget):
         for root in self._roots.values():
             view = ('root', root['id'])
             copies = root['id'] in self.tree.collections
+            name = self._marked_name(root)
             it = self._source_entry(collections if copies else folders,
-                                    root['name'], root['n_studies'], view)
+                                    name, root['n_studies'], view)
             it.setToolTip(0, root['path'])
             if not root['online']:
-                it.setText(0, f"{root['name']}  ({tr('lib_offline')})")
+                it.setText(0, f"{name}  ({tr('lib_offline')})")
                 f = it.font(0)
                 f.setItalic(True)
                 it.setFont(0, f)
@@ -1759,6 +2059,13 @@ class LibraryPage(QWidget):
         # click): leave a long folder tree where the user had scrolled it.
         self.tree.doItemsLayout()
         bar.setValue(scroll)
+
+    def _marked_name(self, root):
+        """A folder's name in lists: a collection of de-identified copies is
+        told apart from one that takes the studies as they are."""
+        if hvc.set_of(root['ctype']):
+            return self._tr('lib_an_mark').format(name=root['name'])
+        return root['name']
 
     def _source_entry(self, parent, text, count, view):
         it = QTreeWidgetItem(parent, [text, f"{count:,}"])
@@ -1844,7 +2151,11 @@ class LibraryPage(QWidget):
 
     def _is_collection(self, rid):
         root = self._roots.get(rid)
-        return root is not None and root['kind'] == 'collection'
+        return root is not None and root['kind'] != 'folder'
+
+    def _is_anonymous(self, rid):
+        """A collection that only takes de-identified copies."""
+        return self._is_collection(rid) and bool(hvc.set_of(self._roots[rid]['ctype']))
 
     def _viewed_collection(self):
         """Id of the collection the list is showing, or None."""
@@ -2307,8 +2618,8 @@ class LibraryPage(QWidget):
         sub = menu.addMenu(tr('lib_cl_add_to'))
         targets = {}
         for root in self._roots.values():
-            if root['kind'] == 'collection':
-                a = sub.addAction(root['name'].replace('&', '&&'))
+            if root['kind'] != 'folder':
+                a = sub.addAction(self._marked_name(root).replace('&', '&&'))
                 a.setEnabled(root['online'] and root['id'] != shown)
                 targets[a] = root['id']
         if targets:
@@ -2336,11 +2647,13 @@ class LibraryPage(QWidget):
             return last
         return _default_collection_home()
 
-    def new_collection(self, name, home):
-        """Make an empty collection -> (its id or None, what went wrong)."""
+    def new_collection(self, name, home, anon=None):
+        """Make an empty collection -> (its id or None, what went wrong).
+        anon: (prefix, what happens to dates) for one of de-identified copies."""
         tr = self._tr
         try:
-            rid = self._library.create_collection(name, home)
+            rid = (self._library.create_collection(name, home) if anon is None
+                   else self._library.create_anonymous(name, home, *anon))
         except FileExistsError:
             return None, tr('lib_cl_exists')
         except ValueError:
@@ -2353,15 +2666,15 @@ class LibraryPage(QWidget):
         self.message.emit(tr('lib_cl_msg_made').format(name=name))
         return rid, ''
 
-    def new_collection_dialog(self, uids=()):
+    def new_collection_dialog(self, uids=(), name='', anonymous=False):
         """Ask for a name; studies given go into the new collection."""
         made = []
 
-        def create(name, home):
-            rid, problem = self.new_collection(name, home)
+        def create(name, home, anon):
+            rid, problem = self.new_collection(name, home, anon)
             made.append(rid)
             return problem
-        dlg = _NewCollectionDialog(self._tr, self._collection_home(), create, self)
+        dlg = _NewCollectionDialog(self._tr, self._collection_home(), create, self, name, anonymous)
         if dlg.exec() == QDialog.DialogCode.Accepted and uids:
             self.add_to_collection(list(uids), made[-1])
 
@@ -2388,7 +2701,11 @@ class LibraryPage(QWidget):
                 there = there or not others       # it is only in this collection
                 offline += [self._root_name(r) for r, _n in others]
                 continue
-            plan = self._library.copy_plan(rid, uid, source)
+            try:
+                plan = self._library.copy_plan(rid, uid, source)
+            except NoLinkingKey:
+                self._warn(tr('lib_an_nokey').format(name=self._root_name(rid)))
+                return
             if plan is not None:
                 plans.append(plan)
         if offline:
@@ -2396,7 +2713,7 @@ class LibraryPage(QWidget):
         elif there and not plans:
             self.message.emit(tr('lib_cl_msg_there'))
         if plans:
-            self.copier.enqueue(rid, self._roots[rid]['path'], plans)
+            self.copier.enqueue(rid, plans)
 
     def _on_copy_progress(self, rid, done, total):
         self._copy_text = self._tr('lib_cl_copying').format(
@@ -2407,39 +2724,105 @@ class LibraryPage(QWidget):
         tr, name = self._tr, self._root_name(rid)
         self._copy_text = ''
         self._show_work()
-        self._log("[LIBRARY] copy to collection #{}: {} new, {} there, {} failed{}{}".format(
+        self._log("[LIBRARY] copy to collection #{}: {} new, {} there, {} failed{}{}{}".format(
             rid, res['new'], res['old'], res['failed'],
+            f", {sum(n for *_x, n in res['skipped'])} left out" if res.get('skipped') else "",
             "  [stopped]" if res['cancelled'] else "",
             f"  [error: {res['error']}]" if res['error'] else ""))
         if rid not in self._roots:
             return
+        new, warn = f"{res['new']:,}", self._warn
+        failed = 'lib_an_failed' if self._is_anonymous(rid) else 'lib_cl_msg_failed'
         if res['error'] == 'space':
-            self._warn(tr('lib_cl_msg_space').format(
-                name=name, need=_fmt_bytes(res['need']), free=_fmt_bytes(res['free'])))
+            text = tr('lib_cl_msg_space').format(
+                name=name, need=_fmt_bytes(res['need']), free=_fmt_bytes(res['free']))
         elif res['error']:
-            self._warn(tr('lib_cl_msg_error').format(name=name, error=res['error']))
+            text = tr('lib_cl_msg_error').format(name=name, error=res['error'])
         elif res['cancelled']:
-            self.message.emit(tr('lib_cl_msg_stopped').format(name=name, new=f"{res['new']:,}"))
+            text, warn = tr('lib_cl_msg_stopped').format(name=name, new=new), self.message.emit
         elif res['failed']:
-            self._warn(tr('lib_cl_msg_failed').format(
-                name=name, failed=f"{res['failed']:,}", new=f"{res['new']:,}"))
+            text = tr(failed).format(name=name, failed=f"{res['failed']:,}", new=new)
         else:
-            self.message.emit(tr('lib_cl_msg_copied').format(
-                name=name, new=f"{res['new']:,}", old=f"{res['old']:,}"))
+            text = tr('lib_cl_msg_copied').format(name=name, new=new, old=f"{res['old']:,}")
+            warn = self.message.emit
+        if res.get('skipped'):
+            lines = [tr('lib_an_left').format(
+                name=name, new=new, n=f"{sum(n for *_x, n in res['skipped']):,}")]
+            if warn == self._warn:
+                lines.insert(0, text)
+            self._show_left_out(lines + [tr('lib_an_look')], res['skipped'])
+        else:
+            warn(text)
         self._after_copy.add(rid)
         self.rescan([rid])
+
+    def _show_left_out(self, texts, skipped):
+        rows = []
+        for plan, series, why, n in skipped:
+            who, pid, day = plan['who']
+            number, desc = plan['labels'][series]
+            rows.append((
+                '  '.join(x for x in (who, f"({pid})" if pid else '', _fmt_day(day or '')) if x),
+                '  '.join(x for x in ('' if number is None else str(number), desc) if x),
+                f"{n:,}", self._tr(f'lib_an_r_{why}')))
+        _LeftOutDialog(self._tr, texts, rows, self).open()
+
+    # ── the linking table ─────────────────────────────────────
+    def linking_table_dialog(self, rid):
+        tr, name = self._tr, self._roots[rid]['name']
+        file = hvc.safe_name(tr('lib_an_table_name').format(name=name), 60) + '.csv'
+        path, _filter = QFileDialog.getSaveFileName(
+            self, tr('lib_an_table_title'),
+            os.path.join(os.path.dirname(_default_collection_home()), file), "CSV (*.csv)")
+        if not path:
+            return
+        if hvc.synced_folder(path) and QMessageBox.question(
+                self, tr('lib_an_table'), tr('lib_an_table_synced'),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Yes:
+            return
+        self.save_linking_table(rid, path)
+
+    def save_linking_table(self, rid, path):
+        """Write which number is which patient to a CSV file -> whether it was."""
+        tr = self._tr
+        if any(self._is_anonymous(r) and _is_inside(os.path.abspath(path), root['path'])
+               for r, root in self._roots.items()):
+            self._warn(tr('lib_an_table_inside'))
+            return False
+        try:
+            rows = self._library.linking_table(rid)
+            with open(path, 'w', encoding='utf-8-sig', newline='') as f:     # Excel needs the mark
+                out = csv.writer(f)
+                out.writerow(tr('lib_an_table_head').split('|'))
+                for code, pid, who, birth, day, moved, *rest in rows:
+                    out.writerow([code, pid, who, _fmt_day(birth), _fmt_day(day),
+                                  _fmt_day(moved)] + rest)
+        except NoLinkingKey:
+            self._warn(tr('lib_an_nokey').format(name=self._root_name(rid)))
+            return False
+        except OSError as exc:
+            self._warn(tr('lib_an_table_failed').format(
+                error=exc.strerror or type(exc).__name__))
+            return False
+        self.message.emit(tr('lib_an_table_done').format(path=path))
+        return True
 
     def _only_here(self, rid, uids):
         """How many of the studies are in no other registered place.  Looked up
         on disk: the originals may have been deleted since the last scan."""
+        # a de-identified copy has another UID than its original
+        originals = self._library.originals(rid) if self._is_anonymous(rid) else {}
         def there(uid, r):
             files = self._library.study_files(uid, r)
             return not self._library.check_root(r) or any(os.path.exists(p) for p in files[:1])
         n = 0
         for uid in uids:
-            i = self.model.row_of(uid)
-            n += i >= 0 and not any(there(uid, r) for r, _n in self.model.rows[i]['locations']
-                                    if r != rid)
+            if self.model.row_of(uid) < 0:
+                continue
+            i = self.model.row_of(originals.get(uid, uid))
+            n += i < 0 or not any(there(originals.get(uid, uid), r)
+                                  for r, _n in self.model.rows[i]['locations'] if r != rid)
         return n
 
     def take_out_dialog(self, rid, uids):
@@ -2626,14 +3009,22 @@ class LibraryPage(QWidget):
         if root is None:
             return
         tr = self._tr
-        copies = root['kind'] == 'collection'
+        copies = root['kind'] != 'folder'
         menu = QMenu(self)
         a_scan = menu.addAction(tr('lib_rescan'))
         a_reveal = menu.addAction(tr('lib_reveal'))
         a_reveal.setEnabled(root['online'])
-        a_rename = a_remove = None
+        a_rename = a_remove = a_anon = a_table = None
         if view[0] == 'root':                  # a subfolder is not registered itself
             menu.addSeparator()
+            if self._is_anonymous(root['id']):
+                a_table = menu.addAction(tr('lib_an_table'))
+                a_table.setEnabled(bool(root['n_studies']))
+                menu.addSeparator()
+            elif copies:
+                a_anon = menu.addAction(tr('lib_an_from'))
+                a_anon.setEnabled(bool(root['online'] and root['n_studies']))
+                menu.addSeparator()
             a_rename = menu.addAction(tr('lib_rename'))
             a_remove = menu.addAction(tr('lib_cl_delete' if copies else 'lib_remove'))
             a_remove.setEnabled(not self.copier.busy_with(root['id']))
@@ -2654,6 +3045,13 @@ class LibraryPage(QWidget):
                 self._library.rename_root(root['id'], name)
                 self.reload()
                 self._sync_later([root['id']])
+        elif chosen is a_table:
+            self.linking_table_dialog(root['id'])
+        elif chosen is a_anon:
+            self.new_collection_dialog(
+                [r['study_uid'] for r in self.model.rows
+                 if any(x == root['id'] for x, _n in r['locations'])],
+                tr('lib_an_from_name').format(name=root['name']), True)
         elif chosen is a_remove and copies:
             self.delete_collection_dialog(root['id'])
         elif chosen is a_remove:

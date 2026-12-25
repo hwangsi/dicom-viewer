@@ -8,13 +8,18 @@ How it is put together
     they are and never modified, moved or deleted.
   * A *collection* is a root too (kind 'collection'), but one this program
     made: it holds copies of studies (hv_collection).  It may lie inside a
-    registered folder; scanning that folder leaves it out.
+    registered folder; scanning that folder leaves it out.  One that only takes
+    de-identified copies has the kind 'anonymized': v4.4.0, which knows nothing
+    of them, treats that as a folder and does not copy originals into it.
   * `file` has one row per file path (not per SOP instance), so the same study
     may sit in several roots.  Files that turned out not to be DICOM are kept
     too (series_uid NULL) so a rescan does not read them again.
   * `study`, `series`, `file` and `study_root` are a cache: a rescan rebuilds
     them.  What the user entered (status, star, memo, tags) is in `study_user`,
     keyed by StudyInstanceUID, and survives a rebuild.
+  * `anon_set` and `anon_study` say which patient is which number in the
+    collections of de-identified copies (hv_anonymize).  They are nowhere else:
+    not in the collection's folder, and no rescan can bring them back.
   * A rescan only reads files whose size or modification time changed.
 
 One connection per thread.  The scanner thread does the bulk writes in short
@@ -25,6 +30,8 @@ import errno
 import hashlib
 import json
 import os
+import re
+import secrets
 import shutil
 import sqlite3
 import tempfile
@@ -34,6 +41,7 @@ from collections import deque
 from datetime import datetime
 
 from hv_dicom import pydicom, _is_image_header, _NON_DICOM_EXTS, _NON_DICOM_NAMES, _tag
+import hv_anonymize as hva
 import hv_collection as hvc
 
 SCHEMA_VERSION = 2      # 2: study_root.subdir
@@ -53,6 +61,7 @@ STATUS_DONE   = 2
 
 _BATCH          = 32     # files per worker task: short, so a study the user opens is not kept waiting
 _POOL_MIN_FILES = 64     # fewer changed files than this are read in the scanning thread
+_ANON_BATCH     = 8      # files per worker task when making de-identified copies
 _FLUSH_EVERY    = 400    # rows per write transaction (keeps the write lock short)
 _NOTIFY_EVERY   = 2000   # files between "the list changed" notifications during a long scan
 
@@ -103,6 +112,20 @@ CREATE TABLE IF NOT EXISTS study_root(
     n_files   INTEGER NOT NULL,
     subdir    TEXT    NOT NULL DEFAULT '',
     PRIMARY KEY(study_uid, root_id));
+CREATE TABLE IF NOT EXISTS anon_set(
+    set_id TEXT PRIMARY KEY,
+    prefix TEXT NOT NULL,
+    dates  TEXT NOT NULL,
+    secret TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS anon_study(
+    set_id       TEXT NOT NULL,
+    study_uid    TEXT NOT NULL,
+    new_uid      TEXT NOT NULL,
+    code         TEXT NOT NULL,
+    days         INTEGER,
+    patient_id   TEXT, patient_name TEXT, birth_date TEXT,
+    study_date   TEXT, description  TEXT, accession  TEXT,
+    PRIMARY KEY(set_id, study_uid));
 """
 
 _UPSERT_STUDY = """
@@ -277,14 +300,15 @@ def _abs(root, rel):
     return os.path.join(root, *rel.split('/'))
 
 
-def _read_in_batches(paths, get_executor, discard_executor, is_cancelled, on_error=None):
-    """Yield (offset, records) for consecutive slices of paths, in order.
+def _read_in_batches(paths, get_executor, discard_executor, is_cancelled, on_error=None,
+                     work=read_index_records, size=_BATCH):
+    """Yield (offset, work(slice)) for consecutive slices of paths, in order.
 
     With an executor only a few batches are in flight at a time, so whatever
     else the viewer submits (opening a study) gets a worker within one batch.
     If the executor fails or is shut down, on_error(exception) is called and
     the rest is read in this thread."""
-    chunks = [(i, paths[i:i + _BATCH]) for i in range(0, len(paths), _BATCH)]
+    chunks = [(i, paths[i:i + size]) for i in range(0, len(paths), size)]
     resume = 0
     if get_executor is not None and len(paths) >= _POOL_MIN_FILES:
         pending = deque()      # (chunk index, future), oldest first
@@ -299,7 +323,7 @@ def _read_in_batches(paths, get_executor, discard_executor, is_cancelled, on_err
                 ex = get_executor()
                 window = max(2, getattr(ex, '_max_workers', 4))
                 while nxt < len(chunks) and len(pending) < window:
-                    pending.append((nxt, ex.submit(read_index_records, chunks[nxt][1])))
+                    pending.append((nxt, ex.submit(work, chunks[nxt][1])))
                     nxt += 1
                 k, fut = pending[0]
                 recs = fut.result()
@@ -318,7 +342,7 @@ def _read_in_batches(paths, get_executor, discard_executor, is_cancelled, on_err
     for off, part in chunks[resume:]:
         if is_cancelled():
             return
-        yield off, read_index_records(part)
+        yield off, work(part)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -519,8 +543,8 @@ def _overlaps(path, kind, others):
     collection may lie inside a registered folder."""
     p = os.path.normcase(path)
     return any(p == os.path.normcase(o)
-               or _is_inside(path, o) and not (kind == 'collection' and okind != 'collection')
-               or _is_inside(o, path) and okind != 'collection'
+               or _is_inside(path, o) and not (kind != 'folder' and okind == 'folder')
+               or _is_inside(o, path) and okind == 'folder'
                for o, okind in others)
 
 
@@ -531,6 +555,43 @@ _SAMPLES_SQL = ("SELECT relpath, size FROM file WHERE root_id=? AND series_uid I
 # ─────────────────────────────────────────────────────────────
 #  Library
 # ─────────────────────────────────────────────────────────────
+def _kind_of(ctype):
+    return 'anonymized' if hvc.set_of(ctype) else 'collection'
+
+
+class NoLinkingKey(Exception):
+    """A collection of de-identified copies made in another library: without
+    its linking table a patient would get a second number here."""
+
+
+def anon_prefix(text):
+    """What comes before the number of a de-identified patient: 'HCC' -> HCC-001."""
+    return re.sub(r'[^A-Z0-9_-]', '', str(text).upper()).strip('-_')[:12]
+
+
+_NOBODY = frozenset(('', 'anonymous', 'anonymized', 'anonymised', 'anon', 'unknown', 'none',
+                     'noname', 'no name', 'patient', 'test'))
+
+
+def _same_patient(a, b):
+    """Whether two (patient ID, name, birth date) are one patient.
+
+    When in doubt they are not: a number given to two people would be worse
+    than two numbers for one.  The same ID with another name and birth date is
+    a patient of another hospital."""
+    (id_a, name_a, born_a), (id_b, name_b, born_b) = (
+        [str(x or '').strip().casefold() for x in p] for p in (a, b))
+    id_a, id_b = ('' if x in _NOBODY or not x.strip('0') else x for x in (id_a, id_b))
+    name_a, name_b = ('' if x in _NOBODY else x for x in (name_a, name_b))
+    if id_a != id_b:
+        return False
+    same_name = bool(name_a) and name_a == name_b
+    same_birth = bool(born_a) and born_a == born_b
+    if not id_a:
+        return same_name and same_birth
+    return same_name or same_birth or not (name_a and name_b or born_a and born_b)
+
+
 class Library:
     def __init__(self, db_path, set_aside=True):
         """set_aside=False: a file that is not a usable index raises instead
@@ -687,9 +748,9 @@ class Library:
                 "SELECT id, kind, path, name FROM root").fetchall():
             if os.path.normcase(rpath) == os.path.normcase(path):
                 return rid, 'exists', rname
-            if _is_inside(path, rpath) and not (kind == 'collection' and rkind != 'collection'):
+            if _is_inside(path, rpath) and not (kind != 'folder' and rkind == 'folder'):
                 return rid, 'inside', rname
-            if _is_inside(rpath, path) and rkind != 'collection':
+            if _is_inside(rpath, path) and rkind == 'folder':
                 inner.append((rid, rpath))
         if not name:
             name = os.path.basename(path) or path
@@ -762,7 +823,7 @@ class Library:
         if row is None:
             res['missing'] = True
             return res
-        root_path, is_collection = row[0], row[1] == 'collection'
+        root_path, is_collection = row[0], row[1] != 'folder'
         online = os.path.isdir(root_path)
         self._online[root_id] = online
         if not online:
@@ -775,7 +836,7 @@ class Library:
             progress(0, 0, False)
         found = _walk_candidates(root_path, is_cancelled, {
             os.path.normcase(p) for (p,) in conn.execute(
-                "SELECT path FROM root WHERE kind='collection'") if _is_inside(p, root_path)})
+                "SELECT path FROM root WHERE kind<>'folder'") if _is_inside(p, root_path)})
         if is_cancelled():
             res['cancelled'] = True
             return res
@@ -1057,17 +1118,39 @@ class Library:
         if not folder_name:
             raise ValueError("name")
         folder = os.path.join(_norm_path(home), folder_name)
-        for (path,) in self._conn().execute("SELECT path FROM root WHERE kind='collection'"):
+        for (path,) in self._conn().execute("SELECT path FROM root WHERE kind<>'folder'"):
             if _is_inside(folder, path):
                 raise ValueError("inside a collection")
         if os.path.lexists(folder) and not (os.path.isdir(folder) and not os.listdir(folder)):
             raise FileExistsError(errno.EEXIST, "folder exists")
         os.makedirs(folder, exist_ok=True)
         digest = hvc.save_manifest(folder, hvc.new_manifest(name, ctype))
-        rid, _outcome, _detail = self.add_root(folder, kind='collection', name=name, ctype=ctype)
+        rid, _outcome, _detail = self.add_root(folder, kind=_kind_of(ctype), name=name, ctype=ctype)
         self._online[rid] = True
         self.set_setting(f"manifest:{rid}", digest)
         return rid
+
+    def create_anonymous(self, name, home, prefix, dates=hva.SHIFT):
+        """Make a collection that only takes de-identified copies -> its root id.
+        Patients become <prefix>-001, -002, ...  Raises as create_collection.
+
+        Which patient is which number stays in this library (anon_study), as
+        does the secret the new UIDs are made with.  collection.json only names
+        the set."""
+        prefix = anon_prefix(prefix)
+        if not prefix or dates not in (hva.SHIFT, hva.REMOVE):
+            raise ValueError("prefix")
+        set_id = secrets.token_hex(8)
+        conn = self._conn()
+        with conn:
+            conn.execute("INSERT INTO anon_set(set_id, prefix, dates, secret) VALUES(?, ?, ?, ?)",
+                         (set_id, prefix, dates, secrets.token_hex(32)))
+        try:
+            return self.create_collection(name, home, f"anonymized:{set_id}")
+        except BaseException:
+            with conn:
+                conn.execute("DELETE FROM anon_set WHERE set_id=?", (set_id,))
+            raise
 
     def adopt_collection(self, folder):
         """List a collection that exists on disk (made on another PC, or taken
@@ -1077,12 +1160,12 @@ class Library:
             raise ValueError("not a collection")
         name = str(man.get('name') or '').strip() or os.path.basename(_norm_path(folder))
         ctype = str(man.get('type') or 'general')
-        rid, outcome, detail = self.add_root(folder, kind='collection', name=name, ctype=ctype)
+        rid, outcome, detail = self.add_root(folder, kind=_kind_of(ctype), name=name, ctype=ctype)
         if outcome == 'exists':
             conn = self._conn()
             with conn:            # it had been registered as an ordinary folder
-                if conn.execute("UPDATE root SET kind='collection', name=?, ctype=? "
-                                "WHERE id=? AND kind<>'collection'", (name, ctype, rid)).rowcount:
+                if conn.execute("UPDATE root SET kind=?, name=?, ctype=? WHERE id=? AND kind='folder'",
+                                (_kind_of(ctype), name, ctype, rid)).rowcount:
                     outcome, detail = 'added', 0
         return rid, outcome, detail
 
@@ -1091,10 +1174,10 @@ class Library:
         collection there comes or goes."""
         path = _norm_path(path)
         return [rid for rid, p in self._conn().execute(
-            "SELECT id, path FROM root WHERE kind<>'collection'") if _is_inside(path, p)]
+            "SELECT id, path FROM root WHERE kind='folder'") if _is_inside(path, p)]
 
     def _collection_path(self, root_id):
-        row = self._conn().execute("SELECT path FROM root WHERE id=? AND kind='collection'",
+        row = self._conn().execute("SELECT path FROM root WHERE id=? AND kind<>'folder'",
                                    (root_id,)).fetchone()
         if row is None:
             raise ValueError("not a collection")
@@ -1102,14 +1185,19 @@ class Library:
 
     def copy_plan(self, root_id, study_uid, source_id):
         """What copying a study from the folder `source_id` into a collection
-        takes (for hv_collection.copy_studies), or None if it has no files there."""
+        takes, or None if it has no files there: for hv_collection.copy_studies,
+        or for hv_anonymize.anonymize_studies when the collection only takes
+        de-identified copies (the plan then has a 'secret').
+
+        Raises NoLinkingKey when it does but was made in another library."""
         target, source = self._collection_path(root_id), self.root_path(source_id)
         conn = self._conn()
         info = conn.execute("SELECT patient_name, patient_id, study_date FROM study "
                             "WHERE study_uid=?", (study_uid,)).fetchone()
         if source is None or info is None:
             return None
-        files, series, seen = [], {}, set()
+        key = self._anon_key(root_id)
+        files, series, labels, seen = [], {}, {}, set()
         for rel, size, sop, suid, number, desc in conn.execute(
                 "SELECT f.relpath, f.size, f.sop_uid, se.series_uid, se.number, se.description "
                 "FROM file f JOIN series se ON se.series_uid = f.series_uid "
@@ -1120,25 +1208,144 @@ class Library:
             if sop and sop in seen:
                 continue
             seen.add(sop)
-            sdir = hvc.series_dir_name(number, desc, suid)
-            if _synthetic(suid) or _synthetic(study_uid):
-                series[sdir] = suid
-            files.append({'path': _abs(source, rel), 'size': size, 'sop': sop, 'dir': sdir})
+            file = {'path': _abs(source, rel), 'size': size, 'sop': sop}
+            if key is None:
+                file['dir'] = hvc.series_dir_name(number, desc, suid)
+                if _synthetic(suid) or _synthetic(study_uid):
+                    series[file['dir']] = suid
+            else:
+                labels[suid] = (number, desc or '')
+                file.update(series=suid, source_sop=sop,
+                            sop=hva.new_uid(key['secret'], sop) if sop else None)
+            files.append(file)
         if not files:
             return None
+        uid = study_uid if key is None else hva.new_uid(key['secret'], study_uid)
         have = conn.execute(
             "SELECT f.sop_uid, f.relpath FROM file f JOIN series se ON se.series_uid = f.series_uid "
             "WHERE se.study_uid=? AND f.root_id=? AND f.sop_uid IS NOT NULL",
-            (study_uid, root_id)).fetchall()
+            (uid, root_id)).fetchall()
         folder = ''
         try:
             man, _digest = hvc.load_manifest(target)
-            folder = hvc.entry_dir((man or {'studies': {}})['studies'].get(study_uid) or {})
+            folder = hvc.entry_dir((man or {'studies': {}})['studies'].get(uid) or {})
         except (OSError, ValueError):
             pass
-        return {'study_uid': study_uid, 'files': files, 'series': series,
-                'dir': folder or hvc.study_dir_name(*info, study_uid),
+        plan = {'study_uid': uid, 'files': files, 'series': series,
                 'have': [(sop, _abs(target, rel)) for sop, rel in have]}
+        if key is None:
+            plan['dir'] = folder or hvc.study_dir_name(*info, study_uid)
+        else:              # a new study's folder is named after its number: start_anonymous
+            plan.update(dir=folder, source_uid=study_uid, secret=key['secret'],
+                        labels=labels, who=info)
+        return plan
+
+    def copy_into(self, root_id, plans, is_cancelled=lambda: False, progress=None,
+                  get_executor=None, discard_executor=None):
+        """Copy studies into a collection as copy_plan laid it out -> the result
+        of hv_collection.copy_studies or hv_anonymize.anonymize_studies."""
+        folder = self._collection_path(root_id)
+        if self._anon_key(root_id) is None:
+            return hvc.copy_studies(folder, plans, lambda p: self.register_copy(root_id, p),
+                                    is_cancelled, progress)
+
+        def run(work, items):
+            for _offset, done in _read_in_batches(items, get_executor, discard_executor,
+                                                  is_cancelled, work=work, size=_ANON_BATCH):
+                yield done
+        return hva.anonymize_studies(
+            folder, plans, lambda p: self.start_anonymous(root_id, p),
+            lambda p: self.undo_anonymous(root_id, p), run, is_cancelled, progress)
+
+    # ── de-identified copies ──────────────────────────────────
+    def _anon_key(self, root_id):
+        """{'set_id', 'prefix', 'dates', 'secret'} of a collection of
+        de-identified copies, None for any other."""
+        row = self._conn().execute("SELECT ctype FROM root WHERE id=?", (root_id,)).fetchone()
+        set_id = hvc.set_of(row[0]) if row else ''
+        if not set_id:
+            return None
+        row = self._conn().execute("SELECT prefix, dates, secret FROM anon_set WHERE set_id=?",
+                                   (set_id,)).fetchone()
+        if row is None:
+            raise NoLinkingKey(set_id)
+        return {'set_id': set_id, 'prefix': row[0], 'dates': row[1],
+                'secret': bytes.fromhex(row[2])}
+
+    def start_anonymous(self, root_id, plan):
+        """Before a study's first de-identified file: give its patient a number,
+        the one they already have in this set if there is one, and make the
+        study's folder.  Fills in plan['code'], ['days'] and ['dir']."""
+        key = self._anon_key(root_id)
+        uid = plan['source_uid']
+        conn = self._conn()
+        pname, pid, birth, sdate, desc, acc = (x or '' for x in conn.execute(
+            "SELECT patient_name, patient_id, birth_date, study_date, description, accession "
+            "FROM study WHERE study_uid=?", (uid,)).fetchone())
+        with conn:
+            rows = conn.execute("SELECT study_uid, code, days, patient_id, patient_name, birth_date "
+                                "FROM anon_study WHERE set_id=?", (key['set_id'],)).fetchall()
+            mine = next((r for r in rows if r[0] == uid), None)
+            known = mine or next((r for r in rows if _same_patient((pid, pname, birth), r[3:])), None)
+            if known:
+                code, days = known[1:3]
+            else:
+                # Numbers in the folder count too: another PC may have added some.
+                used = [r[1] for r in rows] + [c for (c,) in conn.execute(
+                    "SELECT DISTINCT st.patient_id FROM study st JOIN study_root sr "
+                    "ON sr.study_uid = st.study_uid WHERE sr.root_id=?", (root_id,))]
+                numbers = [int(m[1]) for m in (re.fullmatch(
+                    re.escape(key['prefix']) + r'-(\d{1,9})', c or '') for c in used) if m]
+                code = f"{key['prefix']}-{max(numbers, default=0) + 1:03d}"
+                # One to ten years back: no copy is dated in the future.
+                days = (None if key['dates'] == hva.REMOVE else -(366 + secrets.randbelow(3287)))
+            if mine is None:
+                conn.execute(
+                    "INSERT INTO anon_study(set_id, study_uid, new_uid, code, days, patient_id, "
+                    "patient_name, birth_date, study_date, description, accession) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (key['set_id'], uid, plan['study_uid'], code, days, pid, pname, birth,
+                     sdate, desc, acc))
+        plan.update(code=code, days=days, fresh=mine is None)
+        if not plan['dir']:
+            plan['dir'] = hvc.study_dir_name(
+                code, '', hva.shift_date(sdate, days) if days is not None else '',
+                plan['study_uid'])
+        os.makedirs(os.path.join(self._collection_path(root_id), plan['dir']), exist_ok=True)
+        self.register_copy(root_id, plan)
+
+    def undo_anonymous(self, root_id, plan):
+        """None of a study's files could be copied: take start_anonymous back,
+        so that the number goes to the next patient."""
+        if os.path.isdir(os.path.join(self._collection_path(root_id), plan['dir'])):
+            return                                  # files from an earlier time
+        self._drop_entry(root_id, plan['study_uid'])
+        if plan['fresh']:
+            conn = self._conn()
+            with conn:
+                conn.execute("DELETE FROM anon_study WHERE new_uid=?", (plan['study_uid'],))
+
+    def originals(self, root_id):
+        """{study UID of a de-identified copy: the original's} for a collection."""
+        row = self._conn().execute("SELECT ctype FROM root WHERE id=?", (root_id,)).fetchone()
+        return dict(self._conn().execute("SELECT new_uid, study_uid FROM anon_study WHERE set_id=?",
+                                         (hvc.set_of(row[0]) if row else '',)))
+
+    def linking_table(self, root_id):
+        """Who is who in a collection of de-identified copies: for each study in
+        it (number, patient ID, name, birth date, study date, date in the copy,
+        description, accession number, study UID, UID in the copy)."""
+        key = self._anon_key(root_id)
+        if key is None:
+            return []
+        return [(code, pid, name, birth, day, hva.shift_date(day, days) if days is not None else '',
+                 desc, acc, uid, new) for code, pid, name, birth, day, days, desc, acc, uid, new
+                in self._conn().execute(
+                    "SELECT a.code, a.patient_id, a.patient_name, a.birth_date, a.study_date, "
+                    "a.days, a.description, a.accession, a.study_uid, a.new_uid FROM anon_study a "
+                    "JOIN study_root sr ON sr.study_uid = a.new_uid AND sr.root_id=? "
+                    "WHERE a.set_id=? ORDER BY LENGTH(a.code), a.code, a.study_date",
+                    (root_id, key['set_id']))]
 
     def register_copy(self, root_id, plan):
         """Enter a study in collection.json before its files arrive."""
@@ -1284,6 +1491,11 @@ class Library:
             except OSError:
                 break
             sub = sub.rpartition('/')[0]
+        self._drop_entry(root_id, study_uid)
+
+    def _drop_entry(self, root_id, study_uid):
+        """Take a study out of collection.json."""
+        folder = self._collection_path(root_id)
         try:
             with self._manifest_lock:
                 man, digest = hvc.load_manifest(folder)
@@ -1386,6 +1598,7 @@ class Library:
                 if outcome == 'added' and readable:
                     self._copy_index(src, src_id, rid)
             entries = self._merge_user_entries(src)
+            self._merge_linking(src)
         finally:
             if src is not None:
                 src.close()
@@ -1427,6 +1640,18 @@ class Library:
         conn = self._conn()
         with conn:
             return self._merge_entries(conn, rows)
+
+    def _merge_linking(self, src):
+        """Bring in who is who in the collections of de-identified copies."""
+        conn = self._conn()
+        with conn:
+            for table in ('anon_set', 'anon_study'):
+                if src.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+                    cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
+                    conn.executemany(
+                        f"INSERT OR IGNORE INTO {table}({', '.join(cols)}) "
+                        f"VALUES({', '.join('?' * len(cols))})",
+                        src.execute(f"SELECT {', '.join(cols)} FROM {table}").fetchall())
 
     @staticmethod
     def _merge_entries(conn, rows):
@@ -1478,7 +1703,7 @@ class Library:
         running.  DICOM files are not touched."""
         conn = self._conn()
         with conn:
-            for t in _INDEX_TABLES + ('root', 'study_user'):
+            for t in _INDEX_TABLES + ('root', 'study_user', 'anon_set', 'anon_study'):
                 conn.execute(f"DELETE FROM {t}")
             conn.execute("DELETE FROM meta WHERE key<>'schema_version'")
         self._online.clear()
