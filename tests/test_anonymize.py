@@ -524,20 +524,49 @@ class Texts(Case):
                 '95세 여자': ['95세'], '102-year-old': ['102-year-old']}.items():
             with self.subTest(text):
                 self.assertEqual(hva.found_in_text(text, known), words)
-        self.assertTrue(hva.found_in_text('900101-1234567', known))
+        self.assertEqual(hva.found_in_text('900101-1234567', known), ['900101-1234567'])
         self.assertTrue(hva.found_in_text('write to a@b.com', known))
         self.assertEqual(hva.found_in_text(hva.unicodedata.normalize('NFD', '간암, 김영희'), known), ['김영희'])
 
+    def test_the_many_ways_to_write_it(self):
+        known = self.known(patient_name='SMITH^JOHN=金吉東=홍길동', patient_id='X-990017',
+                           accession='72345678', birth_date='19700704', study_date='20260105',
+                           institution='가나다대학교병원')
+        for text in ('15-Mar-2025', '15 Mar 25', 'Mar-2025', '2025 March', '04Jul2026', '4-Jul-26',
+                     'March 15', '20 Aug', 'May 5', '5 May', 'may 2025', '15 of May 2025', "'25.3",
+                     '93M', '93 F', 'F/93', 'M / 95', '93yo', '990017', 'X990017', '7234-5678',
+                     'S26-12345', 'MR 26-0012345', '길동', '홍씨', '홍 길동', '1/5', '01/05', '1/5/26',
+                     '7/4', '가나다대', 'JOHN'):
+            for typed in (text, f'가 {text}, 나', f'({text})'):
+                with self.subTest(typed):
+                    self.assertIn(hva.found_in_text(typed, known),
+                                  ([text], [text.replace('15 of ', '')]))
+        self.assertEqual(hva.found_in_text('Mar 2025에 시행', known), ['Mar 2025'])
+        self.assertEqual(hva.found_in_text(hva.unicodedata.normalize('NFD', '내원 May 5'), known), ['May 5'])
+        self.assertEqual(hva.found_in_text('가나다대병원', known), ['가나다대'])
+        for name, short in (('Seoul National University Hospital', 'seoul national'),
+                            ('Mayo Clinic', 'mayo'), ('서울아산병원', '서울아산'), ('다라대병원', '다라대')):
+            self.assertIn(short, self.known(institution=name))
+        self.assertNotIn('general', self.known(institution='General Hospital'))
+
     def test_what_belongs_in_a_teaching_file(self):
-        known = self.known(patient_name='KIM^YOUNG HEE=金英姬=김영희')
+        known = self.known(patient_name='KIM^YOUNG HEE=金英姬=김영희', patient_id='1234',
+                           study_date='20260105', birth_date='19700704')
         for text in ('58세 남자, 만성 B형간염. AFP 12 ng/mL', 'S8에 2.4 cm 결절, 조영 후 washout',
                      'b=0, 50, 400, 800 s/mm2', 'LN 2/15 전이, Ki-67 10%', '1.5 x 2.3 x 3.1 cm',
                      '12.5-10.2 mm', 'LI-RADS v2018 LR-5', 'TR/TE 2500/80', 'ADC 0.0012345',
                      'Gleason 4+3=7, PI-RADS 4/5', '90세 이상', 'PLT 150000', '2018년 개정판',
                      'AASLD 2023 guideline', '3-5 min 지연기', 'HU 45/120/90', '1년 후, 6개월 간격',
-                     'C-spine 4-5-6', 'S5/6/7', 'Kimura disease', 'may enhance 10 percent'):
+                     'C-spine 4-5-6', 'S5/6/7', 'Kimura disease', 'may enhance 10 percent',
+                     'HBV DNA 1250000 IU/mL', 'HBV DNA 1250000', 'AFP 1200000 ng/mL', '120315 IU/L',
+                     'CA 19-9 1203456 U/mL', '150101 copies', 'PMID 33620287', 'PMID: 33620287',
+                     'NCT04158713', '12.5.3 mm', 'slice 1/5/10 mm', 'AFP 1234.5', 'Tc-99m MDP',
+                     'TC-99M MDP', '99mTc-DTPA', '99m Tc', 'may 10 percent', 'LI-RADS v2018 may be', 'march fracture',
+                     '120 kVp, 100 mL', '91 m/s', 'T10-12 압박골절', '3.0T'):
             with self.subTest(text):
                 self.assertEqual(hva.found_in_text(text, known), [])
+        # the patient's own number is one, whatever stands behind it
+        self.assertEqual(hva.found_in_text('1250000 IU/mL', self.known(patient_id='1250000')), ['1250000'])
 
 
 class Table(unittest.TestCase):

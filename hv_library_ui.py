@@ -67,6 +67,7 @@ _FIELD_COLS = {
     'teaching': {'title': 210, 'diagnosis': 170, 'level': 70, 'category': 110}}
 _COL_FIELDS = dict(enumerate((f for cols in _FIELD_COLS.values() for f in cols), len(_COL_KEYS)))
 _COL_KEYS += tuple(f'lib_f_{f}' for f in _COL_FIELDS.values())
+_DETAIL_WIDTH = 370         # where it stands below the list
 # Fields that say the same of many studies, and are entered for all that are selected.
 _FIELDS_FOR_MANY = {'group', 'timepoint', 'decision', 'reason', 'level', 'category'}
 _STATUS_KEYS = {STATUS_UNREAD: 'lib_st_unread', STATUS_ACTIVE: 'lib_st_active',
@@ -234,7 +235,7 @@ STRINGS = {
         'lib_an_kept':        "아래 {n}칸은 환자가 누구인지 알 수 있는 글자가 있어서 '{name}' 컬렉션으로 옮기지 않았습니다. 필요하면 그 부분을 빼고 사본에 직접 적어 주세요. 원본 컬렉션의 내용은 그대로 있습니다.",
         'lib_an_kept_head':   "번호|검사|칸|걸린 글자",
         'lib_an_kept_unread': "(원본 파일을 읽지 못해 확인하지 못함)",
-        'lib_an_look_text':   "사본을 건네기 전에 옮긴 내용도 한 번 읽어 보세요. 별명이나 직업, 영상 정보와 다르게 적은 이름은 프로그램이 알아보지 못합니다.",
+        'lib_an_look_text':   "사본을 건네기 전에 옮긴 내용도 한 번 읽어 보세요. 별명, 직업, 사는 곳, 다른 사람이나 다른 병원의 이름, 영상 정보와 다르게 적은 이름은 프로그램이 알아보지 못합니다.",
         'lib_cl_purpose':    "용도",
         'lib_pp_general':    "일반",
         'lib_pp_research':   "연구",
@@ -438,7 +439,7 @@ STRINGS = {
         'lib_an_kept':        "{n} field(s) did not go into '{name}' because something in them may tell who the patient is. Enter them in the copy without it if you need them. The original collection still has them.",
         'lib_an_kept_head':   "Number|Study|Field|Found",
         'lib_an_kept_unread': "(could not be checked: the original files cannot be read)",
-        'lib_an_look_text':   "Read the texts that were carried over, too, before you pass the copies on. The program does not recognise nicknames, occupations, or a name spelled differently from the one in the images.",
+        'lib_an_look_text':   "Read the texts that were carried over, too, before you pass the copies on. The program does not recognise nicknames, occupations, places, names of other people and hospitals, or a name spelled differently from the one in the images.",
         'lib_cl_purpose':    "Purpose",
         'lib_pp_general':    "General",
         'lib_pp_research':   "Research",
@@ -642,7 +643,7 @@ STRINGS = {
         'lib_an_kept':        "{n} campo(s) no pasaron a '{name}' porque algo en ellos puede revelar quién es el paciente. Si los necesita, escríbalos en la copia sin ese dato. La colección original los conserva.",
         'lib_an_kept_head':   "Número|Estudio|Campo|Encontrado",
         'lib_an_kept_unread': "(no se pudo comprobar: no se pueden leer los archivos originales)",
-        'lib_an_look_text':   "Lea también los textos trasladados antes de entregar las copias. El programa no reconoce apodos, profesiones ni un nombre escrito de forma distinta a la de las imágenes.",
+        'lib_an_look_text':   "Lea también los textos trasladados antes de entregar las copias. El programa no reconoce apodos, profesiones, lugares, nombres de otras personas u hospitales, ni un nombre escrito de forma distinta a la de las imágenes.",
         'lib_cl_purpose':    "Uso",
         'lib_pp_general':    "General",
         'lib_pp_research':   "Investigación",
@@ -846,7 +847,7 @@ STRINGS = {
         'lib_an_kept':        "次の {n} 欄は、患者が誰かわかる文字が含まれているため「{name}」に移しませんでした。必要な場合は、その部分を除いてコピーに直接入力してください。元のコレクションの内容はそのまま残っています。",
         'lib_an_kept_head':   "番号|検査|欄|見つかった文字",
         'lib_an_kept_unread': "（元のファイルを読み取れず、確認できませんでした）",
-        'lib_an_look_text':   "コピーを渡す前に、移した内容も一度読んでください。あだ名や職業、画像の情報と違う表記の氏名は、プログラムでは見分けられません。",
+        'lib_an_look_text':   "コピーを渡す前に、移した内容も一度読んでください。あだ名、職業、住んでいる場所、ほかの人や病院の名前、画像の情報と違う表記の氏名は、プログラムでは見分けられません。",
         'lib_cl_purpose':    "用途",
         'lib_pp_general':    "一般",
         'lib_pp_research':   "研究",
@@ -1050,7 +1051,7 @@ STRINGS = {
         'lib_an_kept':        "以下 {n} 个栏目含有可识别患者身份的文字，因此未移入“{name}”。如有需要，请去掉该部分后直接填写到副本中。原合集中的内容保持不变。",
         'lib_an_kept_head':   "编号|检查|栏目|发现的文字",
         'lib_an_kept_unread': "（无法读取原文件，未能检查）",
-        'lib_an_look_text':   "交出副本之前，也请阅读一遍移入的内容。程序无法识别绰号、职业，或与图像信息写法不同的姓名。",
+        'lib_an_look_text':   "交出副本之前，也请阅读一遍移入的内容。程序无法识别绰号、职业、住处、其他人或其他医院的名称，以及与图像信息写法不同的姓名。",
         'lib_cl_purpose':    "用途",
         'lib_pp_general':    "一般",
         'lib_pp_research':   "研究",
@@ -1828,9 +1829,17 @@ class _FieldsForm(QFrame):
         if self._purpose:
             self.head.setText(tr(f'lib_f_head_{self._purpose}'))
 
+    def needed_width(self):
+        """The least it can do with, for the fields of either purpose."""
+        edge = self.layout().contentsMargins()
+        return (max(w.sizeHint().width() for w in self.labels.values()) + 10
+                + max(w.minimumSizeHint().width() for w in self.editors.values()) + 6
+                + edge.left() + edge.right()
+                + self.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent) + 8)      # borders
+
     def set_up(self, purpose, anonymous):
-        """Show the fields of this purpose -> how wide the form has to be.
-        De-identified copies have a number for their patient already."""
+        """Show the fields of this purpose.  De-identified copies have a number
+        for their patient already."""
         self._purpose, self._no_subject = purpose, anonymous
         self.head.setText(self._tr(f'lib_f_head_{purpose}'))
         self.hint.setVisible(anonymous)
@@ -1838,10 +1847,6 @@ class _FieldsForm(QFrame):
             self._show(field, field in hvc.FIELDS[purpose])
         grid, last = self._spare             # where nothing grows, the space goes below
         grid.setRowStretch(last, 0 if hvc.TEXT in hvc.FIELDS[purpose].values() else 1)
-        grid.activate()
-        edge = self.layout().contentsMargins()
-        return (grid.parentWidget().minimumSizeHint().width() + edge.left() + edge.right()
-                + self.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent) + 8)     # borders
 
     def _show(self, field, on):
         if field == 'subject':
@@ -2268,16 +2273,16 @@ class LibraryPage(QWidget):
         row.addWidget(self.add_btn, 1)
         row.addWidget(self.more_btn)
         side.addLayout(row)
-        side_w = QWidget()
-        side_w.setLayout(side)
+        self._side = QWidget()
+        self._side.setLayout(side)
         side.setContentsMargins(0, 0, 0, 0)
-        side_w.setFixedWidth(270)
-        outer.addWidget(side_w)
+        self._side.setFixedWidth(270)
+        outer.addWidget(self._side)
 
         # filters
         main = QVBoxLayout()
         main.setSpacing(10)
-        bar = QHBoxLayout()
+        bar = self._bar = QHBoxLayout()
         bar.setSpacing(6)
         self.search = QLineEdit()
         self.search.setClearButtonEnabled(True)
@@ -2472,7 +2477,7 @@ class LibraryPage(QWidget):
         self.detail = QFrame()
         self.detail.setObjectName('pane')
         self.detail.setLayout(detail)
-        self.detail.setFixedWidth(370)
+        self.detail.setFixedWidth(_DETAIL_WIDTH)
 
         self.fields = _FieldsForm(self._tr, self._chip)
         self.fields.edited.connect(self._on_fields_edited)
@@ -2495,7 +2500,7 @@ class LibraryPage(QWidget):
         lower_w = QWidget()
         lower_w.setLayout(lower)
 
-        split = self._split = QSplitter(Qt.Orientation.Vertical)
+        split = QSplitter(Qt.Orientation.Vertical)
         split.setChildrenCollapsible(False)
         split.addWidget(self.stack)
         split.addWidget(lower_w)
@@ -2818,19 +2823,48 @@ class LibraryPage(QWidget):
         self.detail.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed if purpose
                                   else QSizePolicy.Policy.Preferred)
         if purpose:
-            width = max(400, self.fields.set_up(purpose, anonymous))
-            self.right.setFixedWidth(width)
-            self.detail.setFixedWidth(width)
+            self.fields.set_up(purpose, anonymous)
             self.right.layout().insertWidget(0, self.detail)
-            # The left side has to know that it became narrower before the
-            # right one is shown, or the window grows to make room for both.
-            self._lower.activate()
-            self._split.refresh()
         else:
             self.right.hide()
-            self.detail.setFixedWidth(370)
             self._lower.addWidget(self.detail)
+        self._fit_columns()
         self.right.setVisible(bool(purpose))
+
+    def _least_widths(self):
+        """(of the sources, of the details below the list, of the right column,
+        of the page), whatever the list shows: a window made narrow must not
+        grow when something else is chosen."""
+        side = max(170, self._side.layout().minimumSize().width())
+        detail = max(_DETAIL_WIDTH, self.detail.minimumSizeHint().width())
+        right = max(self.fields.needed_width(), self.detail.minimumSizeHint().width())
+        table = max(self.stack.minimumSizeHint().width(), self.series.minimumSizeHint().width())
+        rest = max(self._bar.minimumSize().width(), table + 10 + right,
+                   self.series.minimumSizeHint().width() + 10 + detail)
+        edge = self.layout().contentsMargins()
+        return side, detail, right, edge.left() + side + self.layout().spacing() + rest + edge.right()
+
+    def _fit_columns(self):
+        """The sources and the right column are narrower in a narrow window."""
+        side, detail, right, least = self._least_widths()
+        spare = max(0, self.width() - least)
+        wide = min(270, side + spare // 2)
+        right = min(max(400, right), right + (spare - (wide - side)) // 2)
+        typed = bool(self._arranged and self._arranged[0])
+        for w, width in ((self._side, max(side, wide)), (self.right, right),
+                         (self.detail, right if typed else detail)):
+            if w.minimumWidth() != width or w.maximumWidth() != width:
+                w.setFixedWidth(width)
+
+    def minimumSizeHint(self):
+        size = super().minimumSizeHint()
+        size.setWidth(self._least_widths()[-1])
+        return size
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_columns()
+        self.layout().activate()                 # or the old widths are seen for a moment
 
     def _update_stack(self):
         shown = self._viewed_collection()

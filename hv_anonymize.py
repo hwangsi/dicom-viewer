@@ -375,6 +375,14 @@ def _walk(ds):
             yield elem
 
 
+def _names(elem):
+    """The words of each spelling in a person's name: KIM^YOUNG HEE=金英姬=김영희."""
+    for value in _values(elem):
+        for s in _readings(value):
+            for group in s.split('='):
+                yield [w for w in re.split(r'[\^\s,]+', group) if w]
+
+
 def _identifiers(ds):
     """Texts that must not be found in the copy, taken from the original."""
     out = set()
@@ -383,13 +391,10 @@ def _identifiers(ds):
         if elem.tag.is_private:
             continue
         if vr == 'PN':
-            for value in _values(elem):
-                for s in _readings(value):
-                    for group in s.split('='):
-                        words = [w for w in re.split(r'[\^\s,]+', group) if w]
-                        for w in words + [''.join(words)]:
-                            if len(w) >= (3 if w.isascii() else 2):
-                                out.add(w)
+            for words in _names(elem):
+                for w in words + [''.join(words)]:
+                    if len(w) >= (3 if w.isascii() else 2):
+                        out.add(w)
         elif tag in _NUMBERS:
             for value in _values(elem):
                 out.update(s for s in (r.strip() for r in _readings(value)) if len(s) >= 4)
@@ -418,57 +423,110 @@ def _pattern(identifiers):
     return re.compile('|'.join(parts))
 
 
-# What people write into a text about a patient, on top of that: dates of other
-# days than those in the header, in the ways they are written, numbers as long
-# as a patient ID, phone numbers, and an age over 90 (see _age).
+# ─────────────────────────────────────────────────────────────
+#  Texts that people typed
+# ─────────────────────────────────────────────────────────────
+# What may tell who the patient is besides what the header holds: dates in the
+# ways they are written, numbers as long as a patient ID, phone and pathology
+# numbers, and an age over 90 (see _age).  Laboratory values and references to
+# papers are long numbers, too, and belong in such a text.
 _Y, _M, _D = r'(?:19|20)\d\d', r'(?:1[0-2]|0?[1-9])', r'(?:3[01]|[12]\d|0?[1-9])'
 _MM, _DD = r'(?:1[0-2]|0[1-9])', r'(?:3[01]|[12]\d|0[1-9])'
-_MONTH = (r'(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|'
-          r'sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|enero|febrero|marzo|abril|mayo|'
-          r'junio|julio|agosto|septiembre|octubre|noviembre|diciembre)')
+_MONTH = (r'(?<![a-z])(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|'
+          r'aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|enero|febrero|'
+          r'marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)(?![a-z])')
+_TH, _OF = r'(?:st|nd|rd|th)?', r'(?:del?\s+)?'
+_UNIT = (r'\s?(?:%|[x×]\s?10|[kmµμnpu]?i?u\s?/|[kmµμ]?iu(?![a-z])|copies|cells|[kmµμunpf]?g(?![a-z])|'
+         r'/\s?(?:[mµμud]?l|mm|cm|hpf)(?![a-z])|(?:[mµμ]?m|cm|m?l|m?s|hu|percent)(?![a-z]))')
+_VALUE = rf'(?!\d|{_UNIT})'                      # the end of a number that is no measurement
+_CITED = ''.join(rf'(?<!{w})' for w in (
+    'nct', 'pmc', 'pmid', 'pmid ', 'pmid:', 'pmid: ', 'dna ', 'rna ', 'afp ', 'pivka ', 'pivka-ii '))
 _IN_TEXTS = re.compile('|'.join((
     rf'(?<!\d){_Y}\s?[-./]\s?{_M}(?:\s?[-./]\s?{_D})?(?!\d)',              # 2025-03-15, 2025.3
-    rf'(?<!\d){_Y}{_MM}{_DD}(?!\d)|(?<!\d)\d\d{_MM}{_DD}(?!\d)',         # 20250315, 250315
-    rf"(?<![\d.])\d\d(?P<s>[-./]){_M}(?P=s){_D}(?!\d)",                      # 25.3.15
+    rf'(?<!\d){_CITED}(?:{_Y}|\d\d){_MM}{_DD}{_VALUE}',                    # 20250315, 250315
+    rf"(?<![\d.])\d\d(?P<s>[-./]){_M}(?P=s){_D}{_VALUE}",                  # 25.3.15
+    rf"['’`]\d\d\s?\.\s?{_M}(?:\s?\.\s?{_D})?(?!\d)",                      # '25.3
     rf'(?<!\d)\d\d?(?P<t>[-./])\d\d?(?P=t){_Y}(?!\d)',                     # 15/03/2025
-    rf'(?<!\d)(?:19|20)?\d\d\s?[년年]\s?{_M}\s?[월月](?:\s?{_D}\s?[일日])?',                 # 2025년 3월
+    rf'(?<!\d)(?:19|20)?\d\d\s?[년年]\s?{_M}\s?[월月](?:\s?{_D}\s?[일日])?',      # 2025년 3월
     rf'(?<!\d){_M}\s?[월月]\s?{_D}\s?[일日]',                                # 3월 15일
-    rf'\b{_MONTH}\.?\s+(?:(?:de|del)\s+)?(?:\d\d?(?:st|nd|rd|th)?,?\s+)?{_Y}\b',   # March 15, 2025
-    rf'(?<!\d)\d\d?\s+(?:de\s+)?{_MONTH}\s+(?:(?:de|del)\s+)?{_Y}\b',             # 15 March 2025
-    r'(?<![\d.])\d{7,}(?!\d)',
-    r'(?<!\d)0\d\d?[-.)\s]\s?\d{3,4}[-.\s]\d{4}(?!\d)',
-    r'(?<!\d)(?:9[1-9]|1[0-2]\d)\s?(?:세|살|歳|岁|años|y/?o\b|[-\s]?years?[-\s]old)',
+    rf'(?<!\d){_D}{_TH}[-\s./,]{{0,3}}{_OF}{_MONTH}[-\s./,]{{0,3}}{_OF}{_Y}(?!\d)',    # 15 March 2025
+    rf"(?<!\d){_D}[-\s./]?{_MONTH}[-\s./,]{{0,2}}'?\d\d(?!\d)",            # 15-Mar-25
+    rf'{_MONTH}[-\s./,]{{0,3}}{_OF}(?:{_D}{_TH}[-\s./,]{{1,3}})?{_Y}(?!\d)',           # March 15, 2025
+    rf'(?<!\d){_Y}[-\s./,]{{0,2}}{_MONTH}(?:[-\s./]{{1,2}}{_D}(?!\d))?',   # 2025 March
+    rf'{_MONTH}\.?\s+{_D}{_TH}(?![\d]|\.\d|{_UNIT})',                      # March 15
+    rf'(?<![\d.]){_D}{_TH}\s+{_OF}{_MONTH}',                               # 15 March
+    rf'(?<![\d.]){_CITED}\d{{7,}}{_VALUE}',
+    r'(?<!\d)0\d\d?[-.)\s]\s?\d{3,4}[-.\s]\d{4}(?!\d)',                    # 02-2072-1234
+    r'(?<![0-9a-z])[a-z]{1,3}[-\s]?[12]\d-\d{4,}(?!\d)',                   # S26-12345
+    r'(?<!\d)(?:9[1-9]|1[0-2]\d)\s?(?:세|살|歳|岁|años|y/?o(?![a-z])|[-\s]?years?[-\s]old)',
+    r'(?<![\d.])(?<!tc)(?<!tc[-\s])(?:9[1-9]|10\d)\s?/?\s?[mf](?![a-z]|[-\s]?tc)',         # 93M
+    r'(?<![0-9a-z])[mf]\s?/\s?(?:9[1-9]|1[01]\d)(?!\d)',                   # F/93
 )))
 
 
 def text_identifiers(ds):
     """What to look for in a text that somebody typed about a study, from the
-    header of one of its images: as for the copies, and besides numbers without
-    the zeros in front, and the days without their year ('12/24')."""
+    header of one of its images: as for the copies, and besides given names,
+    the hospital's name for short, numbers without the zeros in front, and the
+    days without their year or with it at the end ('12/24', '12/24/26')."""
     out = set(_identifiers(ds))
     out.update([s.lstrip('0') for s in out if s.isdigit() and len(s.lstrip('0')) >= 5])
+    for elem in _walk(ds):
+        if elem.VR == 'PN' and not elem.tag.is_private:
+            for name in map(''.join, _names(elem)):
+                if re.fullmatch('[가-힣]{3,4}', name):
+                    out.update((name[1:], name[0] + '씨'))
+    for s in (r.strip() for t in _texts(ds, 0x00080080) for r in _readings(t)):
+        m = (re.match(r'(.{2,}?대)(?:학교?)?(?:\s*부속)?\s*(?:병원|의료원)', s)
+             or re.match(r'(.{3,}?)\s*(?:종합병원|병원|의료원)', s)
+             or re.match(r'(.*?[a-z]{4}.*?)[\s,]+(?:university\s+)?'
+                         r'(?:hospital|medical cent(?:er|re)|clinic)(?![a-z])', s))
+        if m and m[1] not in ('city', 'general', 'national', 'regional', 'university'):
+            out.add(m[1])
     for tag in (0x00080020, _BIRTH_DATE):
         day = _day(ds, tag)
         if day:
-            out.update((f"{day[1]}/{day[2]}", f"{day[1]:02d}/{day[2]:02d}"))
+            for md in (f"{day[1]}/{day[2]}", f"{day[1]:02d}/{day[2]:02d}"):
+                out.update((md, f"{md}/{day[0] % 100:02d}"))
     return out
+
+
+@functools.lru_cache(maxsize=64)
+def _text_pattern(identifiers):
+    """Like _pattern, for the ways in which people write these: 김 영희 for a
+    name, 7234-5678 for a number, or only the digits of X-990017."""
+    parts = [_ALWAYS]
+    for s in sorted(identifiers, key=len, reverse=True):
+        core = re.sub('[^0-9a-z]', '', s)
+        if not s.isascii():
+            parts.append(r'\s*'.join(map(re.escape, s.replace(' ', ''))) if len(s) >= 3 else re.escape(s))
+        elif not re.search(r'\d', s):
+            parts.append(rf'(?<![0-9a-z]){re.escape(s)}(?![0-9a-z])')
+        elif len(core) >= 5:
+            parts.append(rf"(?<![0-9a-z]){r'[-./\s]?'.join(core)}(?!\d)")
+            parts += [rf'(?<!\d){run}(?!\d)' for run in re.findall(r'\d{5,}', s)]
+        else:                             # not in 1234.5 or 1/5/10
+            parts.append(rf'(?<![\d/])(?<!\d\.){re.escape(s)}(?![\d]|[./]\d)')
+    return re.compile('|'.join(parts))
 
 
 def found_in_text(text, identifiers):
     """What in a typed text may tell who the patient is -> the words found, []
-    if none.  It cannot find everything: nicknames, occupations, or a name that
-    the header has in another script."""
+    if none.  It cannot find everything: nicknames, occupations, other people
+    and places, or a name that the header has in another script."""
+    text = unicodedata.normalize('NFC', text)
     low = _norm(text)
-    if len(low) != len(text):                    # Hangul typed on a Mac, German ß
+    if len(low) != len(text):                    # German ß
         text = low
-    patterns = [_pattern(frozenset(identifiers)), _IN_TEXTS]
-    spaced = [r'\s*'.join(map(re.escape, s)) for s in identifiers         # '김 영희'
-              if len(s) >= 3 and not s.isascii() and ' ' not in s]
-    if spaced:
-        patterns.append(re.compile('|'.join(sorted(spaced))))
-    spans = sorted(m.span() for p in patterns for m in p.finditer(low))
+    spans = [m.span() for m in _text_pattern(frozenset(identifiers)).finditer(low)]
+    for m in _IN_TEXTS.finditer(low):
+        word = text[m.start():m.end()]
+        if (re.search('(?<![a-z])may(?![a-z])', word) and not re.search(rf'may\W{{0,3}}{_Y}', word)
+                or re.fullmatch(r'\d+\s?m|\d+\sf', word)):
+            continue                             # the verb: 'may 10 percent'; metres
+        spans.append(m.span())
     out, end = [], 0
-    for a, b in spans:                                   # the same words found twice
+    for a, b in sorted(spans, key=lambda x: (x[0], -x[1])):      # the same words found twice
         if a >= end:
             out.append(text[a:b])
             end = b

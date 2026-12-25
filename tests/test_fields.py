@@ -21,7 +21,7 @@ try:
     from PyQt6.QtCore import QPoint, QPointF, Qt
     from PyQt6.QtGui import QWheelEvent
     from PyQt6.QtTest import QTest
-    from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox
+    from PyQt6.QtWidgets import QApplication, QMainWindow, QMenu, QMessageBox, QScrollArea
     import hv_library_ui as ui
     HAVE_QT = True
 except ImportError:
@@ -524,11 +524,43 @@ class FieldsPageTests(unittest.TestCase):
         self.assertEqual(self.columns(), before)
 
     def test_the_window_does_not_grow(self):
-        self.page.resize(1060, 640)
-        rid = self.make('teaching')
+        """Made as narrow as it goes, it keeps its width whatever is shown."""
+        views = [self.make(p) for p in ('teaching', 'research', 'general')]
+        views.append(self.make('teaching', ('X', 'shift'), 'copies'))
+        page, scroll = self.page, self.form.findChild(QScrollArea)
+        win = QMainWindow()
+        win.setCentralWidget(page)
+        win.show()
+        self.addCleanup(win.close)
+        self.addCleanup(page.setParent, None)
+        # The fields need more than the details above them, or (Korean) less.
+        for lang in ('en', 'ko'):
+            page._tr = self.form._tr = lambda k, words=ui.STRINGS[lang]: words.get(k, k)
+            page.retranslate()
+            self.show(None)
+            self.assertLess(page.stack.minimumSizeHint().width(),              # the welcome text wraps
+                            page.empty_body.fontMetrics().horizontalAdvance(page.empty_body.text()) // 2)
+            win.resize(100, 700)
+            self.pump(0.1)
+            least = win.width()
+            for rid in [*views, None, *views[::-1]]:
+                self.show(rid)
+                self.assertEqual(win.width(), least)
+                self.assertLessEqual(page.layout().totalMinimumSize().width(), page.width())  # no overlap
+                if page.right.isVisible():
+                    self.assertLessEqual(scroll.widget().minimumSizeHint().width(), scroll.viewport().width())
+                    self.assertEqual(page.detail.width(), page.right.width())
+                    self.assertEqual(page.right.width(), max(self.form.needed_width(),
+                                                             page.detail.minimumSizeHint().width()))
+                self.assertGreaterEqual(page.detail.width(), page.detail.minimumSizeHint().width())
+        # with room for them the columns are as wide as they were made to be
+        win.resize(least + 700, 700)
+        self.show(views[0])
+        self.assertEqual(page._side.width(), 270)
+        self.assertEqual(page.right.width(), max(400, self.form.needed_width()))
         self.show(None)
-        self.show(rid)
-        self.assertEqual(self.page.width(), 1060)
+        self.assertEqual((page._side.width(), page.detail.width()),
+                         (270, max(370, page.detail.minimumSizeHint().width())))
 
     def test_typing_is_saved_for_the_study_it_was_typed_for(self):
         rid, other = self.make('teaching'), self.make('teaching', name='other')
