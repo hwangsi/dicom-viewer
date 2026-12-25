@@ -10,6 +10,7 @@ The host passes in what this module must not import from dicom_viewer.py
 
 import hashlib
 import os
+import sqlite3
 import threading
 import time
 import traceback
@@ -35,7 +36,7 @@ from PyQt6.QtWidgets import (
 )
 
 from hv_dicom import _thumbnail_gray8
-from hv_library import STATUS_UNREAD, STATUS_ACTIVE, STATUS_DONE
+from hv_library import Library, STATUS_UNREAD, STATUS_ACTIVE, STATUS_DONE, PORTABLE_NAME
 
 THUMB_PX        = 144
 _THUMB_KEEP     = 6000     # thumbnail files kept on disk
@@ -98,6 +99,20 @@ STRINGS = {
         'lib_remove':         "목록에서 제거",
         'lib_remove_confirm': "'{name}' 폴더를 목록에서 제거할까요?\n\n폴더와 DICOM 파일은 그대로 남습니다.",
         'lib_rebuild':        "색인 다시 만들기",
+        'lib_export':         "라이브러리 내보내기…",
+        'lib_import':         "라이브러리 가져오기…",
+        'lib_export_title':   "라이브러리 파일을 저장할 폴더 (프로그램과 같은 폴더 권장)",
+        'lib_export_overwrite': "이 폴더에 이미 라이브러리 파일이 있습니다. 덮어쓸까요?\n\n{path}",
+        'lib_export_done':    "라이브러리를 내보냈습니다.\n\n{path}\n\n이 파일이 프로그램(HwangViewer.exe)과 같은 폴더에 있으면 시작할 때 이 파일을 라이브러리로 사용합니다. 폴더째 USB에 담아 다른 PC에서 실행해도 목록이 그대로 나옵니다.\n\nDICOM 폴더는 복사되지 않습니다. 같은 USB에 함께 넣어 두면 드라이브 문자가 달라져도 자동으로 찾습니다.\n\n환자 이름과 ID가 들어 있는 파일입니다.",
+        'lib_import_title':   "가져올 라이브러리 파일",
+        'lib_msg_exported':   "라이브러리를 내보냈습니다: {path}",
+        'lib_msg_export_failed': "라이브러리를 내보내지 못했습니다: {error}",
+        'lib_msg_imported':   "라이브러리를 가져왔습니다  —  폴더 {n}개 추가, 상태·메모 {entries}건 반영",
+        'lib_msg_import_failed': "라이브러리를 가져오지 못했습니다: {error}",
+        'lib_msg_same_file':  "지금 사용 중인 라이브러리 파일입니다.",
+        'lib_msg_portable_failed': "프로그램 옆의 라이브러리 파일을 열 수 없어 이 PC의 라이브러리를 사용합니다.",
+        'lib_msg_switched':   "이제 프로그램 옆의 라이브러리 파일을 사용합니다: {path}",
+        'lib_db_file':        "라이브러리 파일: {path}",
         'lib_wipe':           "라이브러리 데이터 모두 지우기…",
         'lib_wipe_confirm':   "폴더 목록, 색인, 상태·메모·태그, 썸네일을 이 PC에서 모두 지웁니다.\n되돌릴 수 없습니다.\n\nDICOM 파일은 지워지지 않습니다. 계속할까요?",
         'lib_offline':        "오프라인",
@@ -163,6 +178,20 @@ STRINGS = {
         'lib_remove':         "Remove from list",
         'lib_remove_confirm': "Remove the folder '{name}' from the list?\n\nThe folder and its DICOM files stay where they are.",
         'lib_rebuild':        "Rebuild index",
+        'lib_export':         "Export library…",
+        'lib_import':         "Import library…",
+        'lib_export_title':   "Folder for the library file (next to the program is best)",
+        'lib_export_overwrite': "This folder already has a library file. Replace it?\n\n{path}",
+        'lib_export_done':    "The library was exported.\n\n{path}\n\nWhen this file is in the same folder as the program (HwangViewer.exe), the program uses it as its library at start-up. Copy the folder to a USB drive and the list is there on another PC too.\n\nDICOM folders are not copied. Put them on the same USB drive and they are found even when the drive letter changes.\n\nThe file contains patient names and IDs.",
+        'lib_import_title':   "Library file to import",
+        'lib_msg_exported':   "Library exported: {path}",
+        'lib_msg_export_failed': "The library could not be exported: {error}",
+        'lib_msg_imported':   "Library imported  —  {n} folder(s) added, {entries} status/memo entries merged",
+        'lib_msg_import_failed': "The library could not be imported: {error}",
+        'lib_msg_same_file':  "That is the library file in use.",
+        'lib_msg_portable_failed': "The library file next to the program could not be opened; this PC's own library is in use.",
+        'lib_msg_switched':   "Now using the library file next to the program: {path}",
+        'lib_db_file':        "Library file: {path}",
         'lib_wipe':           "Erase all library data…",
         'lib_wipe_confirm':   "This erases the folder list, the index, every status, memo and tag, and the thumbnails from this PC.\nIt cannot be undone.\n\nDICOM files are not deleted. Continue?",
         'lib_offline':        "Offline",
@@ -228,6 +257,20 @@ STRINGS = {
         'lib_remove':         "Quitar de la lista",
         'lib_remove_confirm': "¿Quitar la carpeta '{name}' de la lista?\n\nLa carpeta y sus archivos DICOM no se modifican.",
         'lib_rebuild':        "Reconstruir el índice",
+        'lib_export':         "Exportar biblioteca…",
+        'lib_import':         "Importar biblioteca…",
+        'lib_export_title':   "Carpeta para el archivo de biblioteca (mejor junto al programa)",
+        'lib_export_overwrite': "Esta carpeta ya tiene un archivo de biblioteca. ¿Reemplazarlo?\n\n{path}",
+        'lib_export_done':    "La biblioteca se exportó.\n\n{path}\n\nSi este archivo está en la misma carpeta que el programa (HwangViewer.exe), el programa lo usa como biblioteca al iniciar. Copie la carpeta a una unidad USB y la lista estará también en otro PC.\n\nLas carpetas DICOM no se copian. Póngalas en la misma unidad USB y se encontrarán aunque cambie la letra de unidad.\n\nEl archivo contiene nombres e ID de pacientes.",
+        'lib_import_title':   "Archivo de biblioteca para importar",
+        'lib_msg_exported':   "Biblioteca exportada: {path}",
+        'lib_msg_export_failed': "No se pudo exportar la biblioteca: {error}",
+        'lib_msg_imported':   "Biblioteca importada  —  {n} carpeta(s) añadidas, {entries} estados/notas combinados",
+        'lib_msg_import_failed': "No se pudo importar la biblioteca: {error}",
+        'lib_msg_same_file':  "Ese es el archivo de biblioteca en uso.",
+        'lib_msg_portable_failed': "No se pudo abrir el archivo de biblioteca junto al programa; se usa la biblioteca de este PC.",
+        'lib_msg_switched':   "Ahora se usa el archivo de biblioteca junto al programa: {path}",
+        'lib_db_file':        "Archivo de biblioteca: {path}",
         'lib_wipe':           "Borrar todos los datos de la biblioteca…",
         'lib_wipe_confirm':   "Se borrarán de este PC la lista de carpetas, el índice, todos los estados, notas y etiquetas, y las miniaturas.\nNo se puede deshacer.\n\nLos archivos DICOM no se eliminan. ¿Continuar?",
         'lib_offline':        "Sin conexión",
@@ -293,6 +336,20 @@ STRINGS = {
         'lib_remove':         "一覧から削除",
         'lib_remove_confirm': "フォルダ「{name}」を一覧から削除しますか？\n\nフォルダと DICOM ファイルはそのまま残ります。",
         'lib_rebuild':        "インデックスを再作成",
+        'lib_export':         "ライブラリを書き出す…",
+        'lib_import':         "ライブラリを読み込む…",
+        'lib_export_title':   "ライブラリファイルの保存先フォルダ（プログラムと同じフォルダを推奨）",
+        'lib_export_overwrite': "このフォルダにはすでにライブラリファイルがあります。上書きしますか？\n\n{path}",
+        'lib_export_done':    "ライブラリを書き出しました。\n\n{path}\n\nこのファイルがプログラム（HwangViewer.exe）と同じフォルダにあると、起動時にこのファイルをライブラリとして使います。フォルダごと USB に入れれば、別の PC でも同じ一覧が表示されます。\n\nDICOM フォルダはコピーされません。同じ USB に入れておけば、ドライブ文字が変わっても自動的に見つけます。\n\nこのファイルには患者の氏名と ID が含まれます。",
+        'lib_import_title':   "読み込むライブラリファイル",
+        'lib_msg_exported':   "ライブラリを書き出しました: {path}",
+        'lib_msg_export_failed': "ライブラリを書き出せませんでした: {error}",
+        'lib_msg_imported':   "ライブラリを読み込みました  —  フォルダ {n} 個を追加、状態・メモ {entries} 件を反映",
+        'lib_msg_import_failed': "ライブラリを読み込めませんでした: {error}",
+        'lib_msg_same_file':  "現在使用中のライブラリファイルです。",
+        'lib_msg_portable_failed': "プログラムの隣のライブラリファイルを開けないため、この PC のライブラリを使用します。",
+        'lib_msg_switched':   "プログラムの隣のライブラリファイルを使用します: {path}",
+        'lib_db_file':        "ライブラリファイル: {path}",
         'lib_wipe':           "ライブラリのデータをすべて消去…",
         'lib_wipe_confirm':   "フォルダ一覧、インデックス、状態・メモ・タグ、サムネイルをこの PC からすべて消去します。\n元に戻せません。\n\nDICOM ファイルは削除されません。続行しますか？",
         'lib_offline':        "オフライン",
@@ -358,6 +415,20 @@ STRINGS = {
         'lib_remove':         "从列表中移除",
         'lib_remove_confirm': "要从列表中移除文件夹“{name}”吗？\n\n文件夹和 DICOM 文件保持不变。",
         'lib_rebuild':        "重建索引",
+        'lib_export':         "导出资料库…",
+        'lib_import':         "导入资料库…",
+        'lib_export_title':   "保存资料库文件的文件夹（建议与程序放在同一文件夹）",
+        'lib_export_overwrite': "此文件夹中已有资料库文件。是否覆盖？\n\n{path}",
+        'lib_export_done':    "资料库已导出。\n\n{path}\n\n当此文件与程序（HwangViewer.exe）位于同一文件夹时，程序启动时会将其用作资料库。把整个文件夹复制到 U 盘，在其他电脑上也能看到同样的列表。\n\nDICOM 文件夹不会被复制。把它们放在同一个 U 盘上，即使盘符改变也能自动找到。\n\n此文件包含患者姓名和 ID。",
+        'lib_import_title':   "要导入的资料库文件",
+        'lib_msg_exported':   "资料库已导出: {path}",
+        'lib_msg_export_failed': "无法导出资料库: {error}",
+        'lib_msg_imported':   "资料库已导入  —  添加 {n} 个文件夹，合并 {entries} 条状态/备注",
+        'lib_msg_import_failed': "无法导入资料库: {error}",
+        'lib_msg_same_file':  "这是当前正在使用的资料库文件。",
+        'lib_msg_portable_failed': "无法打开程序旁边的资料库文件，正在使用此电脑的资料库。",
+        'lib_msg_switched':   "现在使用程序旁边的资料库文件: {path}",
+        'lib_db_file':        "资料库文件: {path}",
         'lib_wipe':           "清除所有资料库数据…",
         'lib_wipe_confirm':   "将从此电脑清除文件夹列表、索引、所有状态、备注和标签以及缩略图。\n此操作无法撤销。\n\nDICOM 文件不会被删除。是否继续？",
         'lib_offline':        "离线",
@@ -738,8 +809,9 @@ class LibraryPage(QWidget):
     _thumb_ready = pyqtSignal(int, str, object)
 
     def __init__(self, library, tr, thumbs_dir, get_executor=None,
-                 discard_executor=None, log=None, parent=None):
+                 discard_executor=None, log=None, parent=None, export_dir=None):
         super().__init__(parent)
+        self._export_dir = str(export_dir) if export_dir else ''   # where Export starts: the program's folder
         self._log = log or (lambda _msg: None)
         self.setObjectName('LibraryPage')
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -1665,14 +1737,23 @@ class LibraryPage(QWidget):
         a_all = menu.addAction(tr('lib_rescan_all'))
         a_rebuild = menu.addAction(tr('lib_rebuild'))
         menu.addSeparator()
+        a_export = menu.addAction(tr('lib_export'))
+        a_import = menu.addAction(tr('lib_import'))
+        menu.addSeparator()
         a_wipe = menu.addAction(tr('lib_wipe'))
-        for a in (a_all, a_rebuild):
+        menu.addSeparator()
+        menu.addAction(tr('lib_db_file').format(path=self._library.db_path)).setEnabled(False)
+        for a in (a_all, a_rebuild, a_export):
             a.setEnabled(bool(self._roots))
         chosen = menu.exec(self.more_btn.mapToGlobal(self.more_btn.rect().topLeft()))
         if chosen is a_all:
             self.rescan()
         elif chosen is a_rebuild:
             self.rebuild_index()
+        elif chosen is a_export:
+            self.export_dialog()
+        elif chosen is a_import:
+            self.import_dialog()
         elif chosen is a_wipe:
             if QMessageBox.warning(
                     self, tr('lib_wipe'), tr('lib_wipe_confirm'),
@@ -1680,6 +1761,90 @@ class LibraryPage(QWidget):
                     QMessageBox.StandardButton.Cancel
             ) == QMessageBox.StandardButton.Yes:
                 self.wipe_all()
+
+    # ── export / import ───────────────────────────────────────
+    def export_dialog(self):
+        tr = self._tr
+        folder = QFileDialog.getExistingDirectory(self, tr('lib_export_title'), self._export_dir)
+        if not folder:
+            return
+        dest = os.path.join(folder, PORTABLE_NAME)
+        in_use = os.path.normcase(os.path.abspath(dest)) == os.path.normcase(
+            os.path.abspath(self._library.db_path))
+        if os.path.exists(dest) and not in_use:
+            if QMessageBox.question(
+                    self, tr('lib_export'), tr('lib_export_overwrite').format(path=dest)
+            ) != QMessageBox.StandardButton.Yes:
+                return
+        path = self.export_library(dest)
+        if path:
+            QMessageBox.information(self, tr('lib_export'),
+                                    tr('lib_export_done').format(path=path))
+
+    def export_library(self, dest):
+        """Write a copy of the library to `dest` -> its path, or None."""
+        self._flush_edits()
+        try:
+            path = self._library.export_to(dest)
+        except ValueError:
+            self.message.emit(self._tr('lib_msg_same_file'))
+            return None
+        except (OSError, sqlite3.Error) as exc:
+            self.message.emit(self._tr('lib_msg_export_failed').format(error=exc))
+            return None
+        if self._export_dir and os.path.normcase(path) == os.path.normcase(
+                os.path.join(os.path.abspath(self._export_dir), PORTABLE_NAME)):
+            # This file is what the program opens from now on.  Carry on in it
+            # at once, or what is entered until the next start would stay
+            # behind in the library that was in use.
+            try:
+                self.use_library(Library(path, set_aside=False))
+            except (OSError, sqlite3.Error) as exc:
+                self.message.emit(self._tr('lib_msg_export_failed').format(error=exc))
+                return None
+            self.message.emit(self._tr('lib_msg_switched').format(path=path))
+        else:
+            self.message.emit(self._tr('lib_msg_exported').format(path=path))
+        return path
+
+    def use_library(self, library):
+        """Continue in another library file (an exact copy of the one in use)."""
+        self._flush_edits()
+        self.scanner.stop(wait=True)
+        old, self._library = self._library, library
+        self.scanner._library = library
+        old.close()
+        self.reload()
+        self.rescan()
+
+    def import_dialog(self):
+        path, _filter = QFileDialog.getOpenFileName(
+            self, self._tr('lib_import_title'), self._export_dir,
+            "HwangViewer library (*.db);;*.* (*)")
+        if path:
+            self.import_library(path)
+
+    def import_library(self, path):
+        """Merge another library file into this one, then scan what it added."""
+        self._flush_edits()
+        try:
+            res = self._paused(lambda: self._library.import_from(path))
+        except ValueError as exc:
+            same = os.path.normcase(os.path.abspath(path)) == os.path.normcase(
+                os.path.abspath(self._library.db_path))
+            self.message.emit(self._tr('lib_msg_same_file') if same else
+                              self._tr('lib_msg_import_failed').format(error=exc))
+            return False
+        except (OSError, sqlite3.Error) as exc:
+            self.reload()                  # folders added before it failed are shown
+            self.message.emit(self._tr('lib_msg_import_failed').format(error=exc))
+            return False
+        self.reload()
+        self.message.emit(self._tr('lib_msg_imported').format(
+            n=len(res['roots']), entries=res['entries']))
+        if res['scan']:
+            self.rescan(res['scan'])
+        return True
 
     def remove_folder(self, root_id):
         """Take a folder off the list.  Its files are not touched."""

@@ -75,6 +75,7 @@ v4.2.1 (2026-12-24) — `worklist-storage` 브랜치에서 스터디 라이브�
 - `%LOCALAPPDATA%\HwangViewer\library.db` (+ `-wal`, `-shm`) — 스터디 색인 (`_local_data_dir`, line 174). **환자 이름·ID가 들어 있음**
   - `%APPDATA%`가 아닌 이유: 도메인 PC에서는 네트워크 공유로 리디렉션되는 경우가 많고, 네트워크 위의 SQLite는 손상 위험이 있음
 - `%LOCALAPPDATA%\HwangViewer\thumbs\` — 라이브러리 시리즈 썸네일 PNG 캐시 (6000개 넘으면 오래된 것부터 정리)
+- `<프로그램 폴더>\HwangViewer-library.db` — 있으면 `library.db` 대신 이 파일을 색인으로 쓴다 (`_open_library`, `_program_dir`; 열지 못하면 사용자별 색인으로). 썸네일 캐시는 항상 `%LOCALAPPDATA%`. `.gitignore`에 있음 (환자 이름·ID)
 
 ## 아키텍처 핵심 사항
 - PyQt6 기반 — QPixmap/QImage는 반드시 main thread에서 생성
@@ -161,8 +162,24 @@ v4.2.1 (2026-12-24) — `worklist-storage` 브랜치에서 스터디 라이브�
 - UID가 없는 파일은 폴더 단위로 `x-study-…`/`x-series-…`를 합성
 - 폴더 겹침: 같은 폴더(`exists`), 이미 등록된 폴더의 하위(`inside`), 상위 폴더 등록 시 하위 폴더 흡수(`merged`, 다시 읽지 않음)
 
+### 이동: 내보내기 / 가져오기
+- `root.rel` = 등록 폴더의 경로를 색인 파일이 있는 폴더 기준 상대 경로로도 저장 ('/' 구분, 다른 드라이브면 `''`, 기록 전이면 NULL → 열 때 채움). `ALTER TABLE`로 추가하므로 스키마 버전은 그대로
+- 색인을 열 때 `_follow_moved_roots()`: 저장된 절대 경로와 `색인 폴더 + rel`이 다를 때만 디스크를 확인해 폴더를 새 위치로 돌린다 (USB 드라이브 문자 변경, 폴더째 복사). 판단은 `_moved_with()`
+  - 새 위치는 **색인이 아는 파일이 거기 있을 때만** 믿는다 (`_holds`: 그 폴더의 파일 8개 중 과반이 같은 크기로 존재). 이름만 같은 폴더, 그리고 항상 존재하는 `.`/`..`을 잘못 잡지 않기 위함
+  - 색인 폴더 **옆/위**(`.`, `../…`)에 있던 폴더는 옛 경로가 남아 있으면 그대로 둔다
+  - 한 번도 스캔하지 않은 폴더는 색인 폴더 **아래**에 있을 때만 이름으로 따라간다
+  - 다른 등록 폴더와 겹치게 되면 옮기지 않는다 (`_overlaps`)
+  - 옮기지 않았으면 rel을 고치지 않는다 → 원래 PC에서 USB 사본을 한 번 열어 봐도 힌트가 남고, 다음에 다시 시도
+- `Library(path, set_aside=False)`: 프로그램 옆 파일을 열 때 사용. 색인이 아닌 파일이어도 옮기거나 새로 만들지 않고 예외 → 사용자별 색인으로 열고 상태바에 알림. `OperationalError`(잠김·읽기 전용)는 어느 경우에도 "손상"으로 치지 않는다
+- `Library.export_to(dest)`: SQLite backup으로 단일 파일 사본(`journal_mode=DELETE`), rel은 사본 위치 기준으로 다시 계산. DICOM은 복사하지 않는다
+- `Library.import_from(src)`: 다른 색인 파일을 (`-wal`까지 임시 폴더에 복사한 사본으로 읽어, 원본은 건드리지 않고) 지금 색인에 합친다 — 폴더(겹침 규칙은 `add_root` 그대로), 스키마 버전이 같으면 그 폴더의 색인 행(바로 목록에 보임, 이어지는 스캔은 바뀐 파일만), `study_user`(더 진행된 상태, ★는 OR, 태그는 합집합, 메모는 이쪽 것이 비었을 때만)
+- 화면: `⋯ → 라이브러리 내보내기… / 가져오기…` (`LibraryPage.export_library` / `import_library`). 내보내기 기본 폴더는 프로그램 폴더, 파일 이름은 `PORTABLE_NAME`
+- 프로그램 폴더로 내보내면 그 자리에서 그 파일로 갈아탄다 (`LibraryPage.use_library`). 다음 실행부터 그 파일이 열리므로, 갈아타지 않으면 그 사이에 입력한 메모가 옛 색인에만 남는다
+- 알려진 한계: UID 없는 파일의 합성 ID(`x-study-…`)는 절대 폴더 경로의 해시라, 폴더가 옮겨진 뒤 다시 읽히면 ID가 바뀌어 그 스터디의 상태·메모가 떨어진다
+- `build.bat`은 `dist`를 지우고 다시 만든다 → `dist`에 내보낸 라이브러리 파일도 지워진다
+
 ### 화면 (`hv_library_ui.py`)
-- 왼쪽: 빠른 보기(전체/오늘/최근 7일/미확인/★) + 폴더 목록(개수, 오프라인 표시), 스캔 진행, `+ 폴더 추가…`, `⋯`(전체 재스캔, 색인 다시 만들기, 라이브러리 데이터 모두 지우기)
+- 왼쪽: 빠른 보기(전체/오늘/최근 7일/미확인/★) + 폴더 목록(개수, 오프라인 표시), 스캔 진행, `+ 폴더 추가…`, `⋯`(전체 재스캔, 색인 다시 만들기, 내보내기/가져오기, 라이브러리 데이터 모두 지우기, 지금 쓰는 색인 파일 경로)
 - 위: 검색(여러 단어 AND, 이름·ID·설명·메모·태그 등), 기간 칩, 모달리티 칩(있는 것만)
 - 아래: 시리즈 썸네일(더블클릭 → 그 시리즈가 활성 패널), 상세(상태, ★, 태그, 메모 700 ms 자동 저장, 위치)
 - 키: `Enter`/더블클릭 열기, `Esc` 검색 지우기, 표에서 글자 입력 → 검색, `Ctrl+F`
@@ -203,4 +220,4 @@ v4.2.1 (2026-12-24) — `worklist-storage` 브랜치에서 스터디 라이브�
 - Hidden imports: pydicom, pydicom.pixels.decoders.*, pylibjpeg, libjpeg, openjpeg, numpy
 - Excludes: tkinter, matplotlib, scipy, pandas, PIL, PySide6, PyQt5
 - C extension / .pyd 추가 시 spec 파일도 같이 수정 필요
-- `hv_*.py`는 `dicom_viewer.py`가 import하므로 PyInstaller가 자동으로 포함 (spec 수정 불필요). 새 모듈이 들어간 EXE 빌드는 아직 Windows에서 확인하지 않음
+- `hv_*.py`는 `dicom_viewer.py`가 import하므로 PyInstaller가 자동으로 포함 (spec 수정 불필요). 새 모듈이 들어간 one-file EXE 빌드는 Windows에서 확인함 (2026-12-25)

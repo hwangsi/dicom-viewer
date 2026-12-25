@@ -331,5 +331,223 @@ class StorageTests(LibraryCase):
         self.assertEqual(lib.studies()[0]['comment'], 'still here')
 
 
+class PortableTests(LibraryCase):
+    """Export / import, and a library file that is moved with its folders."""
+
+    def setUp(self):
+        super().setUp()
+        # <tmp>/usb/HV            the program's folder; the library is exported here
+        # <tmp>/usb/HV/cases      a DICOM folder below it
+        # <tmp>/usb/DICOM         a DICOM folder beside it
+        self.usb = os.path.join(self.tmp, 'usb')
+        self.inner = os.path.join(self.usb, 'HV', 'cases')
+        self.beside = os.path.join(self.usb, 'DICOM')
+        self.uid_in, _ = write_study(os.path.join(self.inner, 'a'), series=[(1, 'Ax', 3)])
+        self.uid_out, _ = write_study(os.path.join(self.beside, 'b'), series=[(1, 'Ax', 2)])
+        for folder in (self.inner, self.beside):
+            self.lib.scan_root(self.add(folder))
+        self.lib.set_comment(self.uid_in, 'S6 lesion')
+        self.lib.set_flagged([self.uid_out], True)
+        self.exported = self.lib.export_to(
+            os.path.join(self.usb, 'HV', hv_library.PORTABLE_NAME))
+
+    def open(self, path):
+        lib = Library(path)
+        self.addCleanup(lib.close)
+        return lib
+
+    def test_export_is_one_complete_file(self):
+        self.assertEqual(sorted(os.listdir(os.path.dirname(self.exported))),
+                         sorted(['cases', hv_library.PORTABLE_NAME]))
+        lib = self.open(self.exported)
+        self.assertEqual({s['study_uid'] for s in lib.studies()}, {self.uid_in, self.uid_out})
+        self.assertEqual({r['path'] for r in lib.roots()}, {self.inner, self.beside})
+        with self.assertRaises(ValueError):
+            lib.export_to(self.exported)                   # onto itself
+
+    def test_moved_drive_is_followed(self):
+        moved = os.path.join(self.tmp, 'other-drive')
+        os.rename(self.usb, moved)                          # same layout, new location
+        lib = self.open(os.path.join(moved, 'HV', hv_library.PORTABLE_NAME))
+        self.assertEqual({r['path'] for r in lib.roots()},
+                         {os.path.join(moved, 'HV', 'cases'), os.path.join(moved, 'DICOM')})
+        by_uid = {s['study_uid']: s for s in lib.studies()}
+        self.assertEqual(by_uid[self.uid_in]['comment'], 'S6 lesion')
+        self.assertTrue(by_uid[self.uid_out]['flagged'])
+        for uid, st in by_uid.items():
+            files = lib.study_files(uid, st['locations'][0][0])
+            self.assertTrue(files and all(os.path.isfile(f) for f in files))
+        for r in lib.roots():                               # nothing has to be read again
+            res = lib.scan_root(r['id'])
+            self.assertEqual((res['read'], res['removed'], res['offline']), (0, 0, False))
+
+    def test_folder_beside_is_not_swapped_for_a_lookalike(self):
+        # Only the program folder is copied; DICOM stays where it was and an
+        # unrelated folder has the same name beside the copy.
+        there = os.path.join(self.tmp, 'pc2')
+        shutil.copytree(os.path.join(self.usb, 'HV'), os.path.join(there, 'HV'))
+        os.makedirs(os.path.join(there, 'DICOM', 'b'))
+        path = os.path.join(there, 'HV', hv_library.PORTABLE_NAME)
+        lib = Library(path)
+        self.assertEqual({r['path'] for r in lib.roots()},
+                         {os.path.join(there, 'HV', 'cases'), self.beside})
+        lib.close()
+
+        # Opening it there did not forget where the folder was relative to the
+        # file: once the original is gone and the real one is beside the copy
+        # (the stick on another PC), it is found.
+        shutil.rmtree(os.path.join(there, 'DICOM'))
+        shutil.copytree(self.beside, os.path.join(there, 'DICOM'))
+        shutil.rmtree(self.usb)
+        lib = Library(path)
+        self.assertEqual({r['path'] for r in lib.roots()},
+                         {os.path.join(there, 'HV', 'cases'), os.path.join(there, 'DICOM')})
+        lib.close()
+
+        # ...but a folder that only has the right name is not taken for it
+        shutil.rmtree(os.path.join(there, 'DICOM', 'b', 'S001'))
+        further = os.path.join(self.tmp, 'pc3')
+        shutil.copytree(there, further)
+        shutil.rmtree(there)
+        lib = self.open(os.path.join(further, 'HV', hv_library.PORTABLE_NAME))
+        self.assertEqual({r['path'] for r in lib.roots()},
+                         {os.path.join(further, 'HV', 'cases'), os.path.join(there, 'DICOM')})
+
+    def test_library_folder_itself_as_a_folder(self):
+        # rel '.' and '..' always exist next to a copied file: they must not
+        # be mistaken for the registered folder.
+        home = os.path.join(self.tmp, 'q', 'HV')
+        uid, _ = write_study(os.path.join(home, 's'), series=[(1, 'Ax', 2)])
+        lib = Library(os.path.join(home, 'lib.db'))
+        lib.scan_root(lib.add_root(home)[0])
+        lib.scan_root(lib.add_root(os.path.join(self.tmp, 'q2'))[0])     # rel '../../q2', empty
+        lib.close()
+        os.makedirs(os.path.join(self.tmp, 'r', 'deep'))
+        copy = os.path.join(self.tmp, 'r', 'deep', 'lib.db')
+        shutil.copy(os.path.join(home, 'lib.db'), copy)
+        lib = self.open(copy)
+        self.assertEqual({r['path'] for r in lib.roots()}, {home, os.path.join(self.tmp, 'q2')})
+        mine = self.open(os.path.join(self.tmp, 'pc2', 'library.db'))
+        res = mine.import_from(copy)
+        self.assertEqual({mine.root_path(r) for r in res['roots']},
+                         {home, os.path.join(self.tmp, 'q2')})
+        self.assertEqual([s['study_uid'] for s in mine.studies()], [uid])
+
+        # The folder really moved with the file (its indexed files are there):
+        # followed, while the empty one that has nothing to recognise stays.
+        lib.close()
+        shutil.copytree(os.path.join(home, 's'), os.path.join(self.tmp, 'r', 'deep', 's'))
+        shutil.rmtree(os.path.join(self.tmp, 'q'))
+        lib = self.open(copy)
+        self.assertEqual({r['path'] for r in lib.roots()},
+                         {os.path.join(self.tmp, 'r', 'deep'), os.path.join(self.tmp, 'q2')})
+
+    def test_moved_folder_never_lands_on_another_folder(self):
+        a, b = os.path.join(self.tmp, 'x', 'a'), os.path.join(self.tmp, 'x', 'a', 'b')
+        self.assertTrue(hv_library._overlaps(a, [b]))
+        self.assertTrue(hv_library._overlaps(b, [a]))
+        self.assertTrue(hv_library._overlaps(a.upper() if os.name == 'nt' else a, [a]))
+        self.assertFalse(hv_library._overlaps(a + '2', [a, b]))
+
+    def test_unusable_portable_file_is_left_alone(self):
+        path = os.path.join(self.tmp, 'bad', hv_library.PORTABLE_NAME)
+        os.makedirs(os.path.dirname(path))
+        with open(path, 'wb') as f:
+            f.write(b'this is not a sqlite file' * 100)
+        with self.assertRaises(sqlite3.DatabaseError):
+            Library(path, set_aside=False)
+        self.assertEqual(os.listdir(os.path.dirname(path)), [hv_library.PORTABLE_NAME])
+        with self.assertRaises(ValueError):
+            self.lib.import_from(path)
+        os.remove(path)                                     # no handle left on it
+
+    def test_import_sees_entries_still_in_the_wal(self):
+        src = Library(self.exported)                        # in use: WAL mode, not checkpointed
+        self.addCleanup(src.close)
+        src.set_comment(self.uid_out, 'typed a second ago')
+        before = sorted(os.listdir(os.path.dirname(self.exported)))
+        mine = self.open(os.path.join(self.tmp, 'pc2', 'library.db'))
+        mine.import_from(self.exported)
+        self.assertEqual({s['study_uid']: s['comment'] for s in mine.studies()}[self.uid_out],
+                         'typed a second ago')
+        self.assertEqual(sorted(os.listdir(os.path.dirname(self.exported))), before)
+
+    def test_folders_that_arrive_later_are_found(self):
+        there = os.path.join(self.tmp, 'pc2')
+        os.makedirs(os.path.join(there, 'HV'))
+        shutil.copy(self.exported, os.path.join(there, 'HV'))
+        shutil.copytree(self.beside, os.path.join(self.tmp, 'keep'))
+        shutil.rmtree(self.usb)                             # the original places are gone
+        path = os.path.join(there, 'HV', hv_library.PORTABLE_NAME)
+        lib = Library(path)
+        self.assertEqual({r['path'] for r in lib.roots()}, {self.inner, self.beside})
+        lib.refresh_online()
+        self.assertFalse(any(r['online'] for r in lib.roots()))
+        self.assertEqual(len(lib.studies()), 2)             # still listed
+        lib.close()
+
+        shutil.copytree(os.path.join(self.tmp, 'keep'), os.path.join(there, 'DICOM'))
+        lib = self.open(path)
+        self.assertEqual({r['path'] for r in lib.roots()},
+                         {self.inner, os.path.join(there, 'DICOM')})
+
+    def test_index_from_before_relative_paths(self):
+        self.lib.close()
+        conn = sqlite3.connect(self.lib.db_path)
+        conn.execute("ALTER TABLE root DROP COLUMN rel")
+        conn.commit()
+        conn.close()
+        lib = self.open(self.lib.db_path)
+        self.assertEqual({r['path'] for r in lib.roots()}, {self.inner, self.beside})
+        rels = [r[0] for r in lib._conn().execute("SELECT rel FROM root")]
+        self.assertTrue(all(rel and rel.startswith('..') for rel in rels), rels)
+
+    def test_import_merges_folders_index_and_entries(self):
+        moved = os.path.join(self.tmp, 'other-drive')
+        os.rename(self.usb, moved)
+        src = os.path.join(moved, 'HV', hv_library.PORTABLE_NAME)
+
+        mine = self.open(os.path.join(self.tmp, 'pc2', 'library.db'))
+        own_uid, _ = write_study(os.path.join(self.data, 'c'), series=[(1, 'Ax', 2)])
+        mine.scan_root(mine.add_root(self.data)[0])
+        mine.set_status([self.uid_in], hv_library.STATUS_DONE)   # known here before its files are
+        mine.set_tags(self.uid_in, 'HCC')
+
+        res = mine.import_from(src)
+        self.assertEqual(len(res['roots']), 2)
+        self.assertEqual(res['entries'], 2)
+        by_uid = {s['study_uid']: s for s in mine.studies()}       # listed before any scan
+        self.assertEqual(set(by_uid), {own_uid, self.uid_in, self.uid_out})
+        self.assertEqual(by_uid[self.uid_in]['comment'], 'S6 lesion')
+        self.assertEqual(by_uid[self.uid_in]['status'], hv_library.STATUS_DONE)
+        self.assertEqual(by_uid[self.uid_in]['tags'], 'HCC')
+        self.assertTrue(by_uid[self.uid_out]['flagged'])
+        self.assertEqual(by_uid[self.uid_in]['n_images'], 3)
+        for rid in res['roots']:
+            self.assertTrue(os.path.isdir(mine.root_path(rid)))
+            self.assertEqual(mine.scan_root(rid)['read'], 0)
+
+        again = mine.import_from(src)                              # nothing new the second time
+        self.assertEqual((again['roots'], again['entries']), ([], 0))
+        self.assertEqual(sorted(again['scan']), sorted(res['roots']))   # still rescanned
+        self.assertEqual(len(mine.roots()), 3)
+        self.assertEqual(sorted(os.listdir(os.path.dirname(src))),   # the source is as it was
+                         sorted(['cases', hv_library.PORTABLE_NAME]))
+
+    def test_import_rejects_other_files(self):
+        other = os.path.join(self.tmp, 'other.db')
+        conn = sqlite3.connect(other)
+        conn.execute("CREATE TABLE t(x)")
+        conn.commit()
+        conn.close()
+        with self.assertRaises(ValueError):
+            self.lib.import_from(other)
+        with self.assertRaises(ValueError):
+            self.lib.import_from(self.lib.db_path)
+        with self.assertRaises(OSError):
+            self.lib.import_from(os.path.join(self.tmp, 'missing.db'))
+        self.assertEqual(len(self.lib.roots()), 2)
+
+
 if __name__ == '__main__':
     unittest.main()
