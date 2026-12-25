@@ -21,7 +21,7 @@ from datetime import date, datetime, timedelta
 
 from PyQt6.QtCore import (
     Qt, QObject, pyqtSignal, QAbstractTableModel, QModelIndex,
-    QSortFilterProxyModel, QSize, QTimer, QUrl, QEvent, QRectF,
+    QSortFilterProxyModel, QSize, QTimer, QUrl, QEvent, QRect, QRectF,
     QItemSelectionModel,
 )
 from PyQt6.QtGui import (
@@ -1015,6 +1015,7 @@ class LibraryPage(QWidget):
         self.table.customContextMenuRequested.connect(self._study_menu)
         self.table.doubleClicked.connect(lambda _i: self.open_current())
         self.table.installEventFilter(self)
+        self._ime_tail = ''          # text being composed on the list, shown at the end of the search box
         self.table.selectionModel().selectionChanged.connect(
             lambda *_: self._select_timer.start())
 
@@ -2060,7 +2061,48 @@ class LibraryPage(QWidget):
         self.reload()
 
     # ── keys, drops ───────────────────────────────────────────
+    def _compose_search(self, commit, preedit):
+        """Text from an input method (Hangul, kana, pinyin...) typed on the
+        list goes to the end of the search box: what is finished (`commit`)
+        for good, what is still being composed (`preedit`) until the next
+        event replaces it.  The list is filtered while a syllable is composed."""
+        text = self.search.text()
+        if self._ime_tail and text.endswith(self._ime_tail):
+            text = text[:-len(self._ime_tail)]
+        text += commit + preedit
+        self._ime_tail = preedit
+        if text != self.search.text():
+            self.search.setText(text)
+        if commit and not preedit and self.window().focusWidget() is self.table:
+            # Nothing is being composed any more: carry on in the search box,
+            # as after a Latin letter.  Not earlier -- moving the focus while a
+            # syllable is composed would break it up.  (Not at all when the
+            # focus has gone elsewhere: that is what ended the composition.)
+            self.search.setFocus()
+
+    def _ime_rect(self):
+        """Where the search box's cursor is, in the list's coordinates: an
+        input method puts its candidate window there."""
+        r = self.search.cursorRect()
+        return QRect(self.table.mapFromGlobal(self.search.mapToGlobal(r.topLeft())), r.size())
+
     def eventFilter(self, obj, ev):
+        if obj is self.table:
+            # A list with nothing to edit switches the input method off, so
+            # the first Hangul key arrived as a Latin letter ("c" for "ㅊ").
+            # Keep it on, and put what is composed into the search box.
+            if ev.type() == QEvent.Type.InputMethodQuery:
+                asked = ev.queries()
+                if asked & Qt.InputMethodQuery.ImEnabled:
+                    ev.setValue(Qt.InputMethodQuery.ImEnabled, True)
+                if asked & Qt.InputMethodQuery.ImCursorRectangle:
+                    ev.setValue(Qt.InputMethodQuery.ImCursorRectangle, self._ime_rect())
+                ev.accept()
+                return True
+            if ev.type() == QEvent.Type.InputMethod:
+                self._compose_search(ev.commitString(), ev.preeditString())
+                ev.accept()
+                return True
         if ev.type() == QEvent.Type.KeyPress:
             key = ev.key()
             if obj is self.table:
@@ -2077,6 +2119,10 @@ class LibraryPage(QWidget):
                 if plain and text and text.isprintable() and not text.isspace():
                     self.search.setFocus()        # start typing = start searching
                     self.search.insert(text)
+                    return True
+                if key == Qt.Key.Key_Backspace and plain and self.search.text():
+                    self.search.setFocus()        # ...and take back what was typed here
+                    self.search.backspace()
                     return True
             elif obj is self.search:
                 if key in (Qt.Key.Key_Down, Qt.Key.Key_Return, Qt.Key.Key_Enter):

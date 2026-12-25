@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 try:
     from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QInputMethodEvent, QInputMethodQueryEvent
     from PyQt6.QtTest import QTest
     from PyQt6.QtWidgets import QApplication
     import hv_library_ui
@@ -148,6 +149,74 @@ class LibraryPageTests(unittest.TestCase):
         self.page.search.setText('nothing like this')
         self.pump(0.1)
         self.assertEqual(self.page.stack.currentIndex(), 2)   # "no studies match"
+
+    def compose(self, commit='', preedit=''):
+        """What an input method sends to the list while Hangul is typed."""
+        ev = QInputMethodEvent(preedit, [])
+        ev.setCommitString(commit)
+        QApplication.sendEvent(self.page.table, ev)
+        self.pump(0.02)
+
+    def test_hangul_typed_on_the_list_searches_from_the_first_letter(self):
+        page = self.page
+        page.window().activateWindow()
+        page.table.setFocus()
+        self.pump(0.1)
+        ask = QInputMethodQueryEvent(Qt.InputMethodQuery.ImEnabled)
+        QApplication.sendEvent(page.table, ask)              # the input method stays on for the list
+        self.assertTrue(ask.value(Qt.InputMethodQuery.ImEnabled))
+
+        # 김영희, as the Korean keyboard composes it: each event replaces the
+        # syllable in progress; a finished syllable comes with the next one.
+        for preedit in ('ㄱ', '기', '김'):
+            self.compose(preedit=preedit)
+            self.assertEqual(page.search.text(), preedit)
+        self.assertEqual(self.shown(), [self.kim])           # filtered while the syllable is composed
+        self.assertIs(page.focusWidget(), page.table)        # the focus has not moved: it would break the syllable
+        self.compose(commit='김', preedit='ㅇ')
+        self.assertEqual(page.search.text(), '김ㅇ')
+        self.compose(preedit='영')
+        self.assertIs(page.focusWidget(), page.table)
+        self.compose(commit='영')                            # finished (Space, Enter, another key...)
+        self.assertEqual(page.search.text(), '김영')
+        self.assertIs(page.focusWidget(), page.search)       # ...then on in the search box, as after "kim"
+        self.assertEqual(self.shown(), [self.kim])
+
+        # Some input methods finish the syllable first and start the next one
+        # in a second event: nothing is lost or doubled either way.
+        page.search.clear()
+        page.table.setFocus()
+        self.compose(preedit='이')
+        self.compose(commit='이')
+        self.compose(preedit='ㅊ')
+        self.compose(preedit='철')
+        self.compose(commit='철')
+        self.assertEqual(page.search.text(), '이철')
+        self.assertEqual(self.shown(), [self.lee])
+
+        # A syllable taken back with Backspace leaves nothing behind...
+        page.search.clear()
+        page.table.setFocus()
+        self.compose(preedit='ㅊ')
+        self.compose()
+        self.assertEqual(page.search.text(), '')
+        self.assertIs(page.focusWidget(), page.table)
+        self.assertEqual(len(self.shown()), 3)
+        # The composition ended because the focus went elsewhere (a click on
+        # the folder list): the text is kept, the focus is not pulled back.
+        page.search.clear()
+        page.table.setFocus()
+        self.compose(preedit='박')
+        page.tree.setFocus()
+        self.compose(commit='박')
+        self.assertEqual(page.search.text(), '박')
+        self.assertIs(page.focusWidget(), page.tree)
+        page.table.setFocus()
+        # ...and Backspace on the list takes back what was typed there.
+        page.search.setText('kim')
+        QTest.keyClick(page.table, Qt.Key.Key_Backspace)
+        self.assertEqual(page.search.text(), 'ki')
+        self.assertIs(page.focusWidget(), page.search)
 
     # ── opening ───────────────────────────────────────────────
     def test_enter_opens_the_study_and_marks_it_in_progress(self):
