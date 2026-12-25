@@ -28,7 +28,7 @@ from datetime import datetime
 
 from hv_dicom import pydicom, _is_image_header, _NON_DICOM_EXTS, _NON_DICOM_NAMES, _tag
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2      # 2: study_root.subdir
 
 STATUS_UNREAD = 0      # never opened
 STATUS_ACTIVE = 1      # opened, not finished
@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS study_root(
     study_uid TEXT    NOT NULL,
     root_id   INTEGER NOT NULL,
     n_files   INTEGER NOT NULL,
+    subdir    TEXT    NOT NULL DEFAULT '',
     PRIMARY KEY(study_uid, root_id));
 """
 
@@ -313,6 +314,19 @@ def _read_in_batches(paths, get_executor, discard_executor, is_cancelled, on_err
 # ─────────────────────────────────────────────────────────────
 #  Paths
 # ─────────────────────────────────────────────────────────────
+def _common_dir(lo, hi):
+    """The folder that holds every path sorting between lo and hi ('' = the
+    top).  The first and the last path of a sorted set share exactly the prefix
+    that all of them share, so two paths are enough."""
+    n = 0
+    for a, b in zip(lo, hi):
+        if a != b:
+            break
+        n += 1
+    cut = lo.rfind('/', 0, n)
+    return lo[:cut] if cut > 0 else ''
+
+
 def _norm_path(path):
     return os.path.normpath(os.path.abspath(os.path.expanduser(str(path))))
 
@@ -381,7 +395,9 @@ class Library:
         with conn:
             conn.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)")
             row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-            if row is not None and str(row[0]) != str(SCHEMA_VERSION):
+            old = None if row is None else str(row[0])
+            if old is not None and old != str(SCHEMA_VERSION) and not (
+                    old == '1' and self._upgrade_from_1(conn)):
                 # The index tables are a cache: drop them and let a rescan
                 # refill them.  root and study_user are kept.
                 for t in _INDEX_TABLES:
@@ -391,6 +407,21 @@ class Library:
             conn.executescript(_SCHEMA)
             conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
                          (str(SCHEMA_VERSION),))
+
+    def _upgrade_from_1(self, conn):
+        """Version 1 had no study_root.subdir.  It follows from the file rows,
+        so no file has to be read again.  False = could not, start over."""
+        try:
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(study_root)")]
+            if not cols:
+                return False
+            if 'subdir' not in cols:
+                conn.execute("ALTER TABLE study_root ADD COLUMN subdir TEXT NOT NULL DEFAULT ''")
+            for (rid,) in conn.execute("SELECT id FROM root").fetchall():
+                self._summarise_root(conn, rid)
+            return True
+        except sqlite3.Error:
+            return False
 
     # ── roots ─────────────────────────────────────────────────
     def roots(self):
@@ -582,13 +613,15 @@ class Library:
 
     @staticmethod
     def _summarise_root(conn, root_id):
-        """Recount which studies this folder holds."""
-        conn.execute("DELETE FROM study_root WHERE root_id=?", (root_id,))
-        conn.execute(
-            "INSERT INTO study_root(study_uid, root_id, n_files) "
-            "SELECT se.study_uid, f.root_id, COUNT(*) FROM file f "
+        """Recount which studies this folder holds, and where in it."""
+        rows = conn.execute(
+            "SELECT se.study_uid, COUNT(*), MIN(f.relpath), MAX(f.relpath) FROM file f "
             "JOIN series se ON se.series_uid = f.series_uid "
-            "WHERE f.root_id=? GROUP BY se.study_uid", (root_id,))
+            "WHERE f.root_id=? GROUP BY se.study_uid", (root_id,)).fetchall()
+        conn.execute("DELETE FROM study_root WHERE root_id=?", (root_id,))
+        conn.executemany(
+            "INSERT INTO study_root(study_uid, root_id, n_files, subdir) VALUES(?, ?, ?, ?)",
+            [(uid, root_id, n, _common_dir(lo, hi)) for uid, n, lo, hi in rows])
         conn.execute(
             "UPDATE root SET n_files=(SELECT COUNT(*) FROM file WHERE root_id=? "
             "AND series_uid IS NOT NULL) WHERE id=?", (root_id, root_id))
@@ -605,11 +638,17 @@ class Library:
 
     # ── queries ───────────────────────────────────────────────
     def studies(self):
-        """Every study that has files in at least one folder, as dicts."""
+        """Every study that has files in at least one folder, as dicts.
+
+        locations is [(root id, file count)]; subdirs maps a root id to the
+        folder below that root which holds the study's files ('' = the root
+        itself, '/'-separated)."""
         conn = self._conn()
-        locations = {}
-        for uid, rid, n in conn.execute("SELECT study_uid, root_id, n_files FROM study_root"):
+        locations, subdirs = {}, {}
+        for uid, rid, n, sub in conn.execute(
+                "SELECT study_uid, root_id, n_files, subdir FROM study_root"):
             locations.setdefault(uid, []).append((rid, n))
+            subdirs.setdefault(uid, {})[rid] = sub or ''
         out = []
         for (uid, name, pid, birth, sex, age, date, tm, desc, acc, inst, added,
              status, flagged, comment, tags, opened, n_series, mods) in conn.execute(
@@ -637,6 +676,7 @@ class Library:
                 'n_series': n_series or 0,
                 'modalities': sorted(m for m in (mods or '').split(',') if m),
                 'locations': locs,
+                'subdirs': subdirs.get(uid, {}),
                 'n_images': max(n for _rid, n in locs),
             })
         return out

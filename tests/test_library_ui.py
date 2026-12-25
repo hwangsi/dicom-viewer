@@ -237,6 +237,139 @@ class LibraryPageTests(unittest.TestCase):
         self.pump(0.2)
         self.assertEqual(self.page.tags.text(), 'nodule, ')
 
+    def test_enter_opens_every_selected_study_the_focused_one_last(self):
+        self.page.table.selectAll()
+        cur = self.page.proxy.mapFromSource(
+            self.page.model.index(self.page.model.row_of(self.lee), 0))
+        self.page.table.selectionModel().setCurrentIndex(
+            cur, self.page.table.selectionModel().SelectionFlag.NoUpdate)
+        self.pump(0.2)
+        QTest.keyClick(self.page.table, Qt.Key.Key_Return)
+        self.pump(0.1)
+        keys = [key.split('@')[0] for _paths, key, _series in self.opened]
+        self.assertEqual(sorted(keys), sorted(f"study:{u}" for u in (self.kim, self.lee, self.old)))
+        self.assertEqual(keys[-1], f"study:{self.lee}")
+        self.assertTrue(all(self.stored(u)['status'] == hv_library.STATUS_ACTIVE
+                            for u in (self.kim, self.lee, self.old)))
+
+    # ── folder hierarchy ──────────────────────────────────────
+    def source(self, view):
+        """The source-tree item of a view, looking only at what is filled in."""
+        def walk(item):
+            if item.data(0, Qt.ItemDataRole.UserRole) == view:
+                return item
+            for i in range(item.childCount()):
+                found = walk(item.child(i))
+                if found is not None:
+                    return found
+            return None
+        tree = self.page.tree
+        for i in range(tree.topLevelItemCount()):
+            found = walk(tree.topLevelItem(i))
+            if found is not None:
+                return found
+        return None
+
+    def below(self, item):
+        return [(item.child(i).text(0), item.child(i).text(1)) for i in range(item.childCount())]
+
+    def add_research_folder(self):
+        base = os.path.join(self.tmp, 'research')
+        uids = {}
+        for group, case in (('benign', 'case 2'), ('benign', 'case 10'), ('cancer', 'case 9')):
+            uids[case], _ = write_study(os.path.join(base, group, case),
+                                        series=[(1, 'T2', 2), (2, 'ADC', 2)],
+                                        patient_name='ANON', patient_id=case, modality='MR',
+                                        study_date=_day(5))
+        self.page.add_folders([base])
+        self.wait_idle()
+        rid = next(r['id'] for r in self.lib.roots() if r['path'].endswith('research'))
+        return rid, uids
+
+    def test_subfolders_are_listed_and_filter_the_list(self):
+        rid, uids = self.add_research_folder()
+        root = self.source(('root', rid))
+        self.assertEqual(root.text(1), '3')
+        self.assertEqual(self.below(root), [])            # filled in when opened
+        root.setExpanded(True)
+        self.pump(0.05)
+        self.assertEqual(self.below(root), [('benign', '2'), ('cancer', '1')])
+
+        benign = self.source(('dir', rid, 'benign'))
+        self.page.tree.setCurrentItem(benign)
+        self.pump(0.1)
+        self.assertEqual(sorted(self.shown()), sorted([uids['case 2'], uids['case 10']]))
+        benign.setExpanded(True)
+        self.pump(0.05)
+        self.assertEqual(self.below(benign), [('case 2', '1'), ('case 10', '1')])   # 2 before 10
+
+        self.page.tree.setCurrentItem(self.source(('dir', rid, 'benign/case 10')))
+        self.pump(0.1)
+        self.assertEqual(self.shown(), [uids['case 10']])
+        self.select(uids['case 10'])
+        self.page.open_current()                          # opened from the folder it is shown in
+        self.assertTrue(self.opened[-1][1].endswith(f"@{rid}"))
+
+        # A rescan rebuilds the tree: what was open stays open, the choice stays.
+        self.page.rescan()
+        self.wait_idle()
+        self.assertEqual(self.page._view, ('dir', rid, 'benign/case 10'))
+        self.assertEqual(self.page.tree.currentItem().text(0), 'case 10')
+        self.assertEqual(self.below(self.source(('root', rid))), [('benign', '2'), ('cancer', '1')])
+        self.assertEqual(self.shown(), [uids['case 10']])
+
+        # The folder goes away: fall back to the registered folder.
+        shutil.rmtree(os.path.join(self.tmp, 'research', 'benign', 'case 10'))
+        self.page.rescan()
+        self.wait_idle()
+        self.assertEqual(self.page._view, ('root', rid))
+        self.assertEqual(sorted(self.shown()), sorted([uids['case 2'], uids['case 9']]))
+
+    def test_a_long_folder_tree_stays_where_it_was_scrolled(self):
+        base = os.path.join(self.tmp, 'many')
+        for k in range(1, 46):
+            write_study(os.path.join(base, f"case {k}"), series=[(1, 'A', 1), (2, 'B', 1)],
+                        patient_id=f"M{k}", study_date=_day(8))
+        self.page.add_folders([base])
+        self.wait_idle()
+        rid = next(r['id'] for r in self.lib.roots() if r['path'].endswith('many'))
+        self.source(('root', rid)).setExpanded(True)
+        self.pump(0.1)
+        bar = self.page.tree.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 0)
+        bar.setValue(bar.maximum())
+        self.pump(0.05)
+        where = bar.value()
+        self.page.reload()                                # as a scan in progress does
+        self.assertEqual(bar.value(), where)
+        self.pump(0.1)
+        self.assertEqual(bar.value(), where)
+        self.select(self.kim)
+        self.page._on_status_clicked(hv_library.STATUS_DONE)     # rebuilds the counts
+        self.pump(0.1)
+        self.assertEqual(bar.value(), where)
+
+    def test_series_folders_are_not_listed_below_a_study(self):
+        rid = self.lib.roots()[0]['id']
+        root = self.source(('root', rid))
+        root.setExpanded(True)
+        self.pump(0.05)
+        self.assertEqual([name for name, _n in self.below(root)], ['kim', 'lee', 'old'])
+        kim = self.source(('dir', rid, 'kim'))            # two series folders inside
+        self.assertEqual(kim.childIndicatorPolicy(),
+                         kim.ChildIndicatorPolicy.DontShowIndicatorWhenChildless)
+        self.assertEqual(kim.childCount(), 0)
+
+    def test_folder_names_are_shown_and_searchable(self):
+        rid, uids = self.add_research_folder()
+        row = next(r for r in self.page.model.rows if r['study_uid'] == uids['case 9'])
+        self.assertEqual(row['loc_text'], 'research › cancer › case 9')
+        self.assertTrue(row['loc_tip'].endswith(os.path.join('research', 'cancer', 'case 9')))
+        self.page.tree.setCurrentItem(self.source(('quick', 'all')))
+        self.page.search.setText('cancer')
+        self.pump(0.1)
+        self.assertEqual(self.shown(), [uids['case 9']])
+
     # ── folders ───────────────────────────────────────────────
     def test_remove_rebuild_and_wipe(self):
         self.select(self.kim)

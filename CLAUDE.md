@@ -1,14 +1,14 @@
 # Hwang Viewer — Claude Code Context
 
 ## 현재 버전
-v4.2.1 (2026-12-24) — `worklist-storage` 브랜치에서 스터디 라이브러리(worklist) 개발 중, 1단계(스터디 목록) 구현됨
+v4.2.1 (2026-12-24) — `worklist-storage` 브랜치에서 스터디 라이브러리(worklist) 개발 중. 1단계(스터디 목록, 폴더 계층)와 뷰어 스터디 탭 구현됨
 
 ## 파일
-- `dicom_viewer.py` : 메인 창과 뷰어 (5745 lines). `__main__`으로 실행되므로 다른 모듈이 여기서 import할 수 없음
+- `dicom_viewer.py` : 메인 창과 뷰어 (6227 lines). `__main__`으로 실행되므로 다른 모듈이 여기서 import할 수 없음
 - `hv_dicom.py` : Qt 없는 DICOM 헬퍼 (헤더·픽셀 읽기, 후보 파일 수집, 태그 텍스트). 워커 프로세스가 import하는 모듈
 - `hv_library.py` : 스터디 라이브러리 색인 (SQLite, Qt 없음)
 - `hv_library_ui.py` : 라이브러리 화면 (`LibraryPage`, `LibraryScanner`, 문자열 표 `STRINGS`)
-- `tests/` : `python -m unittest discover -s tests` — 합성 DICOM만 사용 (`tests/make_dicom.py`)
+- `tests/` : `python -m unittest discover -s tests` — 합성 DICOM만 사용 (`tests/make_dicom.py`). `test_library.py`(색인), `test_library_ui.py`(라이브러리 화면), `test_viewer_tabs.py`(실제 메인 창의 탭; `LOCALAPPDATA`/`APPDATA`를 임시 폴더로 돌려 놓고 띄움)
 - `HwangViewer.spec` : PyInstaller 빌드 스펙 (`HWANG_BUILD_MODE=onedir`이면 폴더형 빌드)
 - `build.bat` : 가상환경 생성 + 의존성 설치 + PyInstaller 빌드 자동화 (`build.bat onedir` 지원)
 - `.gitattributes` : `*.bat`를 항상 CRLF로 체크아웃 (cmd의 LF 라벨 파싱 문제 방지)
@@ -23,9 +23,10 @@ v4.2.1 (2026-12-24) — `worklist-storage` 브랜치에서 스터디 라이브�
 [TIMER] 전체 로딩:           2.953s  (총 320개 파일, 8시리즈)
 ```
 
-## 로딩 파이프라인 (`_load_path` → `_load_candidates`, ~line 5048)
+## 로딩 파이프라인 (`_load_path` → `_load_candidates` → `_load_into_tab`, ~line 5258)
 
-`_load_path(path)`는 0단계(후보 수집)만 하고 `_load_candidates(candidates, cache_key)`가 1~4단계를 돈다.
+`_load_path(path)`는 0단계(후보 수집)만 하고 `_load_candidates(candidates, cache_key, source)`가 재진입을 막은 뒤 `_load_into_tab`에서 1~4단계를 돈다.
+1단계(헤더 스캔)가 성공한 뒤에야 들어갈 탭을 정하고 화면을 바꾼다 — 그때까지 사용자는 보던 화면을 그대로 본다. `source`가 이미 열린 탭과 같고 파일 수도 같으면 다시 읽지 않고 그 탭으로 간다.
 라이브러리에서 스터디를 열 때는 색인이 준 파일 목록으로 `_load_candidates`를 바로 부른다 (0단계 없음).
 
 ### 0단계 — 후보 파일 수집 (`_collect_dicom_candidates`, hv_dicom.py:142)
@@ -34,7 +35,7 @@ v4.2.1 (2026-12-24) — `worklist-storage` 브랜치에서 스터디 라이브�
 - `.dcm`이 있으면 `.dcm`만, 없으면 `_NON_DICOM_EXTS`/`_NON_DICOM_NAMES`(exe, dll, inf, html, DICOMDIR 등)를 뺀 전체
 - 점(.)으로 시작하는 파일 제외
 
-### 1단계 — 헤더 스캔 (`_scan_headers`, line 4572)
+### 1단계 — 헤더 스캔 (`_scan_headers`, line 4767)
 - 워커 풀(`_get_pool`, line 80)에 배치 단위(4~64개)로 제출, 결과는 입력(경로 정렬) 순서 유지
 - `_read_dicom_header()`가 `_is_image_header()`로 비DICOM/DICOMDIR 거부 (force=True가 아무 파일이나 읽어버리는 문제)
 - 8개 이하 파일, 또는 워커가 안 떠 있는데 100개 미만이면 메인 프로세스에서 직접 읽음
@@ -44,7 +45,7 @@ v4.2.1 (2026-12-24) — `worklist-storage` 브랜치에서 스터디 라이브�
 ### 2단계 — 시리즈 그룹핑 ✅ 빠름
 - SeriesInstanceUID 기준 그룹핑 + InstanceNumber 정렬
 
-### 3단계 — 썸네일 생성 (`_make_thumbnails`, line 4608) ✅ 병렬
+### 3단계 — 썸네일 생성 (`_make_thumbnails`, line 4803) ✅ 병렬
 - 워커 풀에서 `_thumbnail_gray8()`(hv_dicom.py:85)이 중간 슬라이스를 디코딩해 Grayscale8 bytes 반환
 - QPixmap 변환(`_gray8_to_pixmap`)만 메인 스레드
 
@@ -60,7 +61,7 @@ v4.2.1 (2026-12-24) — `worklist-storage` 브랜치에서 스터디 라이브�
 - 종료 시 `aboutToQuit` → `_shutdown_pools()`
 
 ## 스크롤 미리읽기 (DicomPanel)
-- `_render()` 성공 후 `_request_prefetch()` → 이벤트 루프가 비면 `_schedule_prefetch()` (line 1486)
+- `_render()` 성공 후 `_request_prefetch()` → 이벤트 루프가 비면 `_schedule_prefetch()` (line 1553)
 - 진행 방향으로 4장, 반대로 2장 (로드 직후 첫 렌더는 ±1장만), DWI b-value 필터 순서 존중
 - `ThreadPoolExecutor`(2~4 스레드) — 디코더(openjpeg/libjpeg/numpy)가 GIL을 놓으므로 스레드로 충분
 - 캐시: 패널당 40장 또는 192 MB, 현재 슬라이스에서 먼 것부터 제거 (`_cache_put`)
@@ -91,27 +92,29 @@ v4.2.1 (2026-12-24) — `worklist-storage` 브랜치에서 스터디 라이브�
 
 | 클래스 | Line | 역할 |
 |--------|------|------|
-| `LocaleManager` | 874 | i18n 싱글톤 (한국어, 영어, 스페인어, 일본어, 중국어) |
-| `GroupSyncManager` | 1061 | 멀티패널 슬라이스 동기화 관리 |
-| `AutoSizeLabel` | 1240 | 동적 폰트 크기 자동 조정 라벨 |
-| `DicomPanel` | 1287 | 단일 슬라이스 뷰어 (W/L, 줌, 팬, 어노테이션) |
-| `BValueOverlay` | 3059 | DWI b-value 필터 오버레이 |
-| `SyncBadge` | 3153 | 패널별 그룹 동기화 뱃지 (클릭으로 토글) |
-| `ViewerGrid` | 3203 | 멀티패널 레이아웃 그리드 |
-| `_AreaSelector` | 3751 | ROI 영역 선택 위젯 (Ctrl+Alt+C) |
-| `_LayoutPicker` | 3843 | 레이아웃 선택 다이얼로그 |
-| `SeriesSidebar` | 3943 | 왼쪽 사이드바 (시리즈 목록 + 썸네일) |
-| `LoadingWindow` | 4108 | 4단계 진행 상황 표시 스플래시 화면 |
-| `DicomViewer` | 4215 | 메인 윈도우 (QMainWindow). 중앙은 `QStackedWidget`(뷰어 / 라이브러리) |
+| `LocaleManager` | 941 | i18n 싱글톤 (한국어, 영어, 스페인어, 일본어, 중국어) |
+| `GroupSyncManager` | 1128 | 멀티패널 슬라이스 동기화 관리 (탭마다 하나) |
+| `AutoSizeLabel` | 1307 | 동적 폰트 크기 자동 조정 라벨 |
+| `DicomPanel` | 1354 | 단일 슬라이스 뷰어 (W/L, 줌, 팬, 어노테이션) |
+| `BValueOverlay` | 3124 | DWI b-value 필터 오버레이 |
+| `SyncBadge` | 3218 | 패널별 그룹 동기화 뱃지 (클릭으로 토글) |
+| `ViewerGrid` | 3268 | 멀티패널 레이아웃 그리드 (탭마다 하나) |
+| `_AreaSelector` | 3816 | ROI 영역 선택 위젯 (Ctrl+Alt+C) |
+| `_LayoutPicker` | 3908 | 레이아웃 선택 다이얼로그 |
+| `SeriesSidebar` | 4008 | 왼쪽 사이드바 (시리즈 목록 + 썸네일, 탭마다 하나) |
+| `LoadingWindow` | 4173 | 4단계 진행 상황 표시 스플래시 화면 |
+| `_StudyTabBar` | 4283 | 페이지 위 탭 줄 (라이브러리 + 열린 스터디), 가운데 클릭으로 닫기 |
+| `_ViewerSession` | 4305 | 뷰어 탭 하나: 자기 `SeriesSidebar` + `ViewerGrid` + `GroupSyncManager` + 시리즈 목록 |
+| `DicomViewer` | 4365 | 메인 윈도우 (QMainWindow). 중앙은 탭 줄 + `QStackedWidget`(라이브러리 / 탭별 뷰어 페이지) |
 
 `hv_library.py` / `hv_library_ui.py`
 
 | 클래스 | 위치 | 역할 |
 |--------|------|------|
-| `Library` | hv_library.py:328 | SQLite 색인: 폴더 등록, 스캔, 스터디·시리즈 조회, 상태/메모/태그 |
-| `LibraryScanner` | hv_library_ui.py:499 | 백그라운드 스캔 스레드 (등록 폴더를 차례로 색인, Qt 시그널로 진행 보고) |
-| `_StudyModel` / `_StudyProxy` | hv_library_ui.py:589 / 690 | 스터디 표 모델, 검색·기간·모달리티·보기 필터와 정렬 |
-| `LibraryPage` | hv_library_ui.py:735 | 라이브러리 화면 (소스 트리, 검색, 스터디 표, 시리즈 썸네일, 상세) |
+| `Library` | hv_library.py:342 | SQLite 색인: 폴더 등록, 스캔, 스터디·시리즈 조회, 상태/메모/태그 |
+| `LibraryScanner` | hv_library_ui.py:550 | 백그라운드 스캔 스레드 (등록 폴더를 차례로 색인, Qt 시그널로 진행 보고) |
+| `_StudyModel` / `_StudyProxy` | hv_library_ui.py:640 / 741 | 스터디 표 모델, 검색·기간·모달리티·보기 필터와 정렬 |
+| `LibraryPage` | hv_library_ui.py:789 | 라이브러리 화면 (소스 트리, 검색, 스터디 표, 시리즈 썸네일, 상세) |
 
 ## 주요 함수 위치
 
@@ -126,24 +129,44 @@ v4.2.1 (2026-12-24) — `worklist-storage` 브랜치에서 스터디 라이브�
 | `_discard_pool_if()` | 131 | 라이브러리 스캐너가 쓰던 풀이 깨졌을 때만 버림 |
 | `_app_data_dir()` / `_local_data_dir()` | 163 / 174 | 설정·로그 폴더 / 색인·썸네일 폴더 |
 | `_log()` / `_install_crash_logging()` | 189 / 211 | 로그, 크래시 로그 |
-| `DicomPanel.load_series()` | 1353 | 패널에 시리즈 로드, 픽셀 캐시·W/L 초기화 |
-| `DicomPanel._get_pixel()` | 1417 | 캐시 → prefetch 결과 → 디스크 순으로 픽셀 확보 |
-| `DicomPanel._schedule_prefetch()` | 1486 | 주변 슬라이스 미리읽기 |
-| `DicomPanel._render()` | 1536 | 현재 슬라이스 QPixmap 렌더 |
-| `ViewerGrid.load_multi_series()` | 3494 | 여러 패널에 시리즈 분배 |
-| `DicomViewer._scan_headers()` | 4572 | 1단계 헤더 스캔 |
-| `DicomViewer._make_thumbnails()` | 4608 | 3단계 144×144 썸네일 (병렬) |
-| `DicomViewer._load_path()` / `_load_candidates()` | 5048 / 5065 | 경로 열기(0단계) / 1~4단계 오케스트레이터 |
-| `DicomViewer.toggle_library()` / `_show_library()` | 5182 / 5186 | 라이브러리 ↔ 뷰어 전환 (`W`) |
-| `DicomViewer._open_from_library()` / `start_library()` | 5222 / 5249 | 라이브러리에서 스터디 열기 / 시작 시 화면 선택 + 백그라운드 재스캔 |
-| `read_index_record()` | hv_library.py:169 | 워커용 색인 레코드 읽기 (필요한 태그만) |
-| `Library.add_root()` / `scan_root()` | hv_library.py:410 / 479 | 폴더 등록 (겹침 처리) / 증분 스캔 |
-| `Library.studies()` / `study_files()` | hv_library.py:607 / 685 | 목록용 스터디 행 / 열 파일 목록 (SOP UID 중복 제거) |
-| `LibraryPage.reload()` / `open_current()` / `add_folders()` | hv_library_ui.py:1115 / 1498 / 1587 | 목록 새로고침 / 선택 스터디 열기 / 폴더 등록 + 스캔 |
+| `DicomPanel.load_series()` | 1420 | 패널에 시리즈 로드, 픽셀 캐시·W/L 초기화 |
+| `DicomPanel._get_pixel()` | 1484 | 캐시 → prefetch 결과 → 디스크 순으로 픽셀 확보 |
+| `DicomPanel._schedule_prefetch()` | 1553 | 주변 슬라이스 미리읽기 |
+| `DicomPanel._render()` | 1603 | 현재 슬라이스 QPixmap 렌더 |
+| `ViewerGrid.load_multi_series()` | 3559 | 여러 패널에 시리즈 분배 |
+| `DicomViewer._scan_headers()` | 4767 | 1단계 헤더 스캔 |
+| `DicomViewer._make_thumbnails()` | 4803 | 3단계 144×144 썸네일 (병렬) |
+| `DicomViewer._load_path()` / `_load_candidates()` / `_load_into_tab()` | 5258 / 5278 / 5297 | 경로 열기(0단계) / 재진입 방지 / 1~4단계 + 탭 선택 |
+| `DicomViewer.toggle_library()` / `_show_library()` | 5429 / 5433 | 라이브러리 ↔ 현재 뷰어 탭 전환 (`W`) |
+| `DicomViewer._new_session()` / `_tab_for_load()` / `_activate_session()` / `_close_session()` | 5461 / 5546 / 5580 / 5632 | 탭 만들기 / 로드가 들어갈 탭 고르기 / 현재 탭 바꾸기 / 탭 닫기 |
+| `DicomViewer._name_session()` / `_make_room_for_tab()` | 5514 / 5561 | 탭 제목·툴팁 / 탭 수 상한에서 오래된 탭 닫기 제안 |
+| `DicomViewer._open_from_library()` / `start_library()` | 5697 / 5724 | 라이브러리에서 스터디 열기 / 시작 시 화면 선택 + 백그라운드 재스캔 |
+| `DicomViewer._open_dropped()` | 6156 | 드롭: 폴더 여러 개면 탭 하나씩, 아니면 첫 항목 |
+| `read_index_record()` | hv_library.py:170 | 워커용 색인 레코드 읽기 (필요한 태그만) |
+| `_common_dir()` | hv_library.py:317 | 정렬상 첫·끝 경로로 스터디의 공통 폴더 계산 |
+| `Library.add_root()` / `scan_root()` | hv_library.py:441 / 510 | 폴더 등록 (겹침 처리) / 증분 스캔 |
+| `Library.studies()` / `study_files()` | hv_library.py:640 / 725 | 목록용 스터디 행 / 열 파일 목록 (SOP UID 중복 제거) |
+| `_dir_tree()` / `LibraryPage._attach_dirs()` | hv_library_ui.py:454 / 1247 | 하위 폴더 트리 만들기 / 펼칠 때만 항목 생성 |
+| `LibraryPage.reload()` / `open_selected()` / `add_folders()` | hv_library_ui.py:1174 / 1617 / 1724 | 목록 새로고침 / 선택 스터디 열기(여러 개면 탭 하나씩) / 폴더 등록 + 스캔 |
+
+## 뷰어 탭 (여러 스터디 동시에 열기)
+
+중앙 위젯 = 탭 줄(`_StudyTabBar`) + `QStackedWidget`. 탭은 `📚 라이브러리` 하나와 열린 스터디마다 하나.
+
+- 탭 하나 = `_ViewerSession` 하나 = 자기 사이드바·그리드·동기화 관리자. 상태를 저장/복원하지 않고 **위젯을 그대로 둔 채 페이지만 바꾼다** → 레이아웃, W/L, 줌, 팬, 어노테이션, b-value 필터, 동기화 그룹이 탭마다 그대로 남는다
+- `DicomViewer.viewer_grid` / `sidebar` / `sync_manager` / `_series_list` / `_series_page`는 **현재 탭(`self._session`)으로 가는 property**다. 기존 코드는 이름 그대로 쓰면 현재 탭에 작용한다. 다른 탭을 건드리려면 `session.grid` 등을 직접 쓴다
+- 스터디가 없을 때는 닫을 수 없는 빈 탭("뷰어") 하나가 있다(`source is None`). 첫 로드는 새 탭을 만들지 않고 이 탭을 채운다. 마지막 탭을 닫으면 빈 탭이 다시 생기고, 등록된 폴더가 있으면 라이브러리로 돌아간다
+- 같은 것을 다시 열면(`source` 일치 + 파일 수 일치) 새로 읽지 않고 그 탭으로 이동. 파일 수가 달라졌으면 같은 탭에 다시 로드
+- 뒤로 간 탭은 `release_pixels()`로 픽셀 캐시를 비운다 (화면에 떠 있던 QPixmap은 유지). 헤더와 썸네일은 탭이 열려 있는 동안 메모리에 남으므로 `_MAX_STUDY_TABS = 10` 상한. 상한에서는 가장 오래 안 본 탭을 닫을지 묻는다
+- 로딩 중(`self._loading`)에는 다른 로드, 다른 뷰어 탭으로 전환, 탭 닫기를 막는다. 로딩이 `processEvents()`를 돌리기 때문에, 그 사이 `self._session`이 바뀌면 영상이 다른 환자 탭에 들어간다. **로딩 경로에 새 코드를 넣을 때 `self._session`이 중간에 바뀌지 않는다는 이 전제를 깨지 말 것**
+- 새 탭은 직전 탭의 오버레이 표시(T)와 Cross-reference 상태를 이어받는다. 레이아웃은 사용자가 직접 고른 경우(`layout_chosen`, `_change_layout`에서 설정)에만 이어받고, 아니면 시리즈 수로 자동 선택
+- 탭 줄은 `NoFocus` — 방향키는 항상 활성 패널의 슬라이스 이동
+- 단축키: `Ctrl+W` 탭 닫기, `Ctrl+Tab`/`Ctrl+PgDn` 다음, `Ctrl+Shift+Tab`/`Ctrl+PgUp` 이전. 탭 가운데 클릭 = 닫기, 우클릭 메뉴 = 닫기/다른 탭 닫기/모두 닫기
+- 탭 문자열(`tab_*`, `status_tab_switched`, `status_loading_busy`)은 `dicom_viewer.py`의 `_TRANSLATIONS`에 5개 언어로 있음
 
 ## 스터디 라이브러리 (worklist)
 
-`W` 키 또는 툴바 `📚 Library`로 같은 창 안에서 라이브러리 ↔ 뷰어를 오간다. 등록된 폴더가 있고 명령줄 경로가 없으면 라이브러리 화면으로 시작한다.
+`W` 키, 툴바 `📚 Library`, 또는 탭 줄의 `📚 라이브러리` 탭으로 같은 창 안에서 라이브러리 ↔ 뷰어를 오간다. 등록된 폴더가 있고 명령줄 경로가 없으면 라이브러리 화면으로 시작한다.
 
 ### 원칙
 - **폴더** = 사용자의 DICOM 폴더를 제자리에서 색인만 한다. 절대 수정·이동·삭제하지 않는다. "목록에서 제거"도 색인만 지운다
@@ -154,7 +177,9 @@ v4.2.1 (2026-12-24) — `worklist-storage` 브랜치에서 스터디 라이브�
 - 로그(`[LIBRARY] scan folder #<id>: …`)에는 개수와 시간만 쓴다. 환자 이름·ID·경로를 로그에 쓰지 않는다
 
 ### 색인 (`hv_library.py`)
-- 테이블: `root`(등록 폴더), `file`(root_id + 상대경로, size, mtime_ns, SOP/Series UID — series_uid가 NULL이면 "DICOM 아님"으로 기억), `series`, `study`, `study_root`(스터디가 어느 폴더에 몇 장), `study_user`, `meta`
+- 테이블: `root`(등록 폴더), `file`(root_id + 상대경로, size, mtime_ns, SOP/Series UID — series_uid가 NULL이면 "DICOM 아님"으로 기억), `series`, `study`, `study_root`(스터디가 어느 폴더에 몇 장, 그 안의 어느 하위 폴더 `subdir`), `study_user`, `meta`
+- `SCHEMA_VERSION = 2` (2에서 `study_root.subdir` 추가). 1 → 2는 `_upgrade_from_1`이 파일을 다시 읽지 않고 기존 `file` 행에서 계산한다. 그 밖의 버전 불일치는 색인 테이블을 비우고 재스캔
+- `subdir` = 그 폴더 안에서 스터디 파일 전체의 공통 폴더('/' 구분, '' = 등록 폴더 자체). `_summarise_root`가 스터디별 `MIN(relpath)`/`MAX(relpath)`만으로 계산한다(정렬상 첫·끝 문자열의 공통 접두사 = 전체의 공통 접두사). 시리즈가 하나뿐인 스터디는 그 시리즈 폴더가 `subdir`이 되고, 파일이 여러 가지에 흩어진 스터디는 공통 조상이 된다
 - SQLite WAL + `synchronous=NORMAL`, 스레드마다 연결 하나 (`threading.local`), 쓰기 트랜잭션은 짧게
 - 증분 스캔: `os.scandir`로 (크기, mtime)만 비교해 바뀐 파일만 읽음. 폴더별로 `.dcm`이 있으면 `.dcm`만. 400개마다 커밋, 2000개마다 화면 갱신
 - 읽기는 뷰어와 같은 워커 풀을 32개 묶음으로, 동시에 워커 수만큼만 제출 (폴더 열기가 굶지 않게). 풀이 깨지면 스캔 스레드에서 직접 읽음
@@ -163,9 +188,11 @@ v4.2.1 (2026-12-24) — `worklist-storage` 브랜치에서 스터디 라이브�
 
 ### 화면 (`hv_library_ui.py`)
 - 왼쪽: 빠른 보기(전체/오늘/최근 7일/미확인/★) + 폴더 목록(개수, 오프라인 표시), 스캔 진행, `+ 폴더 추가…`, `⋯`(전체 재스캔, 색인 다시 만들기, 라이브러리 데이터 모두 지우기)
+- 폴더 계층: 등록 폴더를 펼치면 스터디가 들어 있는 하위 폴더가 디스크 구조 그대로(스터디 폴더까지, 그 아래 시리즈 폴더는 제외) 자연 정렬로 나온다. 보기 키는 `('quick', key)` / `('root', id)` / `('dir', id, 'a/b')`. 하위 항목은 펼칠 때만 만든다(`_attach_dirs` → `_fill_dirs`, 노드는 `_DirNode`), 펼친 상태는 `_expanded`에 두고 목록을 다시 만들 때 복원. 하위 폴더는 등록 대상이 아니라 필터일 뿐이다(우클릭: 다시 스캔 = 등록 폴더 전체, 탐색기에서 열기)
+- 위치 열과 검색에 하위 폴더 이름이 들어간다 (`등록폴더 › 하위 › 폴더`) — 익명화돼 환자 이름이 같은 데이터도 폴더 이름으로 찾을 수 있다
 - 위: 검색(여러 단어 AND, 이름·ID·설명·메모·태그 등), 기간 칩, 모달리티 칩(있는 것만)
 - 아래: 시리즈 썸네일(더블클릭 → 그 시리즈가 활성 패널), 상세(상태, ★, 태그, 메모 700 ms 자동 저장, 위치)
-- 키: `Enter`/더블클릭 열기, `Esc` 검색 지우기, 표에서 글자 입력 → 검색, `Ctrl+F`
+- 키: `Enter` 선택한 스터디 열기(여러 개면 탭 하나씩, 한 번에 `_OPEN_MANY_MAX`=6개까지, 포커스 행이 마지막에 열려 화면에 남음), 더블클릭 = 그 행만, `Esc` 검색 지우기, 표에서 글자 입력 → 검색, `Ctrl+F`
 - `W`는 창 단위 `QAction` 단축키. 입력란에서는 글자로 들어간다. 라이브러리 화면에서는 뷰어 전용 액션(T, R, X, P, Space…)을 꺼 둔다 (`_viewer_actions`)
 - 문자열은 `STRINGS`(ko/en/es/ja/zh, 키 `lib_*`)에 있고 시작할 때 `_TRANSLATIONS`에 합쳐진다. 언어를 추가하면 여기도 추가 (테스트가 키 일치를 검사)
 - 스캐너 시그널은 워커 스레드에서 emit → GUI 스레드 슬롯. QPixmap은 GUI 스레드에서만

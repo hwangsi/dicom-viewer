@@ -161,6 +161,44 @@ class ScanTests(LibraryCase):
         self.assertEqual(self.lib.studies()[0]['n_images'], 40)
 
 
+class SubfolderTests(LibraryCase):
+    def test_the_folder_of_each_study_is_recorded(self):
+        deep, _ = write_study(os.path.join(self.data, 'group A', 'case 1'),
+                              series=[(1, 'Ax', 2), (2, 'Cor', 2)])
+        one_series, _ = write_study(os.path.join(self.data, 'group A', 'case 2'),
+                                    series=[(1, 'Ax', 2)])
+        top = generate_uid()
+        write_file(os.path.join(self.data, 'loose.dcm'), study_uid=top, series_uid=generate_uid())
+        spread = generate_uid()                     # one study, files in two branches
+        for folder in ('x', 'y'):
+            write_file(os.path.join(self.data, folder, 'im.dcm'), study_uid=spread,
+                       series_uid=generate_uid())
+        rid = self.add()
+        self.lib.scan_root(rid)
+        st = self.by_uid()
+        self.assertEqual(st[deep]['subdirs'], {rid: 'group A/case 1'})
+        # A study of one series lies in that series' folder.
+        self.assertEqual(st[one_series]['subdirs'], {rid: 'group A/case 2/S001'})
+        self.assertEqual(st[top]['subdirs'], {rid: ''})
+        self.assertEqual(st[spread]['subdirs'], {rid: ''})
+
+    def test_common_folder_of_sorted_paths(self):
+        f = hv_library._common_dir
+        self.assertEqual(f('a/b/1.dcm', 'a/b/1.dcm'), 'a/b')
+        self.assertEqual(f('a/b1/x', 'a/b2/y'), 'a')            # not 'a/b'
+        self.assertEqual(f('a/b/x', 'a/bb/y'), 'a')
+        self.assertEqual(f('x.dcm', 'y.dcm'), '')
+        self.assertEqual(f('가/나1/x', '가/나2/y'), '가')
+
+    def test_folding_an_inner_folder_into_an_outer_one_moves_the_subfolder(self):
+        uid, _ = write_study(os.path.join(self.data, 'in', 'case'), series=[(1, 'A', 2), (2, 'B', 2)])
+        inner = self.add(os.path.join(self.data, 'in'))
+        self.lib.scan_root(inner)
+        self.assertEqual(self.by_uid()[uid]['subdirs'], {inner: 'case'})
+        outer = self.add(self.data)
+        self.assertEqual(self.by_uid()[uid]['subdirs'], {outer: 'in/case'})
+
+
 class ExecutorTests(LibraryCase):
     def test_reads_through_an_executor(self):
         uid, _ = write_study(os.path.join(self.data, 'a'), series=[(1, 'Ax', 100)])
@@ -329,6 +367,35 @@ class StorageTests(LibraryCase):
         self.assertEqual([r['id'] for r in lib.roots()], [rid])
         lib.scan_root(rid)
         self.assertEqual(lib.studies()[0]['comment'], 'still here')
+
+
+    def test_version_1_index_is_upgraded_without_reading_files_again(self):
+        uid, _ = write_study(os.path.join(self.data, 'grp', 'a'), series=[(1, 'Ax', 2), (2, 'Co', 2)])
+        rid = self.add()
+        self.lib.scan_root(rid)
+        self.lib.set_comment(uid, 'still here')
+        self.lib.close()
+
+        conn = sqlite3.connect(self.lib.db_path)     # what version 1 wrote: no subdir column
+        conn.executescript("""
+            CREATE TABLE old AS SELECT study_uid, root_id, n_files FROM study_root;
+            DROP TABLE study_root;
+            CREATE TABLE study_root(study_uid TEXT NOT NULL, root_id INTEGER NOT NULL,
+                                    n_files INTEGER NOT NULL, PRIMARY KEY(study_uid, root_id));
+            INSERT INTO study_root SELECT * FROM old;
+            DROP TABLE old;
+            UPDATE meta SET value='1' WHERE key='schema_version';
+        """)
+        conn.commit()
+        conn.close()
+
+        lib = Library(self.lib.db_path)
+        self.addCleanup(lib.close)
+        st = lib.studies()
+        self.assertEqual([(s['study_uid'], s['comment'], s['n_images']) for s in st],
+                         [(uid, 'still here', 4)])
+        self.assertEqual(st[0]['subdirs'], {rid: 'grp/a'})
+        self.assertEqual(lib.scan_root(rid)['read'], 0)
 
 
 if __name__ == '__main__':

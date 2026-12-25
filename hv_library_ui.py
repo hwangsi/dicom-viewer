@@ -10,6 +10,7 @@ The host passes in what this module must not import from dicom_viewer.py
 
 import hashlib
 import os
+import re
 import threading
 import time
 import traceback
@@ -40,6 +41,7 @@ from hv_library import STATUS_UNREAD, STATUS_ACTIVE, STATUS_DONE
 THUMB_PX        = 144
 _THUMB_KEEP     = 6000     # thumbnail files kept on disk
 _THUMB_TRIM_TO  = 5000
+_OPEN_MANY_MAX  = 6        # studies opened by one Enter on a multiple selection
 
 (C_STATUS, C_PATIENT, C_ID, C_SEXAGE, C_DATE, C_MOD, C_DESC,
  C_COUNTS, C_MEMO, C_LOC) = range(10)
@@ -116,6 +118,7 @@ STRINGS = {
         'lib_msg_inside':     "이미 등록된 '{name}' 폴더 안에 있어 따로 추가하지 않았습니다.",
         'lib_msg_merged':     "안쪽에 등록돼 있던 폴더 {n}개를 '{name}'(으)로 합쳤습니다.",
         'lib_msg_offline':    "드라이브가 연결되어 있지 않아 열 수 없습니다: {name}",
+        'lib_msg_open_many':  "한 번에 {n}개까지 엽니다. 나머지는 열지 않았습니다.",
         'lib_msg_scan_done':  "색인 완료: {name}  —  새 파일 {added}개, 없어진 파일 {removed}개",
         'lib_msg_root_offline': "폴더를 찾을 수 없습니다 (오프라인): {name}",
         'lib_status_hint':    "W: 뷰어로 전환  |  Enter·더블클릭: 열기  |  Esc: 검색 지우기",
@@ -181,6 +184,7 @@ STRINGS = {
         'lib_msg_inside':     "Not added: it is inside the folder '{name}', which is already in the list.",
         'lib_msg_merged':     "{n} folder(s) inside it were merged into '{name}'.",
         'lib_msg_offline':    "Cannot open: the drive is not connected ({name})",
+        'lib_msg_open_many':  "Opened {n} studies; the rest of the selection was left closed.",
         'lib_msg_scan_done':  "Indexed {name}  —  {added} new files, {removed} gone",
         'lib_msg_root_offline': "Folder not found (offline): {name}",
         'lib_status_hint':    "W: switch to the viewer  |  Enter / double-click: open  |  Esc: clear search",
@@ -246,6 +250,7 @@ STRINGS = {
         'lib_msg_inside':     "No se añadió: está dentro de la carpeta '{name}', que ya está en la lista.",
         'lib_msg_merged':     "{n} carpeta(s) interiores se fusionaron en '{name}'.",
         'lib_msg_offline':    "No se puede abrir: la unidad no está conectada ({name})",
+        'lib_msg_open_many':  "Se abrieron {n} estudios; el resto de la selección no se abrió.",
         'lib_msg_scan_done':  "Indexado {name}  —  {added} archivos nuevos, {removed} eliminados",
         'lib_msg_root_offline': "Carpeta no encontrada (sin conexión): {name}",
         'lib_status_hint':    "W: cambiar al visor  |  Enter / doble clic: abrir  |  Esc: borrar búsqueda",
@@ -311,6 +316,7 @@ STRINGS = {
         'lib_msg_inside':     "登録済みのフォルダ「{name}」の中にあるため、追加しませんでした。",
         'lib_msg_merged':     "内側に登録されていたフォルダ {n} 個を「{name}」にまとめました。",
         'lib_msg_offline':    "ドライブが接続されていないため開けません: {name}",
+        'lib_msg_open_many':  "一度に開けるのは {n} 件までです。残りは開いていません。",
         'lib_msg_scan_done':  "インデックス完了: {name}  —  新規 {added} 件、削除 {removed} 件",
         'lib_msg_root_offline': "フォルダが見つかりません（オフライン）: {name}",
         'lib_status_hint':    "W: ビューアに切り替え  |  Enter・ダブルクリック: 開く  |  Esc: 検索をクリア",
@@ -376,6 +382,7 @@ STRINGS = {
         'lib_msg_inside':     "未添加：它位于已在列表中的文件夹“{name}”内。",
         'lib_msg_merged':     "其中已登记的 {n} 个文件夹已合并到“{name}”。",
         'lib_msg_offline':    "无法打开：驱动器未连接（{name}）",
+        'lib_msg_open_many':  "一次最多打开 {n} 个检查，其余未打开。",
         'lib_msg_scan_done':  "索引完成: {name}  —  新增 {added} 个文件，移除 {removed} 个",
         'lib_msg_root_offline': "找不到文件夹（离线）: {name}",
         'lib_status_hint':    "W: 切换到查看器  |  Enter / 双击: 打开  |  Esc: 清除搜索",
@@ -425,6 +432,50 @@ _STYLE = """
 #LibraryPage QFrame#pane { background:#111; border:1px solid #2a2a2a; border-radius:5px; }
 #LibraryPage QSplitter::handle { background:transparent; height:8px; }
 """
+
+
+def _natural_key(text):
+    """Sort key that puts 'Case 2' before 'Case 10'."""
+    return [(0, int(t), '') if t.isdigit() else (1, 0, t.casefold())
+            for t in re.split(r'(\d+)', text) if t]
+
+
+class _DirNode:
+    """A folder in the source tree.  A class rather than a dict: Qt would copy
+    a dict (and everything below it) when it is stored on a tree item."""
+    __slots__ = ('n', 'own', 'kids')
+
+    def __init__(self):
+        self.n = 0          # studies in this folder and below
+        self.own = 0        # studies in this very folder
+        self.kids = {}      # name -> _DirNode
+
+
+def _dir_tree(rows, root_id):
+    """The folders below a registered folder that hold studies.  Folders
+    below a study (its series) are not listed."""
+    top = _DirNode()
+    for r in rows:
+        sub = r['subdirs'].get(root_id)
+        if sub is None:
+            continue
+        node = top
+        node.n += 1
+        if sub:
+            for part in sub.split('/'):
+                nxt = node.kids.get(part)
+                if nxt is None:
+                    nxt = node.kids[part] = _DirNode()
+                node = nxt
+                node.n += 1
+        node.own += 1
+    return top
+
+
+def _dir_children(node, prefix):
+    """(name, path, node) for the folders directly below, in natural order."""
+    return [(name, f"{prefix}/{name}" if prefix else name, node.kids[name])
+            for name in sorted(node.kids, key=_natural_key)]
 
 
 def _fmt_day(d8):
@@ -697,9 +748,12 @@ class _StudyProxy(QSortFilterProxyModel):
 
     @staticmethod
     def in_view(row, view, today):
-        kind, key = view
+        kind, key = view[0], view[1]
         if kind == 'root':
             return any(rid == key for rid, _n in row['locations'])
+        if kind == 'dir':                      # ('dir', root id, 'sub/folder')
+            sub = row['subdirs'].get(key)
+            return sub is not None and (sub == view[2] or sub.startswith(view[2] + '/'))
         if key == 'today':
             return row['day'] == today
         if key == '7d':
@@ -748,7 +802,8 @@ class LibraryPage(QWidget):
         self._tr = tr
         self._thumbs_dir = str(thumbs_dir)
         self._roots = {}                   # id -> root dict
-        self._view = ('quick', 'all')
+        self._view = ('quick', 'all')      # or ('root', id) / ('dir', id, 'sub/folder')
+        self._expanded = set()             # folder views whose subfolders are shown
         self._detail_uid = None            # study the detail pane is showing
         self._series_sig = None            # what the series strip is showing
         self._filling = False              # detail widgets being set by code
@@ -780,10 +835,11 @@ class LibraryPage(QWidget):
         self.tree = QTreeWidget()
         self.tree.setColumnCount(2)
         self.tree.setHeaderHidden(True)
-        self.tree.setRootIsDecorated(False)
-        self.tree.setIndentation(10)
-        self.tree.setItemsExpandable(False)
-        self.tree.setExpandsOnDoubleClick(False)
+        self.tree.setRootIsDecorated(False)    # the two section headers have no arrow
+        self.tree.setIndentation(16)
+        self.tree.setExpandsOnDoubleClick(True)
+        self.tree.itemExpanded.connect(self._on_source_expanded)
+        self.tree.itemCollapsed.connect(self._on_source_collapsed)
         self.tree.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.tree.header().setStretchLastSection(False)
         self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -982,7 +1038,7 @@ class LibraryPage(QWidget):
         self.d_loc.setObjectName('dim')
         self.open_btn = QPushButton()
         self.open_btn.setObjectName('primary')
-        self.open_btn.clicked.connect(lambda: self.open_current())
+        self.open_btn.clicked.connect(lambda: self.open_selected())
         self.reveal_btn = QPushButton()
         self.reveal_btn.clicked.connect(self._reveal_current)
         btn_row = QHBoxLayout()
@@ -1083,13 +1139,16 @@ class LibraryPage(QWidget):
             root = self._roots.get(rid)
             if root is None:
                 continue
+            sub = r['subdirs'].get(rid, '')
+            name = f"{root['name']} › {sub.replace('/', ' › ')}" if sub else root['name']
+            path = os.path.join(root['path'], *sub.split('/')) if sub else root['path']
             if root['online']:
                 online = True
-                names.append(root['name'])
-                tips.append(root['path'])
+                names.append(name)
+                tips.append(path)
             else:
-                names.append(f"{root['name']} ({tr('lib_offline')})")
-                tips.append(f"{root['path']}  ({tr('lib_offline')})")
+                names.append(f"{name} ({tr('lib_offline')})")
+                tips.append(f"{path}  ({tr('lib_offline')})")
         r['online'] = online
         r['loc_text'] = ', '.join(names)
         r['loc_tip'] = '\n'.join(tips)
@@ -1110,17 +1169,21 @@ class LibraryPage(QWidget):
         r['blob'] = ' '.join((
             r['patient_name'], r['patient_id'], r['description'], r['accession'],
             r['comment'], r['tags'], r['mod_text'], r['date_fmt'], r['study_date'],
-            r['institution'])).casefold()
+            r['institution'], r['loc_text'])).casefold()
 
     def reload(self):
         """Re-read folders and studies, keeping the selection."""
         keep = self._selected_uids()
         current = self._current_uid()
         self._roots = {r['id']: r for r in self._library.roots()}
-        if self._view[0] == 'root' and self._view[1] not in self._roots:
-            self._view = ('quick', 'all')
-            self.proxy.view = self._view
         rows = [self._prepare(r) for r in self._library.studies()]
+        if self._view[0] in ('root', 'dir') and self._view[1] not in self._roots:
+            self._view = ('quick', 'all')
+        elif self._view[0] == 'dir' and not any(
+                _StudyProxy.in_view(r, self._view, None) for r in rows):
+            self._view = ('root', self._view[1])     # the subfolder is gone
+        self._expanded = {v for v in self._expanded if v[1] in self._roots}
+        self.proxy.view = self._view
         self.model.set_rows(rows)
         self._rebuild_mod_chips(rows)
         self._rebuild_sources()
@@ -1132,10 +1195,11 @@ class LibraryPage(QWidget):
         tr = self._tr
         today = date.today()
         rows = self.model.rows
+        bar = self.tree.verticalScrollBar()
+        scroll = bar.value()
         self.tree.blockSignals(True)
         self.tree.clear()
         dim = QBrush(QColor('#8a8a8a'))
-        right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
 
         def section(text):
             it = QTreeWidgetItem(self.tree, [text, ''])
@@ -1147,22 +1211,14 @@ class LibraryPage(QWidget):
             it.setForeground(0, dim)
             return it
 
-        def entry(parent, text, count, view):
-            it = QTreeWidgetItem(parent, [text, f"{count:,}"])
-            it.setData(0, Qt.ItemDataRole.UserRole, view)
-            it.setForeground(1, dim)
-            it.setTextAlignment(1, right)
-            if view == self._view:
-                self.tree.setCurrentItem(it)
-            return it
-
         quick = section(tr('lib_quick'))
         for key, label in _QUICK:
             n = sum(1 for r in rows if _StudyProxy.in_view(r, ('quick', key), today))
-            entry(quick, tr(label), n, ('quick', key))
+            self._source_entry(quick, tr(label), n, ('quick', key))
         folders = section(tr('lib_folders'))
         for root in self._roots.values():
-            it = entry(folders, root['name'], root['n_studies'], ('root', root['id']))
+            view = ('root', root['id'])
+            it = self._source_entry(folders, root['name'], root['n_studies'], view)
             it.setToolTip(0, root['path'])
             if not root['online']:
                 it.setText(0, f"{root['name']}  ({tr('lib_offline')})")
@@ -1170,8 +1226,71 @@ class LibraryPage(QWidget):
                 f.setItalic(True)
                 it.setFont(0, f)
                 it.setForeground(0, QBrush(QColor('#6a6a6a')))
-        self.tree.expandAll()
+            self._attach_dirs(it, view, _dir_tree(rows, root['id']))
+        quick.setExpanded(True)
+        folders.setExpanded(True)
         self.tree.blockSignals(False)
+        # The list is rebuilt on every change (a scan in progress, a status
+        # click): leave a long folder tree where the user had scrolled it.
+        self.tree.doItemsLayout()
+        bar.setValue(scroll)
+
+    def _source_entry(self, parent, text, count, view):
+        it = QTreeWidgetItem(parent, [text, f"{count:,}"])
+        it.setData(0, Qt.ItemDataRole.UserRole, view)
+        it.setForeground(1, QBrush(QColor('#8a8a8a')))
+        it.setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        if view == self._view:
+            self.tree.setCurrentItem(it)
+        return it
+
+    def _attach_dirs(self, item, view, node):
+        """Give a folder entry its subfolders.  They are created only once the
+        entry is open: a folder with thousands of study folders below it costs
+        nothing until someone looks inside."""
+        if not node.kids:
+            return
+        item.setData(0, Qt.ItemDataRole.UserRole + 1, node)
+        cur = self._view
+        below = (cur[0] == 'dir' and cur[1] == view[1]
+                 and (view[0] == 'root' or cur[2].startswith(view[2] + '/')))
+        if view in self._expanded or below:
+            self._fill_dirs(item)
+            item.setExpanded(True)
+        else:
+            item.setChildIndicatorPolicy(
+                QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
+
+    def _fill_dirs(self, item):
+        view = item.data(0, Qt.ItemDataRole.UserRole)
+        node = item.data(0, Qt.ItemDataRole.UserRole + 1)
+        if node is None or item.childCount():
+            return
+        rid = view[1]
+        root = self._roots.get(rid)
+        for label, path, kid in _dir_children(node, view[2] if view[0] == 'dir' else ''):
+            child_view = ('dir', rid, path)
+            it = self._source_entry(item, label, kid.n, child_view)
+            if root is not None:
+                it.setToolTip(0, os.path.join(root['path'], *path.split('/')))
+                if not root['online']:
+                    it.setForeground(0, QBrush(QColor('#6a6a6a')))
+            self._attach_dirs(it, child_view, kid)
+
+    def _on_source_expanded(self, item):
+        view = item.data(0, Qt.ItemDataRole.UserRole)
+        if view and view[0] in ('root', 'dir'):
+            self._expanded.add(view)
+            self.tree.blockSignals(True)
+            self._fill_dirs(item)
+            self.tree.blockSignals(False)
+
+    def _on_source_collapsed(self, item):
+        view = item.data(0, Qt.ItemDataRole.UserRole)
+        if view:
+            self._expanded.discard(view)
+        else:
+            item.setExpanded(True)             # section headers stay open
 
     def _rebuild_mod_chips(self, rows):
         counts = {}
@@ -1410,7 +1529,7 @@ class LibraryPage(QWidget):
     def _set_series(self, row):
         rid, online = None, False
         if row is not None:
-            prefer = self._view[1] if self._view[0] == 'root' else None
+            prefer = self._view[1] if self._view[0] in ('root', 'dir') else None
             rid = self._library.pick_root(row['locations'], prefer)
             online = rid is not None
             if not online:
@@ -1495,12 +1614,29 @@ class LibraryPage(QWidget):
             pass
 
     # ── opening ───────────────────────────────────────────────
+    def open_selected(self):
+        """Enter on the list: every selected study opens in a viewer tab of its
+        own.  The one with the keyboard focus goes last, so it ends up shown."""
+        rows = self._selected_rows()
+        current = self._current_row()
+        if current is None or len(rows) <= 1:
+            self.open_current()
+            return
+        self._flush_edits()
+        others = [r for r in rows if r is not current]
+        for row in others[:_OPEN_MANY_MAX - 1] + [current]:
+            self._open_row(row)
+        if len(others) > _OPEN_MANY_MAX - 1:
+            self.message.emit(self._tr('lib_msg_open_many').format(n=_OPEN_MANY_MAX))
+
     def open_current(self, series_uid=''):
         self._flush_edits()
         row = self._current_row()
-        if row is None:
-            return
-        prefer = self._view[1] if self._view[0] == 'root' else None
+        if row is not None:
+            self._open_row(row, series_uid)
+
+    def _open_row(self, row, series_uid=''):
+        prefer = self._view[1] if self._view[0] in ('root', 'dir') else None
         rid = self._library.pick_root(row['locations'], prefer)
         if rid is not None and not self._library.check_root(rid):
             self.reload()                     # unplugged since the last scan
@@ -1516,11 +1652,12 @@ class LibraryPage(QWidget):
         self._library.mark_opened(uid)
         if row['status'] == STATUS_UNREAD:
             self._apply([uid], status=STATUS_ACTIVE)
-            self._check_status(STATUS_ACTIVE)
+            if uid == self._detail_uid:
+                self._check_status(STATUS_ACTIVE)
         self.open_files.emit(paths, f"study:{uid}@{rid}", series_uid)
 
     def _study_folder(self, row):
-        prefer = self._view[1] if self._view[0] == 'root' else None
+        prefer = self._view[1] if self._view[0] in ('root', 'dir') else None
         rid = self._library.pick_root(row['locations'], prefer)
         if rid is None:
             return None
@@ -1558,7 +1695,7 @@ class LibraryPage(QWidget):
         a_reveal.setEnabled(row['online'])
         chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
         if chosen is a_open:
-            self.open_current()
+            self.open_selected()
         elif chosen in acts:
             self._on_status_clicked(acts[chosen])
             self._check_status(acts[chosen])
@@ -1628,7 +1765,7 @@ class LibraryPage(QWidget):
     def _source_menu(self, pos):
         item = self.tree.itemAt(pos)
         view = item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
-        if not view or view[0] != 'root':
+        if not view or view[0] not in ('root', 'dir'):
             return
         root = self._roots.get(view[1])
         if root is None:
@@ -1638,14 +1775,21 @@ class LibraryPage(QWidget):
         a_scan = menu.addAction(tr('lib_rescan'))
         a_reveal = menu.addAction(tr('lib_reveal'))
         a_reveal.setEnabled(root['online'])
-        menu.addSeparator()
-        a_rename = menu.addAction(tr('lib_rename'))
-        a_remove = menu.addAction(tr('lib_remove'))
+        a_rename = a_remove = None
+        if view[0] == 'root':                  # a subfolder is not registered itself
+            menu.addSeparator()
+            a_rename = menu.addAction(tr('lib_rename'))
+            a_remove = menu.addAction(tr('lib_remove'))
         chosen = menu.exec(self.tree.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
         if chosen is a_scan:
             self.rescan([root['id']])
         elif chosen is a_reveal:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(root['path']))
+            folder = root['path']
+            if view[0] == 'dir':
+                folder = os.path.join(folder, *view[2].split('/'))
+            QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
         elif chosen is a_rename:
             name, ok = QInputDialog.getText(self, tr('lib_rename'), tr('lib_rename_label'),
                                             text=root['name'])
@@ -1756,7 +1900,7 @@ class LibraryPage(QWidget):
             key = ev.key()
             if obj is self.table:
                 if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                    self.open_current()
+                    self.open_selected()
                     return True
                 if key == Qt.Key.Key_Escape and self.search.text():
                     self.search.clear()
