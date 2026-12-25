@@ -210,6 +210,51 @@ class CopyTests(CollectionCase):
             res = self.copy(self.cid, self.kim, self.src)
         self.assertEqual(res['error'], 'denied')                   # no path, no name in it
 
+    def test_a_file_held_by_another_program(self):
+        """For a moment: tried again.  For good: the copy stops, and nothing
+        half-written stays once it lets go."""
+        real, left = os.replace, [2]
+
+        def replace(src, dst):
+            if src.endswith('.part') and left[0]:
+                left[0] -= 1
+                raise PermissionError(13, 'Access is denied')
+            real(src, dst)
+        folder = self.lib.root_path(self.cid)
+        with mock.patch.object(hvc, '_HELD_WAITS', (0.001,) * 3), \
+                mock.patch.object(os, 'replace', replace):
+            res = self.copy(self.cid, self.kim, self.src)
+            self.assertEqual((res['new'], res['error']), (7, None))
+            shutil.rmtree(os.path.join(folder, next(os.walk(folder))[1][0]))
+            left[0] = 1000
+            keep = [3]
+
+            def remove(path, real_remove=os.remove):
+                if path.endswith('.part') and keep[0]:
+                    keep[0] -= 1
+                    raise PermissionError(13, 'Access is denied')
+                real_remove(path)
+            with mock.patch.object(os, 'remove', remove):
+                res = self.copy(self.cid, self.kim, self.src)
+        self.assertEqual((res['new'], res['error']), (0, 'Access is denied'))
+        self.assertEqual(keep, [0])
+        self.assertFalse(self.parts(folder))
+
+    def parts(self, folder):
+        return [n for _d, _s, names in os.walk(folder) for n in names if n.startswith(hvc._PART)]
+
+    def test_leftovers_go_but_not_those_of_another_pc(self):
+        self.copy(self.cid, self.kim, self.src)
+        folder = self.lib.root_path(self.cid)
+        study = os.path.join(folder, next(os.walk(folder))[1][0])
+        ours, theirs, old = (hvc.part_name(study, run) for run in (hvc.RUN, 'aaaa', 'bbbb'))
+        for path in (ours, theirs, old):
+            with open(path, 'wb') as f:
+                f.write(b'x')
+        os.utime(old, (0, 0))
+        self.copy(self.cid, self.kim, self.src)
+        self.assertEqual(self.parts(folder), [os.path.basename(theirs)])
+
     def test_taking_a_study_out(self):
         self.copy(self.cid, self.kim, self.src)
         self.copy(self.cid, self.lee, self.src)

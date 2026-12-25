@@ -9,9 +9,11 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from concurrent.futures import Future
 from datetime import date, timedelta
 from unittest import mock
+from xml.etree import ElementTree
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -31,6 +33,21 @@ import hv_anonymize as hva                          # noqa: E402
 import hv_collection as hvc                         # noqa: E402
 from hv_library import Library                      # noqa: E402
 from make_dicom import write_study                  # noqa: E402
+
+
+def cells(path):
+    """The text in a workbook written by hv_xlsx, row by row."""
+    ns = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+    with zipfile.ZipFile(path) as z:
+        sheet = ElementTree.fromstring(z.read('xl/worksheets/sheet1.xml'))
+    width = len(sheet.find(f'.//{ns}row'))
+    out = []
+    for row in sheet.iter(f'{ns}row'):
+        line = [''] * width
+        for c in row:
+            line[ord(c.get('r')[0]) - 65] = c.find(f'{ns}is/{ns}t').text
+        out.append(line)
+    return out
 
 
 @unittest.skipUnless(HAVE_QT, "PyQt6 is not installed")
@@ -192,7 +209,28 @@ class CollectionPageTests(unittest.TestCase):
         dlg.accept()
         self.assertEqual(dlg.result(), 1)
         self.assertEqual(self.page._roots[made[-1]]['name'], '증례: 간')
-        self.assertEqual(self.page._collection_home(), self.home)     # remembered
+        self.assertEqual(self.page._collection_home(), (self.home, ''))     # remembered
+
+    def test_dialog_says_when_the_last_place_is_gone(self):
+        gone, default = os.path.join(self.tmp, 'E', 'cases'), os.path.join(self.tmp, 'default')
+        self.lib.set_setting('collection_home', gone)
+        shown = []
+
+        def look(dlg):
+            shown.append((dlg.home, dlg.problem.text()))
+            dlg.home = self.home                                # another one is chosen
+            dlg._check()
+            shown.append((dlg.home, dlg.problem.text()))
+            return 0
+        with mock.patch.object(hv_library_ui, '_default_collection_home', return_value=default), \
+                mock.patch.object(_NewCollectionDialog, 'exec', look):
+            self.page.new_collection_dialog()
+            self.assertEqual(shown[0][0], default)
+            self.assertIn(gone, shown[0][1])
+            self.assertEqual(shown[1], (self.home, ''))
+            for last in ('', default):                          # nothing to tell
+                self.lib.set_setting('collection_home', last)
+                self.assertEqual(self.page._collection_home(), (default, ''))
 
     def test_default_place_is_not_a_synced_one(self):
         cloud = os.path.join(self.tmp, 'OneDrive - Hospital', 'Documents')
@@ -278,7 +316,7 @@ class CollectionPageTests(unittest.TestCase):
         rows = self.rows_in(rid)
         self.assertEqual([(r['patient_name'], r['patient_id'], r['n_images']) for r in rows],
                          [('HCC-001', 'HCC-001', 5), ('HCC-002', 'HCC-002', 7)])
-        self.assertIn('de-identified', self.item(rid).text(0))
+        self.assertEqual(self.item(rid).text(0), '[De-ID] HCC')
         self.assertTrue(any('12 new' in m for m in self.messages), self.messages)
         self.assertEqual(self.warnings, [])
         self.assertEqual([x for x in self.logged if 'HCC' in x or '김' in x], [])
@@ -350,6 +388,38 @@ class CollectionPageTests(unittest.TestCase):
         self.assertIn('inside', self.warnings[-1])
         self.assertFalse(self.page.save_linking_table(rid, os.path.join(self.tmp, 'no', 'x.csv')))
         self.assertNotIn(self.tmp, self.warnings[-1])
+
+    def test_linking_table_for_excel(self):
+        rid = self.make_anonymous('간암')
+        self.page.add_to_collection([self.kim, self.lee], rid)
+        self.wait()
+        table, book = (os.path.join(self.tmp, n) for n in ('who.csv', 'who.XLSX'))
+        for path in (table, book):
+            self.assertTrue(self.page.save_linking_table(rid, path))
+        with open(table, encoding='utf-8-sig', newline='') as f:
+            self.assertEqual(cells(book), list(csv.reader(f)))
+
+    def test_linking_table_file_name(self):
+        """The kind chosen in the dialog counts, whatever the name ends in."""
+        rid = self.make_anonymous()
+        at = lambda n: os.path.join(self.tmp, n)                                # noqa: E731
+        with open(at('there.csv'), 'w'):
+            pass
+        excel, table = "Excel (*.xlsx)", "CSV (*.csv)"
+        for answers, saved in [
+                ([(at('a.xlsx'), excel)], at('a.xlsx')), ([(at('a.csv'), table)], at('a.csv')),
+                ([(at('a.xlsx'), table)], at('a.csv')), ([(at('a'), excel)], at('a.xlsx')),
+                ([(at('a b.c'), table)], at('a b.c.csv')), ([(at('a.xlsx'), '')], at('a.xlsx')),
+                ([('', '')], None),
+                ([(at('there.xlsx'), table), (at('there.csv'), table)], at('there.csv')),
+                ([(at('there.xlsx'), table), ('', '')], None)]:
+            with mock.patch.object(hv_library_ui.QFileDialog, 'getSaveFileName',
+                                   side_effect=answers) as ask, \
+                    mock.patch.object(self.page, 'save_linking_table') as save:
+                self.page.linking_table_dialog(rid)
+            self.assertEqual(ask.call_count, len(answers))
+            self.assertTrue(ask.call_args_list[0].args[2].endswith('.xlsx'))
+            self.assertEqual([c.args for c in save.call_args_list], [(rid, saved)] if saved else [])
 
     def test_nothing_is_added_without_the_linking_table(self):
         rid = self.make_anonymous()

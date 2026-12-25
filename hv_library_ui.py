@@ -44,6 +44,7 @@ from hv_library import (
 )
 import hv_anonymize as hva
 import hv_collection as hvc
+import hv_xlsx
 
 THUMB_PX        = 144
 _THUMB_KEEP     = 6000     # thumbnail files kept on disk
@@ -157,6 +158,7 @@ STRINGS = {
         'lib_cl_create':      "만들기",
         'lib_cl_cancel':      "취소",
         'lib_cl_about':       "컬렉션에 넣은 검사는 이 위치의 새 폴더로 복사됩니다. 원본 폴더는 바뀌지 않습니다.",
+        'lib_cl_moved':       "지난번에 쓴 저장 위치를 찾을 수 없어 기본 위치로 바꾸었습니다. 지난번 위치: {path}",
         'lib_cl_synced':      "클라우드와 동기화되는 폴더입니다. 환자 영상이 외부 서버로 올라갈 수 있으니 다른 위치를 고르세요.",
         'lib_cl_exists':      "이 위치에 같은 이름의 폴더가 이미 있습니다. 다른 이름을 쓰세요.",
         'lib_cl_bad_name':    "이 이름이나 위치로는 컬렉션을 만들 수 없습니다.",
@@ -191,8 +193,8 @@ STRINGS = {
         'lib_an_remove':      "모두 지우기",
         'lib_an_shift_about': "환자마다 다른 일수만큼 옮깁니다. 검사 사이의 간격과 촬영 시각은 그대로입니다.",
         'lib_an_remove_about':"날짜와 시각을 모두 지웁니다. 시기별 촬영 간격이나 PET SUV를 계산할 수 없게 됩니다.",
-        'lib_an_about':       "컬렉션에 넣은 검사는 이름, 등록번호, 병원, 의사, 날짜 등을 지운 새 파일로 복사됩니다. 원본은 바뀌지 않습니다.\n\n글자가 찍혀 있을 수 있는 영상(초음파, 캡처 화면, 선량 보고서 등)은 빼고 목록으로 알려 드립니다.\n\n어느 번호가 누구인지는 이 라이브러리에만 남고 컬렉션 폴더에는 들어가지 않습니다.",
-        'lib_an_mark':        "{name}  (익명)",
+        'lib_an_about':       "컬렉션에 넣은 검사는 이름, 등록번호, 병원, 의사 등 누구인지 알 수 있는 정보를 지운 새 파일로 복사됩니다. 원본은 바뀌지 않습니다.\n\n글자가 찍혀 있을 수 있는 영상(초음파, 캡처 화면, 선량 보고서 등)은 빼고 목록으로 알려 드립니다.\n\n어느 번호가 누구인지는 이 라이브러리에만 남고 컬렉션 폴더에는 들어가지 않습니다.",
+        'lib_an_mark':        "[익명] {name}",
         'lib_an_from':        "익명화 사본 만들기…",
         'lib_an_from_name':   "{name} 익명",
         'lib_an_table':       "연결표 저장…",
@@ -305,6 +307,7 @@ STRINGS = {
         'lib_cl_create':      "Create",
         'lib_cl_cancel':      "Cancel",
         'lib_cl_about':       "Studies added to the collection are copied into a new folder here. The original folders are not changed.",
+        'lib_cl_moved':       "The place used last time cannot be found, so this is the default one. Last time: {path}",
         'lib_cl_synced':      "This folder is synced with a cloud service. Patient images could be uploaded to an outside server; choose another place.",
         'lib_cl_exists':      "There is already a folder with this name here. Use another name.",
         'lib_cl_bad_name':    "A collection cannot be made with this name or in this place.",
@@ -339,8 +342,8 @@ STRINGS = {
         'lib_an_remove':      "Remove",
         'lib_an_shift_about': "Each patient's dates move by a different number of days. The intervals between studies and the times of day stay.",
         'lib_an_remove_about':"All dates and times go. The timing of dynamic phases and PET SUV can then no longer be worked out.",
-        'lib_an_about':       "Studies added to the collection are copied into new files without the name, ID, hospital, physicians and dates. The originals are not changed.\n\nImages that may have text burned in (ultrasound, screen captures, dose reports) are left out, and you get a list of them.\n\nWhich number is which patient stays in this library only, not in the collection's folder.",
-        'lib_an_mark':        "{name}  (de-identified)",
+        'lib_an_about':       "Studies added to the collection are copied into new files without the name, ID, hospital, physicians and whatever else tells who it is. The originals are not changed.\n\nImages that may have text burned in (ultrasound, screen captures, dose reports) are left out, and you get a list of them.\n\nWhich number is which patient stays in this library only, not in the collection's folder.",
+        'lib_an_mark':        "[De-ID] {name}",
         'lib_an_from':        "Make a de-identified copy…",
         'lib_an_from_name':   "{name} de-identified",
         'lib_an_table':       "Save linking table…",
@@ -453,6 +456,7 @@ STRINGS = {
         'lib_cl_create':      "Crear",
         'lib_cl_cancel':      "Cancelar",
         'lib_cl_about':       "Los estudios añadidos a la colección se copian en una carpeta nueva aquí. Las carpetas originales no se modifican.",
+        'lib_cl_moved':       "No se encuentra la ubicación usada la última vez, así que se propone la predeterminada. Última vez: {path}",
         'lib_cl_synced':      "Esta carpeta se sincroniza con la nube. Las imágenes de pacientes podrían subirse a un servidor externo; elija otra ubicación.",
         'lib_cl_exists':      "Ya existe aquí una carpeta con este nombre. Use otro nombre.",
         'lib_cl_bad_name':    "No se puede crear una colección con este nombre o en esta ubicación.",
@@ -487,8 +491,8 @@ STRINGS = {
         'lib_an_remove':      "Quitar",
         'lib_an_shift_about': "Las fechas de cada paciente se desplazan un número de días distinto. Se conservan los intervalos entre estudios y las horas.",
         'lib_an_remove_about':"Se quitan todas las fechas y horas. Ya no se podrán calcular los tiempos de las fases dinámicas ni el SUV de PET.",
-        'lib_an_about':       "Los estudios añadidos se copian en archivos nuevos sin nombre, ID, hospital, médicos ni fechas. Los originales no se modifican.\n\nLas imágenes que pueden llevar texto grabado (ecografía, capturas de pantalla, informes de dosis) se dejan fuera y se muestran en una lista.\n\nQué número corresponde a cada paciente queda solo en esta biblioteca, no en la carpeta de la colección.",
-        'lib_an_mark':        "{name}  (anónima)",
+        'lib_an_about':       "Los estudios añadidos se copian en archivos nuevos sin nombre, ID, hospital, médicos ni otros datos que identifiquen al paciente. Los originales no se modifican.\n\nLas imágenes que pueden llevar texto grabado (ecografía, capturas de pantalla, informes de dosis) se dejan fuera y se muestran en una lista.\n\nQué número corresponde a cada paciente queda solo en esta biblioteca, no en la carpeta de la colección.",
+        'lib_an_mark':        "[Anón.] {name}",
         'lib_an_from':        "Crear una copia anonimizada…",
         'lib_an_from_name':   "{name} anónima",
         'lib_an_table':       "Guardar tabla de correspondencia…",
@@ -601,6 +605,7 @@ STRINGS = {
         'lib_cl_create':      "作成",
         'lib_cl_cancel':      "キャンセル",
         'lib_cl_about':       "コレクションに追加した検査は、この場所の新しいフォルダにコピーされます。元のフォルダは変更されません。",
+        'lib_cl_moved':       "前回の保存先が見つからないため、既定の場所に変えました。前回の保存先: {path}",
         'lib_cl_synced':      "クラウドと同期されるフォルダです。患者の画像が外部サーバーに送られる可能性があるため、別の場所を選んでください。",
         'lib_cl_exists':      "この場所には同じ名前のフォルダがすでにあります。別の名前にしてください。",
         'lib_cl_bad_name':    "この名前または場所ではコレクションを作成できません。",
@@ -635,8 +640,8 @@ STRINGS = {
         'lib_an_remove':      "すべて消す",
         'lib_an_shift_about': "患者ごとに異なる日数だけずらします。検査の間隔と撮影時刻はそのままです。",
         'lib_an_remove_about':"日付と時刻をすべて消します。ダイナミック撮影の時間間隔や PET の SUV は計算できなくなります。",
-        'lib_an_about':       "コレクションに入れた検査は、氏名、ID、病院、医師、日付などを消した新しいファイルとしてコピーされます。元のファイルは変わりません。\n\n文字が写り込んでいる可能性のある画像（超音波、画面キャプチャ、線量レポートなど）は除き、一覧でお知らせします。\n\nどの番号が誰なのかはこのライブラリにだけ残り、コレクションのフォルダには入りません。",
-        'lib_an_mark':        "{name}  (匿名)",
+        'lib_an_about':       "コレクションに入れた検査は、氏名、ID、病院、医師など、個人がわかる情報を消した新しいファイルとしてコピーされます。元のファイルは変わりません。\n\n文字が写り込んでいる可能性のある画像（超音波、画面キャプチャ、線量レポートなど）は除き、一覧でお知らせします。\n\nどの番号が誰なのかはこのライブラリにだけ残り、コレクションのフォルダには入りません。",
+        'lib_an_mark':        "[匿名] {name}",
         'lib_an_from':        "匿名化コピーを作成…",
         'lib_an_from_name':   "{name} 匿名",
         'lib_an_table':       "対応表を保存…",
@@ -749,6 +754,7 @@ STRINGS = {
         'lib_cl_create':      "创建",
         'lib_cl_cancel':      "取消",
         'lib_cl_about':       "加入合集的检查会复制到此位置的新文件夹中。原文件夹不会改变。",
+        'lib_cl_moved':       "找不到上次使用的位置，已改为默认位置。上次的位置: {path}",
         'lib_cl_synced':      "此文件夹会与云端同步，患者影像可能被上传到外部服务器，请选择其他位置。",
         'lib_cl_exists':      "此位置已有同名文件夹，请使用其他名称。",
         'lib_cl_bad_name':    "无法用此名称或在此位置创建合集。",
@@ -783,8 +789,8 @@ STRINGS = {
         'lib_an_remove':      "全部去除",
         'lib_an_shift_about': "每位患者移动不同的天数。检查之间的间隔和拍摄时间保持不变。",
         'lib_an_remove_about':"去除所有日期和时间。之后无法再计算动态增强各期的时间间隔和 PET SUV。",
-        'lib_an_about':       "加入合集的检查会复制为新文件，其中的姓名、ID、医院、医生和日期等均已去除。原文件不会改变。\n\n可能带有烧录文字的图像（超声、屏幕截图、剂量报告等）不会放入，并会列出清单。\n\n哪个编号对应哪位患者只保存在此资料库中，不会写入合集文件夹。",
-        'lib_an_mark':        "{name}  (匿名)",
+        'lib_an_about':       "加入合集的检查会复制为新文件，其中的姓名、ID、医院、医生等可识别身份的信息均已去除。原文件不会改变。\n\n可能带有烧录文字的图像（超声、屏幕截图、剂量报告等）不会放入，并会列出清单。\n\n哪个编号对应哪位患者只保存在此资料库中，不会写入合集文件夹。",
+        'lib_an_mark':        "[匿名] {name}",
         'lib_an_from':        "创建匿名副本…",
         'lib_an_from_name':   "{name} 匿名",
         'lib_an_table':       "保存对照表…",
@@ -1382,12 +1388,14 @@ class _SourceTree(QTreeWidget):
 class _NewCollectionDialog(QDialog):
     """Name and place of a new collection, and whether its copies are
     de-identified.  create(name, home, None or (prefix, what happens to dates))
-    -> '' or what is wrong, in which case the dialog stays open."""
+    -> '' or what is wrong, in which case the dialog stays open.
+    lost: the place used last time, when `home` stands in for it."""
 
-    def __init__(self, tr, home, create, parent=None, name='', anonymous=False):
+    def __init__(self, tr, home, create, parent=None, name='', anonymous=False, lost=''):
         super().__init__(parent)
         self._tr, self._create = tr, create
         self.home = home
+        self._stand_in = (home, lost)
         self.setWindowTitle(tr('lib_cl_title'))
         self.setMinimumWidth(640)
         grid = QGridLayout(self)
@@ -1498,7 +1506,10 @@ class _NewCollectionDialog(QDialog):
                              else tr('lib_an_prefix_bad'))
         self.ok.setEnabled(bool(hvc.collection_dir_name(self.name.text())
                                 and (code or not anonymous)))
-        self.problem.setText(tr('lib_cl_synced') if hvc.synced_folder(self.home) else '')
+        home, lost = self._stand_in
+        self.problem.setText('\n'.join(
+            ([tr('lib_cl_moved').format(path=lost)] if lost and self.home == home else [])
+            + ([tr('lib_cl_synced')] if hvc.synced_folder(self.home) else [])))
         self._fit()
 
     def _fit(self):
@@ -2640,12 +2651,13 @@ class LibraryPage(QWidget):
         box.open()
 
     def _collection_home(self):
-        """Where new collections go: where the last one went, if that place is
-        still there."""
-        last = self._library.setting('collection_home')
+        """Where new collections go -> (where the last one went or, if that
+        place is gone, the default one; the place that is gone or '')."""
+        last = self._library.setting('collection_home') or ''
         if last and os.path.isdir(last):
-            return last
-        return _default_collection_home()
+            return last, ''
+        home = _default_collection_home()
+        return home, last if last != home else ''
 
     def new_collection(self, name, home, anon=None):
         """Make an empty collection -> (its id or None, what went wrong).
@@ -2674,7 +2686,8 @@ class LibraryPage(QWidget):
             rid, problem = self.new_collection(name, home, anon)
             made.append(rid)
             return problem
-        dlg = _NewCollectionDialog(self._tr, self._collection_home(), create, self, name, anonymous)
+        home, lost = self._collection_home()
+        dlg = _NewCollectionDialog(self._tr, home, create, self, name, anonymous, lost)
         if dlg.exec() == QDialog.DialogCode.Accepted and uids:
             self.add_to_collection(list(uids), made[-1])
 
@@ -2770,12 +2783,22 @@ class LibraryPage(QWidget):
     # ── the linking table ─────────────────────────────────────
     def linking_table_dialog(self, rid):
         tr, name = self._tr, self._roots[rid]['name']
-        file = hvc.safe_name(tr('lib_an_table_name').format(name=name), 60) + '.csv'
-        path, _filter = QFileDialog.getSaveFileName(
-            self, tr('lib_an_table_title'),
-            os.path.join(os.path.dirname(_default_collection_home()), file), "CSV (*.csv)")
-        if not path:
-            return
+        kinds = {"Excel (*.xlsx)": '.xlsx', "CSV (*.csv)": '.csv'}
+        kind = next(iter(kinds))
+        path = os.path.join(os.path.dirname(_default_collection_home()), hvc.safe_name(
+            tr('lib_an_table_name').format(name=name), 60) + kinds[kind])
+        while True:
+            path, kind = QFileDialog.getSaveFileName(
+                self, tr('lib_an_table_title'), path, ';;'.join(kinds), kind)
+            if not path:
+                return
+            stem, ext = os.path.splitext(path)
+            if ext.lower() == kinds.get(kind, ext.lower()):
+                break
+            # The name does not fit the kind that was chosen: the kind counts.
+            path = (stem if ext.lower() in kinds.values() else path) + kinds[kind]
+            if not os.path.exists(path):
+                break                       # else ask again, for the other name
         if hvc.synced_folder(path) and QMessageBox.question(
                 self, tr('lib_an_table'), tr('lib_an_table_synced'),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
@@ -2784,20 +2807,24 @@ class LibraryPage(QWidget):
         self.save_linking_table(rid, path)
 
     def save_linking_table(self, rid, path):
-        """Write which number is which patient to a CSV file -> whether it was."""
+        """Write which number is which patient to a file, .xlsx or else CSV
+        -> whether it was."""
         tr = self._tr
         if any(self._is_anonymous(r) and _is_inside(os.path.abspath(path), root['path'])
                for r, root in self._roots.items()):
             self._warn(tr('lib_an_table_inside'))
             return False
         try:
-            rows = self._library.linking_table(rid)
-            with open(path, 'w', encoding='utf-8-sig', newline='') as f:     # Excel needs the mark
-                out = csv.writer(f)
-                out.writerow(tr('lib_an_table_head').split('|'))
-                for code, pid, who, birth, day, moved, *rest in rows:
-                    out.writerow([code, pid, who, _fmt_day(birth), _fmt_day(day),
-                                  _fmt_day(moved)] + rest)
+            rows = [tr('lib_an_table_head').split('|')] + [
+                [code, pid, who, _fmt_day(birth), _fmt_day(day), _fmt_day(moved)] + rest
+                for code, pid, who, birth, day, moved, *rest in self._library.linking_table(rid)]
+            if path.lower().endswith('.xlsx'):
+                data = hv_xlsx.workbook(rows)
+                with open(path, 'wb') as f:
+                    f.write(data)
+            else:
+                with open(path, 'w', encoding='utf-8-sig', newline='') as f:  # Excel needs the mark
+                    csv.writer(f).writerows(rows)
         except NoLinkingKey:
             self._warn(tr('lib_an_nokey').format(name=self._root_name(rid)))
             return False

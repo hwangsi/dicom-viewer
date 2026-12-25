@@ -38,6 +38,7 @@ import tempfile
 import threading
 import time
 from collections import deque
+from concurrent.futures import wait
 from datetime import datetime
 
 from hv_dicom import pydicom, _is_image_header, _NON_DICOM_EXTS, _NON_DICOM_NAMES, _tag
@@ -301,25 +302,39 @@ def _abs(root, rel):
 
 
 def _read_in_batches(paths, get_executor, discard_executor, is_cancelled, on_error=None,
-                     work=read_index_records, size=_BATCH):
+                     work=read_index_records, size=_BATCH, settle=False):
     """Yield (offset, work(slice)) for consecutive slices of paths, in order.
 
     With an executor only a few batches are in flight at a time, so whatever
     else the viewer submits (opening a study) gets a worker within one batch.
     If the executor fails or is shut down, on_error(exception) is called and
-    the rest is read in this thread."""
+    the rest is read in this thread.
+    settle: for work that writes.  A batch that a worker has begun cannot be
+    called back, so before this ends early, for whatever reason, it waits for
+    those, and yields what they did as well."""
     chunks = [(i, paths[i:i + size]) for i in range(0, len(paths), size)]
-    resume = 0
+    rest = range(len(chunks))
     if get_executor is not None and len(paths) >= _POOL_MIN_FILES:
         pending = deque()      # (chunk index, future), oldest first
         nxt = 0
         ex = None
+
+        def call_back():
+            """Cancel what is pending -> what had been begun, as {chunk index: result}."""
+            begun = [(k, fut) for k, fut in pending if not fut.cancel()]
+            pending.clear()
+            if not settle:
+                return {}
+            wait([fut for _k, fut in begun])
+            return {k: fut.result() for k, fut in begun if fut.exception() is None}
+
+        finished = {}
         try:
             while nxt < len(chunks) or pending:
                 if is_cancelled():
-                    for _k, fut in pending:
-                        fut.cancel()
-                    return
+                    rest = ()
+                    finished = call_back()
+                    break
                 ex = get_executor()
                 window = max(2, getattr(ex, '_max_workers', 4))
                 while nxt < len(chunks) and len(pending) < window:
@@ -329,7 +344,8 @@ def _read_in_batches(paths, get_executor, discard_executor, is_cancelled, on_err
                 recs = fut.result()
                 pending.popleft()
                 yield chunks[k][0], recs
-            return
+            else:
+                return
         except Exception as exc:
             if on_error is not None:
                 on_error(exc)
@@ -338,11 +354,17 @@ def _read_in_batches(paths, get_executor, discard_executor, is_cancelled, on_err
                     discard_executor(ex)
                 except Exception:
                     pass
-            resume = pending[0][0] if pending else nxt
-    for off, part in chunks[resume:]:
+            first = pending[0][0] if pending else nxt
+            finished = call_back()
+            rest = [k for k in range(first, len(chunks)) if k not in finished]
+        finally:
+            call_back()                         # closed by the caller
+        for k, recs in finished.items():
+            yield chunks[k][0], recs
+    for k in rest:
         if is_cancelled():
             return
-        yield off, work(part)
+        yield chunks[k][0], work(chunks[k][1])
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1249,10 +1271,9 @@ class Library:
             return hvc.copy_studies(folder, plans, lambda p: self.register_copy(root_id, p),
                                     is_cancelled, progress)
 
-        def run(work, items):
-            for _offset, done in _read_in_batches(items, get_executor, discard_executor,
-                                                  is_cancelled, work=work, size=_ANON_BATCH):
-                yield done
+        def run(work, items, stop):
+            return _read_in_batches(items, get_executor, discard_executor, stop,
+                                    work=work, size=_ANON_BATCH, settle=True)
         return hva.anonymize_studies(
             folder, plans, lambda p: self.start_anonymous(root_id, p),
             lambda p: self.undo_anonymous(root_id, p), run, is_cancelled, progress)
@@ -1315,8 +1336,8 @@ class Library:
         self.register_copy(root_id, plan)
 
     def undo_anonymous(self, root_id, plan):
-        """None of a study's files could be copied: take start_anonymous back,
-        so that the number goes to the next patient."""
+        """None of a study's files can go in: take start_anonymous back, so
+        that the number goes to the next patient."""
         if os.path.isdir(os.path.join(self._collection_path(root_id), plan['dir'])):
             return                                  # files from an earlier time
         self._drop_entry(root_id, plan['study_uid'])

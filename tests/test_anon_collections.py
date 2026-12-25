@@ -1,12 +1,14 @@
 """Collections of de-identified copies in the library: python -m unittest discover -s tests"""
 
+import contextlib
 import json
 import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from unittest import mock
 
 import pydicom
@@ -23,6 +25,22 @@ from make_dicom import write_file, write_study                     # noqa: E402
 def read(path):
     with open(path, 'rb') as f:
         return f.read()
+
+
+@contextlib.contextmanager
+def held(times):
+    """Every file just written is open in another program for a while: moving
+    it is refused `times` times, as Windows does."""
+    real, tries = os.replace, {}
+
+    def replace(src, dst):
+        tries[src, len(tries)] = 1
+        if sum(s == src for s, _n in tries) <= times:
+            raise PermissionError(13, 'Access is denied')
+        real(src, dst)
+    with mock.patch.object(os, 'replace', replace), \
+            mock.patch.object(hvc, '_HELD_WAITS', (0.001,) * 3):
+        yield tries
 
 
 class Case(unittest.TestCase):
@@ -184,7 +202,169 @@ class Copying(Case):
             res = self.add(col, [a], src)
         self.assertEqual((res['error'], res['new']), ('space', 0))
         self.assertEqual(self.files(self.lib.root_path(col)), [hvc.MANIFEST])
-        self.assertEqual(self.lib._conn().execute("SELECT COUNT(*) FROM anon_study").fetchone(), (0,))
+        self.assertEqual(self.lib.linking_table(col), [])
+        res = self.add(col, [a], src)
+        self.assertEqual((res['new'], [r['patient_id'] for r in self.rows(col)]), (5, ['HCC-001']))
+
+    def numbers(self, col):
+        """{patient number in the files: how many}; no folder may hold two."""
+        folder, out = self.lib.root_path(col), {}
+        for d in next(os.walk(folder))[1]:
+            files = [p for p in self.files(os.path.join(folder, d)) if p.endswith('.dcm')]
+            ids = {pydicom.dcmread(os.path.join(folder, d, p)).PatientID for p in files}
+            self.assertEqual(len(ids), 1, ids)
+            number = ids.pop()
+            self.assertTrue(d.startswith(number), d)
+            out[number] = out.get(number, 0) + len(files)
+        return out
+
+    def ended_early(self, trouble):
+        """A copy that ends while workers are still writing, after nothing but
+        images that are left out; then another patient, then the first again."""
+        a = self.study('a', series=((1, 'Axial', 72),))
+        b = self.study('b', name='KIM', pid='2222', birth='19800101')
+        src = self.scan()
+        col = self.lib.create_anonymous('HCC', self.home, 'HCC')
+        plan = self.lib.copy_plan(col, a, src)
+        order = {f['path']: n for n, f in enumerate(plan['files'])}
+        real, done = hva._one_file, [0]
+
+        def one_file(path, *rest):
+            n = order.get(path, 0)
+            if path in order and n < 8:
+                return 'capture'
+            if n >= 8:
+                time.sleep(0.01)
+                if trouble and n == 8:
+                    raise OSError(28, 'No space left')
+            return real(path, *rest)
+        with ThreadPoolExecutor(6) as pool, mock.patch.object(hva, '_one_file', one_file):
+            res = self.lib.copy_into(col, [plan], progress=lambda n, _t: done.__setitem__(0, n),
+                                     is_cancelled=lambda: not trouble and done[0] >= 8,
+                                     get_executor=lambda: pool)
+            there = self.files(self.lib.root_path(col))
+            time.sleep(0.2)
+            self.assertEqual(self.files(self.lib.root_path(col)), there)      # it is over
+        self.assertEqual(len(there) - 1, res['new'])
+        self.assertGreater(res['new'], 0)
+        self.assertEqual(done[0], res['new'] + 8)
+        self.add(col, [b], src)
+        self.add(col, [a], src)
+        self.assertEqual(self.numbers(col), {'HCC-001': 72, 'HCC-002': 5})
+        self.assertEqual([r[:2] for r in self.lib.linking_table(col)],
+                         [('HCC-001', '12345678'), ('HCC-002', '2222')])
+        return res
+
+    def test_stopping_waits_for_what_the_workers_have_begun(self):
+        self.assertTrue(self.ended_early(trouble=False)['cancelled'])
+
+    def test_so_does_an_error_of_the_disk(self):
+        self.assertEqual(self.ended_early(trouble=True)['error'], 'space')
+
+    def test_a_stopped_study_keeps_its_number(self):
+        """Also when nothing of it was copied: the number is given back only
+        when all its files were looked at."""
+        a = self.study('a')
+        b = self.study('b', name='KIM', pid='2222', birth='19800101')
+        src = self.scan()
+        col = self.lib.create_anonymous('HCC', self.home, 'HCC')
+        calls = []
+        with mock.patch.object(hva, '_one_file', side_effect=AssertionError):
+            res = self.add(col, [a], src, is_cancelled=lambda: calls.append(1) or len(calls) > 2)
+        self.assertEqual((res['cancelled'], res['new']), (True, 0))
+        self.assertEqual(self.files(self.lib.root_path(col)), [hvc.MANIFEST])
+        self.add(col, [b], src)
+        self.add(col, [a], src)
+        self.assertEqual([(r[0], r[1]) for r in self.lib.linking_table(col)],
+                         [('HCC-001', '12345678'), ('HCC-002', '2222')])
+
+    def test_workers_that_die(self):
+        """What was done is counted once, the rest is done without them."""
+        a = self.study('a', series=((1, 'Axial', 72),))
+        src = self.scan()
+        col = self.lib.create_anonymous('HCC', self.home, 'HCC')
+        asked = []
+
+        class Pool(ThreadPoolExecutor):
+            def submit(self, *args):
+                asked.append(1)
+                if len(asked) > 5:
+                    raise RuntimeError('cannot schedule new futures after shutdown')
+                return super().submit(*args)
+        with Pool(4) as pool:
+            res = self.add(col, [a], src, get_executor=lambda: pool)
+        self.assertEqual(len(asked), 6)
+        self.assertEqual((res['new'], res['old'], res['failed'], res['cancelled']), (72, 0, 0, False))
+        self.assertEqual(self.numbers(col), {'HCC-001': 72})
+
+    def test_a_caller_that_fails_leaves_nothing_running(self):
+        a = self.study('a', series=((1, 'Axial', 72),))
+        src = self.scan()
+        col = self.lib.create_anonymous('HCC', self.home, 'HCC')
+        plan = self.lib.copy_plan(col, a, src)
+
+        def progress(done, _total):
+            if done:
+                raise ZeroDivisionError
+        real = hva._one_file
+        with ThreadPoolExecutor(6) as pool, mock.patch.object(
+                hva, '_one_file', lambda *args: time.sleep(0.01) or real(*args)):
+            with self.assertRaises(ZeroDivisionError):
+                self.lib.copy_into(col, [plan], progress=progress, get_executor=lambda: pool)
+            there = self.files(self.lib.root_path(col))
+            time.sleep(0.2)
+            self.assertEqual(self.files(self.lib.root_path(col)), there)
+
+    def test_a_file_held_by_another_program(self):
+        a = self.study('a')
+        src = self.scan()
+        col = self.lib.create_anonymous('HCC', self.home, 'HCC')
+        with held(2) as tries:
+            res = self.add(col, [a], src)
+        self.assertEqual((res['new'], res['failed'], res['error']), (5, 0, None))
+        self.assertGreater(len(tries), 10)
+        parts = {os.path.basename(src) for src, _n in tries if src.endswith('.part')}
+        # by their names they are known as ours, whoever wrote them
+        self.assertTrue(parts and all(n.startswith(hvc._PART + hvc.RUN) for n in parts), parts)
+        self.assertFalse([p for p in self.files(self.lib.root_path(col)) if hvc._PART in p])
+
+    def test_a_file_that_is_not_let_go(self):
+        """The copy stops; what is half-written goes as soon as it can."""
+        a = self.study('a')
+        src = self.scan()
+        col = self.lib.create_anonymous('HCC', self.home, 'HCC')
+        plan = self.lib.copy_plan(col, a, src)
+        real_replace, real_remove, keep = os.replace, os.remove, [2]
+
+        def replace(src, dst):
+            if src.endswith('.part'):
+                raise PermissionError(13, 'Access is denied')
+            real_replace(src, dst)
+
+        def remove(path):
+            if path.endswith('.part') and keep[0]:
+                keep[0] -= 1
+                raise PermissionError(13, 'Access is denied')
+            real_remove(path)
+        with mock.patch.object(os, 'replace', replace), mock.patch.object(os, 'remove', remove), \
+                mock.patch.object(hvc, '_HELD_WAITS', (0.001,) * 3):
+            res = self.lib.copy_into(col, [plan])
+        self.assertEqual((res['new'], res['error'], keep), (0, 'Access is denied', [0]))
+        self.assertEqual(self.files(self.lib.root_path(col)), [hvc.MANIFEST])
+
+    def test_reasons_are_told_by_series(self):
+        a = self.study('a', series=((1, 'Axial', 40), (2, 'Screen', 30), (3, 'HBP', 20)))
+        src = self.scan()
+        col = self.lib.create_anonymous('HCC', self.home, 'HCC')
+        plan = self.lib.copy_plan(col, a, src)
+        screen = next(s for s, (_n, desc) in plan['labels'].items() if desc == 'Screen')
+        captures = {f['path'] for f in plan['files'] if f['series'] == screen}
+        real = hva._one_file
+        with ThreadPoolExecutor(4) as pool, mock.patch.object(
+                hva, '_one_file', lambda p, *rest: 'capture' if p in captures else real(p, *rest)):
+            res = self.lib.copy_into(col, [plan], get_executor=lambda: pool)
+        self.assertEqual(res['new'], 60)
+        self.assertEqual([x[1:] for x in res['skipped']], [(screen, 'capture', 30)])
 
     def test_from_one_set_into_another(self):
         a = self.study('a')

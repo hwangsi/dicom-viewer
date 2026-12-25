@@ -44,7 +44,7 @@ class Case(unittest.TestCase):
 
     def job(self, days=-1000, code='HCC-001', study=STUDY):
         return {'folder': self.out, 'secret': SECRET, 'code': code, 'days': days,
-                'study_uid': study}
+                'study_uid': study, 'run': 'test'}
 
     def run_one(self, path, series=SERIES, **job):
         sop = str(pydicom.dcmread(path, force=True, stop_before_pixels=True)

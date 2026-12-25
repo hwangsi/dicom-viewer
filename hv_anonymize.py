@@ -28,6 +28,7 @@ objects that are not images.  The pixels themselves are not looked at.
 Top-level and Qt-free: anonymize_files() runs in the worker processes.
 """
 
+import contextlib
 import functools
 import hashlib
 import hmac
@@ -685,18 +686,18 @@ def _one_file(path, sop_uid, series_uid, job):
     if os.path.exists(final):
         return 'old'
     os.makedirs(folder, exist_ok=True)
-    tmp = hvc.part_name(folder)
+    tmp = hvc.part_name(folder, job['run'])
     try:
         try:
             ds.save_as(tmp, enforce_file_format=True)
-            ok = _passes(tmp, job, pattern)
+            ok = hvc.when_free(_passes, tmp, job, pattern)
         except OSError:
             raise
         except Exception:
             ok = False
         if not ok:
             return 'failed'
-        os.replace(tmp, final)
+        hvc.when_free(os.replace, tmp, final)
         return 'new'
     finally:
         hvc.remove_quietly(tmp)
@@ -731,8 +732,11 @@ def anonymize_studies(root, plans, start, undo, run, is_cancelled=lambda: False,
 
     start(plan) is called before a study's first file: it gives the patient a
     number and makes the study's folder, and fills in 'code', 'days' and 'dir'.
-    undo(plan) takes that back when none of the study's files could be copied.
-    run(work, items) yields work(batch) for batches of the items, in order.
+    undo(plan) takes that back when all of the study's files were looked at and
+    none could go in.  A study that was stopped keeps its number: should the
+    next patient get it as well, two people would become one.
+    run(work, items, is_cancelled) yields (offset, work(batch)) for batches of
+    the items; when it has ended, or been closed, no batch is being worked on.
     The result has 'skipped' besides: [(plan, series UID, reason, images)]."""
     res = hvc.new_result()
     res['skipped'] = []
@@ -752,31 +756,39 @@ def anonymize_studies(root, plans, start, undo, run, is_cancelled=lambda: False,
                 return res
             start(plan)
             job = {'folder': os.path.join(root, plan['dir']), 'study_uid': plan['source_uid'],
-                   'code': plan['code'], 'days': plan['days'], 'secret': plan['secret']}
+                   'code': plan['code'], 'days': plan['days'], 'secret': plan['secret'],
+                   'run': hvc.RUN}
             items = [(f['path'], f['source_sop'], f['series']) for f in files]
-            copied, left_out, n = 0, {}, 0
+            copied, left_out, seen, troubles = 0, {}, 0, []
+
+            def stop(troubles=troubles):
+                return bool(troubles) or is_cancelled()
             try:
-                for outcomes, trouble in run(functools.partial(anonymize_files, job), items):
-                    for (_path, _sop, series), what in zip(items[n:], outcomes):
-                        if what in SKIPPED:
-                            left_out[series, what] = left_out.get((series, what), 0) + 1
-                        else:
-                            res[what] += 1
-                            copied += what != 'failed'
-                    n += len(outcomes)
-                    done += len(outcomes)
-                    if progress:
-                        progress(done, total)
-                    if trouble:
-                        raise OSError(*trouble)
-                if n < len(items):
-                    res['cancelled'] = True
+                with contextlib.closing(run(functools.partial(anonymize_files, job),
+                                            items, stop)) as batches:
+                    for offset, (outcomes, trouble) in batches:
+                        for (_path, _sop, series), what in zip(items[offset:], outcomes):
+                            if what in SKIPPED:
+                                left_out[series, what] = left_out.get((series, what), 0) + 1
+                            else:
+                                res[what] += 1
+                                copied += what != 'failed'
+                        seen += len(outcomes)
+                        done += len(outcomes)
+                        if trouble:             # not out of the loop yet: other batches
+                            troubles.append(trouble)            # are still being written
+                        if progress:
+                            progress(done, total)
             finally:
+                hvc.drop_parts(job['folder'])
                 hvc.drop_empty_dirs(job['folder'])
-                if not copied:
+                if seen == len(items) and not copied:
                     undo(plan)
                 res['skipped'] += [(plan, s, why, k) for (s, why), k in left_out.items()]
-            if res['cancelled']:
+            if troubles:
+                raise OSError(*troubles[0])
+            if seen < len(items):
+                res['cancelled'] = True
                 return res
     except OSError as exc:
         res['error'] = hvc.stop_reason(exc)

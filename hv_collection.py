@@ -16,9 +16,11 @@ No Qt and no database here (hv_library keeps the index).
 
 import errno
 import hashlib
+import itertools
 import json
 import os
 import re
+import secrets
 import shutil
 import time
 import unicodedata
@@ -32,6 +34,9 @@ _FORMAT_ANONYMOUS = 'hwangviewer-anonymized-collection'
 _VERSION = 1
 
 _PART         = '.hv-copy-'            # half-written copies; a dot file is never indexed
+RUN           = secrets.token_hex(2)   # in the names of those this run of the program writes
+_part_no      = itertools.count()
+_HELD_WAITS   = (0.05, 0.1, 0.2, 0.4, 0.8)     # s, between tries when another program has a file open
 _CHUNK        = 1 << 20
 _SPACE_MARGIN = 200 * 1024 * 1024      # left free on the disk a collection is on
 
@@ -139,15 +144,15 @@ def save_manifest(folder, data):
     """Replace collection.json in one step -> digest of what was written."""
     raw = json.dumps(data, ensure_ascii=False, indent=1).encode('utf-8')
     path = os.path.join(folder, MANIFEST)
-    tmp = os.path.join(folder, f"{_PART}{os.getpid()}.json")
+    tmp = os.path.join(folder, f"{_PART}{RUN}.json")
     try:
         with open(tmp, 'wb') as f:
             f.write(raw)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        when_free(os.replace, tmp, path)
     except OSError:
-        remove_quietly(tmp)
+        remove_quietly(tmp)             # or the next one written takes its place
         raise
     return hashlib.sha1(raw).hexdigest()
 
@@ -267,9 +272,49 @@ def remove_quietly(path):
         pass
 
 
-def part_name(folder):
-    """Where a file is written before it gets its name."""
-    return os.path.join(folder, f"{_PART}{os.getpid()}.part")
+def when_free(act, *args):
+    """act(*args), tried again for a second and a half while access is refused.
+
+    On Windows a file cannot be renamed, read or deleted while another program
+    has it open and does not allow that; virus scanners, backup and sync
+    clients open files that have just been written, for a moment."""
+    for pause in _HELD_WAITS:
+        try:
+            return act(*args)
+        except PermissionError:
+            time.sleep(pause)
+    return act(*args)
+
+
+def part_name(folder, run=RUN):
+    """Where a file is written before it gets its name.  run: RUN of the
+    program itself; its worker processes have another one of their own.
+    Hardly longer than the final name: Windows counts the whole path."""
+    return os.path.join(folder, f"{_PART}{run}{os.getpid():x}-{next(_part_no):x}.part")
+
+
+def drop_parts(folder):
+    """Delete what this run of the program left half-written in `folder`."""
+    left = [os.path.join(d, n) for d, _subdirs, files in os.walk(folder) for n in files
+            if n.startswith(_PART + RUN)]
+    for pause in (*_HELD_WAITS, 0):
+        for path in left:
+            remove_quietly(path)
+        left = [p for p in left if os.path.exists(p)]
+        if not left:
+            return
+        time.sleep(pause)
+
+
+def _drop_leftover(folder, name):
+    """Delete a half-written copy found before copying starts, unless it may be
+    another PC's copy in progress: not ours, and less than a day old."""
+    path = os.path.join(folder, name)
+    try:
+        if name.startswith(_PART + RUN) or time.time() - os.path.getmtime(path) > 86400:
+            os.remove(path)
+    except OSError:
+        pass
 
 
 def drop_empty_dirs(folder):
@@ -320,7 +365,7 @@ def _copy_file(src, folder, name):
         final = os.path.join(folder, name or sha.hexdigest()[:20] + '.dcm')
         if os.path.exists(final):
             return False
-        os.replace(tmp, final)
+        when_free(os.replace, tmp, final)
         return True
     finally:
         remove_quietly(tmp)
@@ -339,14 +384,9 @@ def _present(plan, folder):
     names = set()
     for d, _subdirs, files in os.walk(folder):
         names.update(files)
-        for n in files:                 # left by a crash; a fresh one is another PC's copy
+        for n in files:
             if n.startswith(_PART):
-                path = os.path.join(d, n)
-                try:
-                    if time.time() - os.path.getmtime(path) > 86400:
-                        os.remove(path)
-                except OSError:
-                    pass
+                _drop_leftover(d, n)
     return names, {sop for sop, path in plan['have'] if os.path.exists(path)}
 
 
@@ -396,6 +436,7 @@ def copy_studies(root, plans, register, is_cancelled=lambda: False, progress=Non
     it in collection.json.  Returns new_result() filled in.  What was copied
     until an error stays, and copying the same studies again completes them."""
     res = new_result()
+    folders = []
     todo = missing_files(root, plans, res, is_cancelled)
     total = sum(len(files) for _p, files in todo)
     done = 0
@@ -406,7 +447,8 @@ def copy_studies(root, plans, register, is_cancelled=lambda: False, progress=Non
             return res
         for plan, files in todo:
             if files:           # the folder first: an entry without one is taken for a leftover
-                os.makedirs(os.path.join(root, plan['dir']), exist_ok=True)
+                folders.append(os.path.join(root, plan['dir']))
+                os.makedirs(folders[-1], exist_ok=True)
                 register(plan)
             for f in files:
                 if is_cancelled():
@@ -424,4 +466,7 @@ def copy_studies(root, plans, register, is_cancelled=lambda: False, progress=Non
                     progress(done, total)
     except OSError as exc:
         res['error'] = stop_reason(exc)
+    finally:
+        for folder in folders:
+            drop_parts(folder)
     return res
