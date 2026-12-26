@@ -461,7 +461,7 @@ README.md          — 본 문서
 ### 확인한 범위
 
 - 자동 테스트는 macOS(Python 3.12, 3.10)와 Windows(Python 3.12)에서 통과했습니다.
-- Windows에서 one-file EXE로 확인: 폴더 등록, 컬렉션, 저장된 필터, DICOM과 NIfTI 내보내기, 중지, 내보내는 중에 닫기와 강제 종료, 다시 실행. 합성 데이터로 했습니다.
+- Windows에서 one-file EXE로 확인: 폴더 등록, 컬렉션, 저장된 필터, DICOM과 NIfTI 내보내기, 중지, 내보내는 중에 닫기와 강제 종료, 다시 실행. 합성 데이터로 했습니다. 화면 배율은 200%에서만 확인했습니다.
 - 공개 팬텀 자료 17종([dcm2niix 시험용](https://github.com/neurolabusc/dcm_qa); Siemens, Philips, GE, Canon, Toshiba, UIH의 CT·MR)에서 NIfTI의 화소, 위치, b-value, 확산 방향을 dcm2niix와 비교했습니다. 화소는 화면에 보이는 값 기준(dcm2niix의 `-p n`)이고, Philips는 `philips_factor`를 곱한 값이 dcm2niix의 기본 설정과 같은 것을 확인했습니다.
 - DICOMDIR은 pydicom과 dcmtk로 읽어 확인했습니다. 병원의 CD 뷰어나 PACS에서는 확인하지 못했습니다.
 

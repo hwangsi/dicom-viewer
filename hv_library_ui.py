@@ -3577,7 +3577,8 @@ class LibraryPage(QWidget):
         and for the date, which says nothing when its end is missing."""
         hh = self.table.horizontalHeader()
         self.table.ensurePolished()
-        day = math.ceil(QFontMetricsF(self.table.font()).horizontalAdvance('2026-12-28')) + 2 * 11
+        text = QFontMetricsF(self.table.font())             # (digits are not equally wide in every font)
+        day = math.ceil(max(text.horizontalAdvance(f'{n * 4}-{n * 2}-{n * 2}') for n in '0123456789')) + 2 * 11
         for c, width in _WIDTHS.items():
             if self._is_ours(c):
                 self._given[c] = max(width, hh.title_width(c), day if c == C_DATE else 0)
