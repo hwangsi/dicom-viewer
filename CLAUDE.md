@@ -6,8 +6,9 @@ v4.8.0 (2026-12-26) — 컬러 영상, 다중 프레임과 클립 재생, 초음
 버전과 개발 순서의 기준은 `docs/ROADMAP.md`다. `main` 계열 브랜치는 그 문서 8절의 **흐름 A(임상)** 를 맡는다: 모델 호출, 네트워크, 연구 모드 화면을 코어에 만들지 않고, 새 패키지를 넣지 않는다. 버전을 마치면 그 문서의 1절 표와 7절도 고친다
 
 ## 파일
-- `dicom_viewer.py` : 메인 창과 뷰어 (6701 lines). `__main__`으로 실행되므로 다른 모듈이 여기서 import할 수 없음
+- `dicom_viewer.py` : 메인 창과 뷰어 (6761 lines). `__main__`으로 실행되므로 다른 모듈이 여기서 import할 수 없음
 - `hv_dicom.py` : Qt 없는 DICOM 헬퍼 (헤더·픽셀·프레임 읽기, W/L 적용, 썸네일, 두 점 사이의 축척, 후보 파일 수집, 태그 텍스트). 워커 프로세스가 import하는 모듈
+- `hv_jpeg.py` : 8비트 JPEG를 Qt로 푸는 pydicom 해독기 (Qt 사용, 뷰어 프로세스 전용. 워커는 pylibjpeg를 그대로 쓴다)
 - `hv_library.py` : 스터디 라이브러리 색인 (SQLite, Qt 없음)
 - `hv_collection.py` : 컬렉션 폴더 — 이름 규칙, `collection.json`, 용도별 입력 칸의 정의(`FIELDS`), 복사 (Qt·DB 없음)
 - `hv_anonymize.py` : 익명화 사본 — PS3.15 표, 데이터셋 정리, 글자 찍힌 영상 거르기, 남은 정보 검사 (Qt·DB 없음, 워커에서 실행)
@@ -15,7 +16,7 @@ v4.8.0 (2026-12-26) — 컬러 영상, 다중 프레임과 클립 재생, 초음
 - `hv_nifti.py` : 시리즈 하나를 NIfTI-1 볼륨으로 (Qt·DB 없음, 워커에서 실행)
 - `hv_xlsx.py` : 표 하나를 `.xlsx`로 (표준 라이브러리만 사용; 글자는 글자 칸, 정수는 숫자 칸이라 Excel이 번호를 바꾸지 않음)와 CSV 칸 다듬기(`csv_cell`). 연결표와 검사 목록에 사용
 - `hv_library_ui.py` : 라이브러리 화면 (`LibraryPage`, `LibraryScanner`, `CollectionCopier`, 문자열 표 `STRINGS`)
-- `tests/` : `python -m unittest discover -s tests` — 합성 DICOM만 사용 (`tests/make_dicom.py`). `test_library.py`(색인), `test_library_ui.py`(라이브러리 화면), `test_collections.py` / `test_collections_ui.py`(컬렉션; 휴지통은 `page._trash`를 바꿔 끼우고 저장 위치는 임시 폴더를 넘긴다 — 실제 휴지통·문서 폴더를 건드리지 말 것), `test_anonymize.py`(파일 하나의 익명화), `test_anon_collections.py`(익명화 컬렉션과 연결표), `test_fields.py`(연구·교육 컬렉션의 입력 칸: 병합, 색인, 익명화 사본으로 옮기기, 화면, 진단 가리기), `test_nifti.py`(볼륨의 위치·값·확산 정보·빼는 이유; 결과를 시험 안의 작은 해석기로 읽는다), `test_export.py`(DICOMDIR과 NIfTI 폴더, 워커, 중지·오류), `test_export_ui.py`(내보내기 창과 메뉴; `export_home`을 임시 폴더로 정해 둔다), `test_workers.py`(강제 종료 뒤 워커가 끝나는지), `test_viewer_tabs.py`(실제 메인 창의 탭; `LOCALAPPDATA`/`APPDATA`를 임시 폴더로 돌려 놓고 띄움), `test_ultrasound.py`(색 공간, 프레임, 썸네일, 거리; Qt 없음), `test_clips.py`(실제 메인 창: 화면·복사·저장한 그림의 색, 프레임 넘기기, 재생과 막대, 동기화). 실제 창을 띄우는 시험은 `LocaleManager.instance()._lang`을 `ko`로 정해 PC의 언어에 매이지 않게 한다
+- `tests/` : `python -m unittest discover -s tests` — 합성 DICOM만 사용 (`tests/make_dicom.py`). `test_library.py`(색인), `test_library_ui.py`(라이브러리 화면), `test_collections.py` / `test_collections_ui.py`(컬렉션; 휴지통은 `page._trash`를 바꿔 끼우고 저장 위치는 임시 폴더를 넘긴다 — 실제 휴지통·문서 폴더를 건드리지 말 것), `test_anonymize.py`(파일 하나의 익명화), `test_anon_collections.py`(익명화 컬렉션과 연결표), `test_fields.py`(연구·교육 컬렉션의 입력 칸: 병합, 색인, 익명화 사본으로 옮기기, 화면, 진단 가리기), `test_nifti.py`(볼륨의 위치·값·확산 정보·빼는 이유; 결과를 시험 안의 작은 해석기로 읽는다), `test_export.py`(DICOMDIR과 NIfTI 폴더, 워커, 중지·오류), `test_export_ui.py`(내보내기 창과 메뉴; `export_home`을 임시 폴더로 정해 둔다), `test_workers.py`(강제 종료 뒤 워커가 끝나는지), `test_viewer_tabs.py`(실제 메인 창의 탭; `LOCALAPPDATA`/`APPDATA`를 임시 폴더로 돌려 놓고 띄움), `test_ultrasound.py`(색 공간, 프레임, 썸네일, 거리; Qt 없음), `test_jpeg.py`(Qt 해독기: 색 판정마다 pylibjpeg와 비교), `test_clips.py`(실제 메인 창: 화면·복사·저장한 그림의 색, 프레임 넘기기, 재생과 막대, 동기화). 실제 창을 띄우는 시험은 `LocaleManager.instance()._lang`을 `ko`로 정해 PC의 언어에 매이지 않게 한다
 - `docs/ROADMAP.md` : 개발 로드맵 (버전별 범위와 완료 기준, 임상·연구 두 흐름의 분담)
 - `HwangViewer.spec` : PyInstaller 빌드 스펙 (`HWANG_BUILD_MODE=onedir`이면 폴더형 빌드)
 - `build.bat` : 가상환경 생성 + 의존성 설치 + PyInstaller 빌드 자동화 (`build.bat onedir` 지원)
@@ -31,19 +32,19 @@ v4.8.0 (2026-12-26) — 컬러 영상, 다중 프레임과 클립 재생, 초음
 [TIMER] 전체 로딩:           2.953s  (총 320개 파일, 8시리즈)
 ```
 
-## 로딩 파이프라인 (`_load_path` → `_load_candidates` → `_load_into_tab`, ~line 5679)
+## 로딩 파이프라인 (`_load_path` → `_load_candidates` → `_load_into_tab`, ~line 5739)
 
 `_load_path(path)`는 0단계(후보 수집)만 하고 `_load_candidates(candidates, cache_key, source)`가 재진입을 막은 뒤 `_load_into_tab`에서 1~4단계를 돈다.
 1단계(헤더 스캔)가 성공한 뒤에야 들어갈 탭을 정하고 화면을 바꾼다 — 그때까지 사용자는 보던 화면을 그대로 본다. `source`가 이미 열린 탭과 같고 파일 수도 같으면 다시 읽지 않고 그 탭으로 간다.
 라이브러리에서 스터디를 열 때는 색인이 준 파일 목록으로 `_load_candidates`를 바로 부른다 (0단계 없음).
 
-### 0단계 — 후보 파일 수집 (`_collect_dicom_candidates`, hv_dicom.py:476)
+### 0단계 — 후보 파일 수집 (`_collect_dicom_candidates`, hv_dicom.py:482)
 - `os.walk` 한 번으로 수집, 확장자는 대소문자 무시 비교
   - 예전 `rglob("*.dcm") + rglob("*.DCM")`는 Windows(대소문자 무시 glob)에서 모든 파일을 두 번 잡았음 → 스캔 2배 + 슬라이스 중복
 - `.dcm`이 있으면 `.dcm`만, 없으면 `_NON_DICOM_EXTS`/`_NON_DICOM_NAMES`(exe, dll, inf, html, DICOMDIR 등)를 뺀 전체
 - 점(.)으로 시작하는 파일 제외
 
-### 1단계 — 헤더 스캔 (`_scan_headers`, line 5181)
+### 1단계 — 헤더 스캔 (`_scan_headers`, line 5241)
 - 워커 풀(`_get_pool`, line 83)에 배치 단위(4~64개)로 제출, 결과는 입력(경로 정렬) 순서 유지
 - `_read_dicom_header()`가 `_is_image_header()`로 비DICOM/DICOMDIR 거부 (force=True가 아무 파일이나 읽어버리는 문제)
 - 8개 이하 파일, 또는 워커가 안 떠 있는데 100개 미만이면 메인 프로세스에서 직접 읽음
@@ -53,8 +54,8 @@ v4.8.0 (2026-12-26) — 컬러 영상, 다중 프레임과 클립 재생, 초음
 ### 2단계 — 시리즈 그룹핑 ✅ 빠름
 - SeriesInstanceUID 기준 그룹핑 + InstanceNumber 정렬, 다중 프레임 파일은 `images_of()`로 프레임마다 한 항목으로 펼친다 (아래 "다중 프레임과 클립")
 
-### 3단계 — 썸네일 생성 (`_make_thumbnails`, line 5217) ✅ 병렬
-- 워커 풀에서 `_thumbnail()`(hv_dicom.py:384)이 가운데 영상(클립이면 가운데 프레임)을 디코딩해 `(폭, 높이, bytes)` 반환. 컬러면 화소당 3바이트, 아니면 1바이트
+### 3단계 — 썸네일 생성 (`_make_thumbnails`, line 5277) ✅ 병렬
+- 워커 풀에서 `_thumbnail()`(hv_dicom.py:390)이 가운데 영상(클립이면 가운데 프레임)을 디코딩해 `(폭, 높이, bytes)` 반환. 컬러면 화소당 3바이트, 아니면 1바이트
 - QPixmap 변환(`_thumb_pixmap`, `hv_library_ui.as_image`)만 메인 스레드
 
 ### 4단계 — 패널 로드
@@ -70,9 +71,9 @@ v4.8.0 (2026-12-26) — 컬러 영상, 다중 프레임과 클립 재생, 초음
 - 강제 종료되면 워커가 스스로 끝난다 (`hv_dicom._end_with_parent`, 풀의 initializer). 그렇지 않으면 워커가 끝없이 일을 기다려 EXE가 잠기고 `_MEI` 폴더도 남는다. 쓰던 파일은 도중에 끊기므로, 워커가 쓰는 것은 다 됐는지 알아볼 수 있어야 한다 (임시 이름으로 쓰고 바꾸기, 맨 나중에 쓰는 `DICOMDIR`)
 
 ## 스크롤 미리읽기 (DicomPanel)
-- `_render()` 성공 후 `_request_prefetch()` → 이벤트 루프가 비면 `_schedule_prefetch()` (line 1945)
+- `_render()` 성공 후 `_request_prefetch()` → 이벤트 루프가 비면 `_schedule_prefetch()` (line 1974)
 - 진행 방향으로 4장, 반대로 2장 (로드 직후 첫 렌더는 ±1장만), DWI b-value 필터 순서 존중
-- `ThreadPoolExecutor`(2~4 스레드) — 디코더(openjpeg/libjpeg/numpy)가 GIL을 놓으므로 스레드로 충분
+- `ThreadPoolExecutor`(2~4 스레드). openjpeg, pylibjpeg-libjpeg, RLE는 푸는 동안 GIL을 놓지 않는다 (놓는다고 적혀 있었지만 노트북에서 재 보니 아니었다). 낱장을 넘길 때는 괜찮지만 클립은 창이 멈추므로 `_read_ahead`가 나눈다 (아래 "재생")
 - 캐시: 패널당 40장 또는 192 MB, 현재 슬라이스에서 먼 것부터 제거 (`_cache_put`, `_trim_cache`). 재생 중에는 앞으로 8장(`_PREFETCH_PLAYING`)을 미리 읽고, 미리 읽어 둔 프레임도 이 한도에 넣어 센다
 - `self.series`를 바꾸는 곳에서는 반드시 `_reset_pixel_cache()` 호출 (진행 중 prefetch 취소)
 
@@ -82,6 +83,9 @@ v4.8.0 (2026-12-26) — 컬러 영상, 다중 프레임과 클립 재생, 초음
 - `_read_pixel_array`가 돌려주는 것은 둘 중 하나다: 회색은 rescale을 적용한 float32 (행, 열), 컬러는 uint8 (행, 열, 3) RGB. 화면에는 `windowed()`를 거친 것이 나간다. **화소를 새로 쓰는 코드는 두 경우를 모두 다뤄야 한다.** 숫자가 필요하면 `luminance()`(ROI 통계가 쓴다)
 - RGB와 YBR의 변환은 pydicom이 한다. 팔레트는 `_palette`의 표로 우리가 바꾼다. 8비트보다 깊은 컬러는 8비트로 줄이고, pydicom이 바꾸지 않는 `YBR_PARTIAL_*`은 밝기만 회색으로 보인다
 - 컬러의 W/L은 `AS_STORED`(127.5, 255)에서 시작하고 그때는 값을 건드리지 않는다. 회색 8비트 초음파도 같다. 회색과 컬러가 섞인 시리즈에서는 W/L이 회색 영상에만 걸린다 (`_window_applies`)
+- **JPEG (`hv_jpeg.py`)**: 뷰어 프로세스에서는 pydicom의 JPEG Baseline/Extended 해독기를 `decode_frame`으로 바꿔 끼운다 (`DicomViewer.__init__` → `install()`). pylibjpeg는 노트북에서 1280×1024 한 장에 0.1초가 걸리고 그동안 GIL을 잡고 있다
+  - Qt(libjpeg-turbo)는 색을 스스로 정한다. 그래서 `_look_at`으로 파일의 표시(JFIF, Adobe)를 읽어 pydicom의 판정과 같을 때만 맡긴다. 표시가 없는 RGB는 Adobe 표시를 끼워 넣어 알려 준다. 서로 어긋나는 파일, 12비트, 잘린 파일은 pylibjpeg로 간다 — 잘린 파일을 Qt에 주면 나머지를 회색으로 채우고 성공했다고 한다
+  - 값은 최대 3 다르다 (손실 압축의 반올림). 워커에서 만드는 NIfTI와 첫 썸네일은 pylibjpeg의 값이다
 - MPEG-2, H.264, H.265는 디코더가 없다 (`is_video` → 패널에 `panel_video`). 그 밖에 읽지 못한 영상은 `panel_unreadable`
 
 ### 프레임
@@ -94,8 +98,9 @@ v4.8.0 (2026-12-26) — 컬러 영상, 다중 프레임과 클립 재생, 초음
 
 ### 재생 (`_ClipPlayer`, `_ClipBar`)
 - **디코딩이 끝난 프레임만 보여 준다** (`is_ready`) → 재생 때문에 창이 멈추지 않는다. 그리기가 늦으면 프레임을 건너뛰어 속도를 지키고, 디코딩이 늦으면 느리게 모두 보여 준다. 속도는 파일의 값, 없으면 초당 15장
+- 미리읽기는 `_read_ahead`: 보통은 스레드, 느린 압축(`is_slow`: 비압축과 Qt가 푸는 JPEG가 아닌 것)의 클립은 떠 있는 워커 풀에 맡긴다. 그런 클립을 열 때(`load_series`)와 재생을 시작할 때 풀을 띄워 둔다. 워커가 죽었으면 풀을 버리고 스레드로 이어 간다
 - `on`은 사용자가 켰다는 뜻이고, `hold(이유)`/`release(이유)`는 잠깐 멈추는 것이다: 막대 끌기(`seek`), 그림 복사(`capture`), 다른 탭이나 라이브러리에 가려진 동안(`hideEvent`). 손으로 프레임을 넘기면 꺼진다. `PgUp`/`PgDn`은 재생을 이어 간다
-- 막대는 `letterbox()` 아래쪽 가운데에 있고 정보 표시(`T`)를 따른다. 화면을 그림으로 만드는 코드는 그 앞뒤로 `capture(True)`/`capture(False)`를 부를 것 (막대가 그림에 들어가지 않게)
+- 막대는 `letterbox()` 아래쪽 가운데에 있고 정보 표시(`T`)를 따른다. 좁은 패널에서는 모서리 글자의 옆이나 위로 비킨다 (`bottom_text`). `P`로 옮길 때는 글자와 함께 제자리에 있는 것이 맞다 (영상 안에서 보는 곳이 바뀌는 것이다). 화면을 그림으로 만드는 코드는 그 앞뒤로 `capture(True)`/`capture(False)`를 부를 것 (막대가 그림에 들어가지 않게)
 - `S`는 활성 패널, 동기화 그룹에 들었으면 그 그룹 전체
 
 ### 거리 (`scale_between`)
@@ -132,19 +137,19 @@ v4.8.0 (2026-12-26) — 컬러 영상, 다중 프레임과 클립 재생, 초음
 | `GroupSyncManager` | 1257 | 멀티패널 슬라이스 동기화 관리 (탭마다 하나) |
 | `AutoSizeLabel` | 1438 | 동적 폰트 크기 자동 조정 라벨 |
 | `_ClipPlayer` | 1485 | 클립 재생 (패널마다 하나) |
-| `_ClipBar` | 1573 | 클립 아래의 재생 단추와 위치 막대 |
-| `DicomPanel` | 1671 | 단일 슬라이스 뷰어 (W/L, 줌, 팬, 어노테이션) |
-| `BValueOverlay` | 3500 | DWI b-value 필터 오버레이 |
-| `SyncBadge` | 3594 | 패널별 그룹 동기화 뱃지 (클릭으로 토글) |
-| `ViewerGrid` | 3644 | 멀티패널 레이아웃 그리드 (탭마다 하나) |
-| `_AreaSelector` | 4194 | ROI 영역 선택 위젯 (Ctrl+Alt+C) |
-| `_LayoutPicker` | 4286 | 레이아웃 선택 다이얼로그 |
-| `SeriesSidebar` | 4386 | 왼쪽 사이드바 (시리즈 목록 + 썸네일, 탭마다 하나) |
-| `LoadingWindow` | 4554 | 4단계 진행 상황 표시 스플래시 화면 |
-| `_StudyTabBar` | 4664 | 페이지 위 탭 줄 (라이브러리 + 열린 스터디), 가운데 클릭으로 닫기 |
-| `_KeyMenu` | 4686 | 항목마다 글자 키 하나로도 고를 수 있는 팝업 메뉴 (`C` 닫기 선택) |
-| `_ViewerSession` | 4713 | 뷰어 탭 하나: 자기 `SeriesSidebar` + `ViewerGrid` + `GroupSyncManager` + 시리즈 목록 |
-| `DicomViewer` | 4773 | 메인 윈도우 (QMainWindow). 중앙은 탭 줄 + `QStackedWidget`(라이브러리 / 탭별 뷰어 페이지) |
+| `_ClipBar` | 1575 | 클립 아래의 재생 단추와 위치 막대 |
+| `DicomPanel` | 1682 | 단일 슬라이스 뷰어 (W/L, 줌, 팬, 어노테이션) |
+| `BValueOverlay` | 3551 | DWI b-value 필터 오버레이 |
+| `SyncBadge` | 3645 | 패널별 그룹 동기화 뱃지 (클릭으로 토글) |
+| `ViewerGrid` | 3695 | 멀티패널 레이아웃 그리드 (탭마다 하나) |
+| `_AreaSelector` | 4246 | ROI 영역 선택 위젯 (Ctrl+Alt+C) |
+| `_LayoutPicker` | 4338 | 레이아웃 선택 다이얼로그 |
+| `SeriesSidebar` | 4438 | 왼쪽 사이드바 (시리즈 목록 + 썸네일, 탭마다 하나) |
+| `LoadingWindow` | 4606 | 4단계 진행 상황 표시 스플래시 화면 |
+| `_StudyTabBar` | 4716 | 페이지 위 탭 줄 (라이브러리 + 열린 스터디), 가운데 클릭으로 닫기 |
+| `_KeyMenu` | 4738 | 항목마다 글자 키 하나로도 고를 수 있는 팝업 메뉴 (`C` 닫기 선택) |
+| `_ViewerSession` | 4765 | 뷰어 탭 하나: 자기 `SeriesSidebar` + `ViewerGrid` + `GroupSyncManager` + 시리즈 목록 |
+| `DicomViewer` | 4825 | 메인 윈도우 (QMainWindow). 중앙은 탭 줄 + `QStackedWidget`(라이브러리 / 탭별 뷰어 페이지) |
 
 `hv_library.py` / `hv_library_ui.py`
 
@@ -168,31 +173,32 @@ v4.8.0 (2026-12-26) — 컬러 영상, 다중 프레임과 클립 재생, 초음
 | 함수 | 위치 | 역할 |
 |------|------|------|
 | `_read_dicom_header()` / `_read_dicom_headers()` | hv_dicom.py:72 / 87 | 워커용 헤더 읽기 (단건 / 배치) |
-| `_read_pixel_array()` | hv_dicom.py:325 | 영상이나 프레임 하나의 화소: float32 회색 또는 uint8 RGB (패널, prefetch, 썸네일 공용) |
-| `_thumbnail()` | hv_dicom.py:384 | 썸네일용 bytes, 회색 또는 RGB (워커) |
-| `images_of()` / `_frames_of()` / `image_starts()` / `image_key()` | hv_dicom.py:185 / 194 / 216 / 221 | 파일 하나를 넘겨 볼 항목들로 / 프레임별 헤더 / 영상이 시작하는 자리 / 영상 하나를 가리키는 키 |
-| `_read_frame()` / `windowed()` | hv_dicom.py:281 / 373 | 프레임 하나만 읽기 / W/L을 적용한 화면 값 |
-| `scale_between()` | hv_dicom.py:413 | 두 점 사이에서 통하는 mm/화소, 모르면 (None, None) |
-| `_collect_dicom_candidates()` | hv_dicom.py:476 | 후보 파일 수집 |
-| `_tag()` / `_fmt_date()` | hv_dicom.py:545 / 569 | 태그 값 → 표시용 문자열 (한글 인코딩 처리) |
+| `_read_pixel_array()` | hv_dicom.py:331 | 영상이나 프레임 하나의 화소: float32 회색 또는 uint8 RGB (패널, prefetch, 썸네일 공용) |
+| `_thumbnail()` | hv_dicom.py:390 | 썸네일용 bytes, 회색 또는 RGB (워커) |
+| `images_of()` / `_frames_of()` / `image_starts()` / `image_key()` | hv_dicom.py:191 / 200 / 222 / 227 | 파일 하나를 넘겨 볼 항목들로 / 프레임별 헤더 / 영상이 시작하는 자리 / 영상 하나를 가리키는 키 |
+| `_read_frame()` / `windowed()` | hv_dicom.py:287 / 379 | 프레임 하나만 읽기 / W/L을 적용한 화면 값 |
+| `scale_between()` | hv_dicom.py:419 | 두 점 사이에서 통하는 mm/화소, 모르면 (None, None) |
+| `_collect_dicom_candidates()` | hv_dicom.py:482 | 후보 파일 수집 |
+| `_tag()` / `_fmt_date()` | hv_dicom.py:551 / 575 | 태그 값 → 표시용 문자열 (한글 인코딩 처리) |
 | `_get_pool()` / `_ensure_pool_warm()` / `_trim_idle_pool()` | 83~ | 워커 풀 생성 / 미리 띄우기 / 유휴 종료 |
 | `_discard_pool_if()` | 135 | 라이브러리 스캐너가 쓰던 풀이 깨졌을 때만 버림 |
 | `_app_data_dir()` / `_local_data_dir()` | 168 / 179 | 설정·로그 폴더 / 색인·썸네일 폴더 |
 | `_log()` / `_install_crash_logging()` | 223 / 245 | 로그, 크래시 로그 |
-| `DicomPanel.load_series()` | 1742 | 패널에 시리즈 로드, 픽셀 캐시·W/L 초기화 |
-| `DicomPanel._get_pixel()` | 1856 | 캐시 → prefetch 결과 → 디스크 순으로 픽셀 확보 |
-| `DicomPanel._schedule_prefetch()` | 1945 | 주변 슬라이스 미리읽기 |
-| `DicomPanel._render()` | 1993 | 현재 슬라이스 QPixmap 렌더 |
-| `ViewerGrid.load_multi_series()` | 3943 | 여러 패널에 시리즈 분배 |
-| `DicomViewer._scan_headers()` | 5181 | 1단계 헤더 스캔 |
-| `DicomViewer._make_thumbnails()` | 5217 | 3단계 144×144 썸네일 (병렬) |
-| `DicomViewer._load_path()` / `_load_candidates()` / `_load_into_tab()` | 5679 / 5699 / 5718 | 경로 열기(0단계) / 재진입 방지 / 1~4단계 + 탭 선택 |
-| `DicomViewer.toggle_library()` / `_show_library()` | 5852 / 5856 | 라이브러리 ↔ 현재 뷰어 탭 전환 (`W`) |
-| `DicomViewer._new_session()` / `_tab_for_load()` / `_activate_session()` / `_close_session()` | 5884 / 5970 / 6004 / 6084 | 탭 만들기 / 로드가 들어갈 탭 고르기 / 현재 탭 바꾸기 / 탭 닫기 |
-| `DicomViewer._ask_close_tabs()` | 6060 | `C`: 이 환자만 / 모든 환자 닫기 선택 팝업 |
-| `DicomViewer._name_session()` / `_make_room_for_tab()` | 5937 / 5985 | 탭 제목·툴팁 / 탭 수 상한에서 오래된 탭 닫기 제안 |
-| `DicomViewer._open_from_library()` / `start_library()` | 6166 / 6193 | 라이브러리에서 스터디 열기 / 시작 시 화면 선택 + 백그라운드 재스캔 |
-| `DicomViewer._open_dropped()` | 6628 | 드롭: 폴더 여러 개면 탭 하나씩, 아니면 첫 항목 |
+| `DicomPanel.load_series()` | 1755 | 패널에 시리즈 로드, 픽셀 캐시·W/L 초기화 |
+| `DicomPanel._get_pixel()` | 1871 | 캐시 → prefetch 결과 → 디스크 순으로 픽셀 확보 |
+| `DicomPanel._schedule_prefetch()` | 1974 | 주변 슬라이스 미리읽기 |
+| `DicomPanel._read_ahead()` | 1960 | 미리읽기 하나를 스레드나 워커에 맡기기 |
+| `DicomPanel._render()` | 2021 | 현재 슬라이스 QPixmap 렌더 |
+| `ViewerGrid.load_multi_series()` | 3995 | 여러 패널에 시리즈 분배 |
+| `DicomViewer._scan_headers()` | 5241 | 1단계 헤더 스캔 |
+| `DicomViewer._make_thumbnails()` | 5277 | 3단계 144×144 썸네일 (병렬) |
+| `DicomViewer._load_path()` / `_load_candidates()` / `_load_into_tab()` | 5739 / 5759 / 5778 | 경로 열기(0단계) / 재진입 방지 / 1~4단계 + 탭 선택 |
+| `DicomViewer.toggle_library()` / `_show_library()` | 5912 / 5916 | 라이브러리 ↔ 현재 뷰어 탭 전환 (`W`) |
+| `DicomViewer._new_session()` / `_tab_for_load()` / `_activate_session()` / `_close_session()` | 5944 / 6030 / 6064 / 6144 | 탭 만들기 / 로드가 들어갈 탭 고르기 / 현재 탭 바꾸기 / 탭 닫기 |
+| `DicomViewer._ask_close_tabs()` | 6120 | `C`: 이 환자만 / 모든 환자 닫기 선택 팝업 |
+| `DicomViewer._name_session()` / `_make_room_for_tab()` | 5997 / 6045 | 탭 제목·툴팁 / 탭 수 상한에서 오래된 탭 닫기 제안 |
+| `DicomViewer._open_from_library()` / `start_library()` | 6226 / 6253 | 라이브러리에서 스터디 열기 / 시작 시 화면 선택 + 백그라운드 재스캔 |
+| `DicomViewer._open_dropped()` | 6688 | 드롭: 폴더 여러 개면 탭 하나씩, 아니면 첫 항목 |
 | `read_index_record()` | hv_library.py:230 | 워커용 색인 레코드 읽기 (필요한 태그만) |
 | `_common_dir()` | hv_library.py:513 | 정렬상 첫·끝 경로로 스터디의 공통 폴더 계산 |
 | `Library.add_root()` / `scan_root()` | hv_library.py:831 / 906 | 폴더 등록 (겹침 처리) / 증분 스캔 |
@@ -213,13 +219,13 @@ v4.8.0 (2026-12-26) — 컬러 영상, 다중 프레임과 클립 재생, 초음
 | `why_not()` / `anonymize()` / `_passes()` | hv_anonymize.py:321 / 750 / 789 | 빼야 할 영상인지 / 데이터셋 익명화 / 쓴 파일 다시 검사 |
 | `LibraryPage.save_linking_table()` / `save_list()` / `_save_table()` | hv_library_ui.py:4660 / 4682 / 4630 | 연결표 / 검사 목록 저장 (`.xlsx` 또는 CSV) / 둘이 같이 쓰는 파일 쓰기 |
 | `LibraryPage.hide_diagnoses()` / `_cover()` / `hides_diagnosis()` | hv_library_ui.py:3508 / 3522 / 3502 | 진단 가리기 켜고 끄기 / 고른 검사의 칸 가리기 / 뷰어가 묻는 것 |
-| `ViewerGrid.hide_diagnosis()` | 4026 | 그 탭의 오버레이에서 검사명 빼기 |
+| `ViewerGrid.hide_diagnosis()` | 4078 | 그 탭의 오버레이에서 검사명 빼기 |
 | `LibraryPage.add_to_collection()` / `take_out()` / `delete_collection()` | hv_library_ui.py:4366 / 4756 / 4833 | 컬렉션에 복사 / 빼기 / 삭제 |
 | `LibraryPage.export_studies_dialog()` / `_on_exported()` | hv_library_ui.py:4498 / 4551 | 내보내기 창 / 결과 알리기 |
 | `LibraryPage._set_conditions()` / `_on_conditions()` / `save_filter()` / `_count()` | hv_library_ui.py:3741 / 3766 / 3821 / 3777 | 검색란과 단추 채우기 / 사용자가 조건을 바꿨을 때 / 필터 저장 / 필터가 찾는 검사 수 |
 | `merge_fields()` | hv_collection.py:310 | 입력 칸의 3-way 병합 |
 | `LibraryPage._arrange()` / `_show_fields()` / `_save_fields()` | hv_library_ui.py:3452 / 4010 / 4031 | 보는 컬렉션에 맞게 열·오른쪽 칸 배치 / 입력 칸 채우기 / 저장 |
-| `DicomViewer._close_sources()` | 6122 | 휴지통으로 갈 사본을 열어 둔 탭 닫기 |
+| `DicomViewer._close_sources()` | 6182 | 휴지통으로 갈 사본을 열어 둔 탭 닫기 |
 | `_dir_tree()` / `LibraryPage._attach_dirs()` | hv_library_ui.py:1545 / 3358 | 하위 폴더 트리 만들기 / 펼칠 때만 항목 생성 |
 | `LibraryPage.reload()` / `open_selected()` / `add_folders()` | hv_library_ui.py:3247 / 4153 / 4864 | 목록 새로고침 / 선택 스터디 열기(여러 개면 탭 하나씩) / 폴더 등록 + 스캔 |
 
