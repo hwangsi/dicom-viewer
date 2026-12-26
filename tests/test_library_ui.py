@@ -503,6 +503,15 @@ class LibraryPageTests(unittest.TestCase):
         self.speak('es')
         self.assertEqual(hh.sectionSize(hv_library_ui.C_COUNTS), 90)
 
+    def test_the_buttons_of_the_details_are_whole_in_every_language(self):
+        page = self.page
+        self.choose(('quick', 'all'))
+        page.table.selectRow(0)
+        for lang in (*hv_library_ui.STRINGS, 'es', 'en'):        # also one after the other
+            self.speak(lang)
+            for b in (*page._status_btns.values(), page.star_btn, page.open_btn, page.reveal_btn):
+                self.assertGreaterEqual(b.width(), b.sizeHint().width(), (lang, b.text()))
+
     def test_the_sort_arrow_is_not_on_the_title(self):
         page, hh = self.page, self.page.table.horizontalHeader()
         self.addCleanup(self.app.setStyle, self.app.style().name())

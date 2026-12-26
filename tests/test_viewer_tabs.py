@@ -53,6 +53,10 @@ class ViewerTabTests(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
+        # The texts the tests look for are Korean, whatever the viewer on this PC is set to.
+        patch = mock.patch.object(dv.LocaleManager.instance(), '_lang', 'ko')
+        patch.start()
+        self.addCleanup(patch.stop)
         self.data = os.path.join(self.tmp, 'data')
         self.a = os.path.join(self.data, 'a')
         self.b = os.path.join(self.data, 'b')

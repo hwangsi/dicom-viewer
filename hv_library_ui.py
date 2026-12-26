@@ -40,7 +40,7 @@ from PyQt6.QtWidgets import (
     QComboBox, QScrollArea, QStyle, QStyleOptionHeader,
 )
 
-from hv_dicom import _thumbnail_gray8
+from hv_dicom import _thumbnail
 from hv_library import (
     Library, NoLinkingKey, STATUS_UNREAD, STATUS_ACTIVE, STATUS_DONE, PORTABLE_NAME,
     _is_inside, anon_prefix,
@@ -1514,6 +1514,15 @@ _STYLE = """
 #LibraryPage QComboBox:disabled { background:#161616; color:#5a5a5a; }
 #LibraryPage QSplitter::handle { background:transparent; height:8px; }
 """
+
+
+def as_image(raw):
+    """(width, height, bytes) -> QImage: three bytes per pixel (RGB) or one (grey)."""
+    w, h, data = raw
+    colour = len(data) == 3 * w * h
+    image = QImage(data, w, h, w * (3 if colour else 1),
+                   QImage.Format.Format_RGB888 if colour else QImage.Format.Format_Grayscale8)
+    return image.copy()                     # QImage does not keep the bytes alive
 
 
 def _natural_key(text):
@@ -3186,6 +3195,7 @@ class LibraryPage(QWidget):
         self.fields.retranslate()
         self._arranged = None              # other words, other widths
         self.model.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, len(_COL_KEYS) - 1)
+        self.detail.layout().activate()    # or _fit_columns goes by the widths of the old words
         self.reload()
 
     # ── data ──────────────────────────────────────────────────
@@ -4048,9 +4058,10 @@ class LibraryPage(QWidget):
             self.tags.setModified(False)
 
     # ── series strip and thumbnails ───────────────────────────
-    def _thumb_file(self, series_uid):
+    def _thumb_file(self, series_uid, grey=False):
+        """grey: the name used up to v4.7, when all thumbnails were in shades of grey."""
         name = hashlib.sha1(series_uid.encode('utf-8', 'replace')).hexdigest()[:24]
-        return os.path.join(self._thumbs_dir, name + '.png')
+        return os.path.join(self._thumbs_dir, name + ('.png' if grey else '-c.png'))
 
     def _set_series(self, row):
         rid, online = None, False
@@ -4080,14 +4091,15 @@ class LibraryPage(QWidget):
             it.setToolTip(f"{label}\n{self._tr('lib_n_images').format(n=s['n_images'])}"
                           f"  {s['modality']}")
             self.series.addItem(it)
-            cached = self._thumb_file(s['series_uid'])
-            if os.path.exists(cached):
-                pix = QPixmap(cached)
-                if not pix.isNull():
-                    it.setIcon(QIcon(pix))
-                    continue
+            pix = QPixmap(self._thumb_file(s['series_uid']))      # (null if there is no such file)
+            if not pix.isNull():
+                it.setIcon(QIcon(pix))
+                continue
+            old = QPixmap(self._thumb_file(s['series_uid'], grey=True))
+            if not old.isNull():
+                it.setIcon(QIcon(old))                            # until the new one is made
             if online:
-                fut = self._thumb_pool.submit(_thumbnail_gray8, s['mid_path'])
+                fut = self._thumb_pool.submit(_thumbnail, s['mid_path'])
                 fut.add_done_callback(
                     lambda f, gen=gen, uid=s['series_uid']: self._thumb_done(f, gen, uid))
                 self._thumb_jobs.append(fut)
@@ -4108,15 +4120,14 @@ class LibraryPage(QWidget):
     def _on_thumb_ready(self, gen, series_uid, raw):
         if raw is None:
             return
-        w, h, data = raw
-        img = QImage(data, w, h, w, QImage.Format.Format_Grayscale8)
-        pix = QPixmap.fromImage(img.copy()).scaled(
+        pix = QPixmap.fromImage(as_image(raw)).scaled(
             THUMB_PX, THUMB_PX, Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation)
         try:
             os.makedirs(self._thumbs_dir, exist_ok=True)
-            pix.save(self._thumb_file(series_uid), 'PNG')
-        except Exception:
+            if pix.save(self._thumb_file(series_uid), 'PNG'):
+                os.remove(self._thumb_file(series_uid, grey=True))
+        except OSError:
             pass
         if gen != self._thumb_gen:
             return
