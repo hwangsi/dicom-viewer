@@ -166,12 +166,12 @@ v4.7.0 (2026-12-26) — 검사 내보내기(DICOMDIR, NIfTI)와 저장된 필터
 | `Library.add_root()` / `scan_root()` | hv_library.py:809 / 884 | 폴더 등록 (겹침 처리) / 증분 스캔 |
 | `Library.studies()` / `study_files()` | hv_library.py:1034 / 1122 | 목록용 스터디 행 / 열 파일 목록 (SOP UID 중복 제거) |
 | `Library.create_collection()` / `adopt_collection()` | hv_library.py:1314 / 1361 | 새 컬렉션 / 디스크에 있는 컬렉션 등록 |
-| `Library.copy_plan()` / `register_copy()` | hv_library.py:1394 / 1737 | 복사할 파일과 자리 정하기 / 복사 전에 `collection.json`에 등록 |
-| `Library.sync_collection()` | hv_library.py:1765 | `collection.json` ↔ 색인 맞추기 (3-way) |
+| `Library.copy_plan()` / `register_copy()` | hv_library.py:1394 / 1739 | 복사할 파일과 자리 정하기 / 복사 전에 `collection.json`에 등록 |
+| `Library.sync_collection()` | hv_library.py:1767 | `collection.json` ↔ 색인 맞추기 (3-way) |
 | `Library.set_fields()` / `set_purpose()` / `unwritten_fields()` | hv_library.py:1178 / 1206 / 1197 | 입력 칸 저장 / 용도 바꾸기 / `collection.json`에 아직 못 쓴 검사 수 |
-| `Library.trash_list()` / `forget_copy()` | hv_library.py:1858 / 1877 | 빼기: 휴지통으로 보낼 것 / 색인·`collection.json`에서 지우기 |
-| `Library.create_anonymous()` / `start_anonymous()` / `undo_anonymous()` | hv_library.py:1339 / 1618 / 1660 | 익명화 컬렉션 만들기 / 스터디에 번호·날짜 이동·폴더 배정 / 끝까지 봤는데 넣을 것이 없을 때 되돌리기 |
-| `Library.copy_into()` / `linking_table()` | hv_library.py:1452 / 1721 | 복사 실행 (컬렉션 종류에 맞게) / 연결표 행 |
+| `Library.trash_list()` / `forget_copy()` | hv_library.py:1860 / 1879 | 빼기: 휴지통으로 보낼 것 / 색인·`collection.json`에서 지우기 |
+| `Library.create_anonymous()` / `start_anonymous()` / `undo_anonymous()` | hv_library.py:1339 / 1620 / 1662 | 익명화 컬렉션 만들기 / 스터디에 번호·날짜 이동·폴더 배정 / 끝까지 봤는데 넣을 것이 없을 때 되돌리기 |
+| `Library.copy_into()` / `linking_table()` | hv_library.py:1452 / 1723 | 복사 실행 (컬렉션 종류에 맞게) / 연결표 행 |
 | `Library.export_plan()` / `export_studies()` | hv_library.py:1477 / 1508 | 내보낼 파일 목록 / 내보내기 실행 (중지 파일, 워커 풀 유지) |
 | `Library.filters()` / `save_filter()` / `_filters_moved()` | hv_library.py:1249 / 1270 / 1299 | 저장된 필터 읽기 / 저장 / 폴더가 옮겨졌을 때 경로 고치기 |
 | `export()` / `copy_files()` / `write_directory()` | hv_export.py:93 / 290 / 385 | 내보내기 전체 / DICOM 워커 작업 하나 / DICOMDIR 쓰기 |
@@ -326,7 +326,7 @@ v4.7.0 (2026-12-26) — 검사 내보내기(DICOMDIR, NIfTI)와 저장된 필터
 - **우리가 만들지 않은 것은 지우지 않는다**: 시작할 때 `in_the_way`를 다시 확인하고(`error='taken'`), 다 못 만들었을 때 지우는 것은 `os.mkdir`로 우리가 만든 `DICOM` 폴더뿐이다. 이 순서를 바꾸지 말 것
 - 컬렉션 폴더 안으로는 내보내지 않는다 (그 컬렉션의 검사로 색인된다)
 - DICOMDIR (`_export_dicom`): 파일은 그대로 복사한다(`hvc.copy_file`). Implicit VR이거나 파일 헤더가 없으면 Explicit VR LE로 다시 쓰고 읽어서 확인한다(`_reencode`). 색인의 SOP UID와 다르면 실패(그 사이 다른 환자 파일로 바뀐 경우). UID가 없는 파일(`nouid`)과 제조사 전용 SOP Class(`private`)는 뺀다. 목록은 pydicom의 `FileSet`을 쓰지 않고 `write_directory`가 직접 쓴다: 파일을 다시 열지 않고 워커가 돌려준 항목만으로 만든다. 비어 있으면 안 되는 값(환자 ID, Study ID, 번호)은 목록에만 채우고 파일은 고치지 않는다
-- 일부만 된 DICOM 폴더는 지운다. 받는 사람이 전체로 알기 때문이다. NIfTI는 끝난 시리즈가 남는다(시리즈 하나는 전부 아니면 없음). 다른 프로그램이 잡고 있어 끝내 못 지운 것은 `res['left']`에 넣고 화면에서 알린다(`lib_ex_remains`): 환자 영상이 말없이 남으면 안 된다. 창을 닫은 뒤이거나 프로그램이 죽으면 알릴 수가 없으므로, 내보내기는 시작할 때 `meta`의 `exports`에 적고 남은 것이 없거나 사용자가 안내를 보면 지운다. 남아 있는 기록은 다음 실행 때 한 번 알린다(`unfinished_exports`; 임시 폴더의 `alive` 파일이 10초 안에 갱신됐으면 다른 창이 아직 하는 중이라 건드리지 않는다)
+- 일부만 된 DICOM 폴더는 지운다. 받는 사람이 전체로 알기 때문이다. NIfTI는 끝난 시리즈가 남는다(시리즈 하나는 전부 아니면 없음). 다른 프로그램이 잡고 있어 끝내 못 지운 것은 `res['left']`에 넣고 화면에서 알린다(`lib_ex_remains`): 환자 영상이 말없이 남으면 안 된다. 창을 닫은 뒤이거나 프로그램이 죽으면 알릴 수가 없으므로, 내보내기는 시작할 때 `meta`의 `exports`에 적고 남은 것이 없거나 사용자가 안내를 보면 지운다. 남아 있는 기록은 다음 실행 때 한 번 알린다(`unfinished_exports`; 임시 폴더의 `alive` 파일이 10초 안에 갱신됐으면 다른 창이 아직 하는 중이라 건드리지 않는다; `alive`를 만든 **뒤에** `exports`에 적을 것 — 거꾸로면 그 사이에 켠 창이 진행 중인 작업을 끝난 것으로 보고 임시 폴더를 지운다)
 - NIfTI: **위치가 확실할 때만 쓴다.** 아니면 `LEFT_OUT`의 이유로 빼고 알린다. 간격이 다르거나 기울어진 것을 보정하지 않는다. 화소는 저장된 값 그대로이고 rescale은 헤더에(`scl_slope`), 슬라이스마다 다르면 float32로 계산해 넣는다. 축 방향은 dcm2niix와 같다
 - `.bvec`는 방향이 환자 좌표로 적힌 자료(표준 태그, Siemens, Philips)만. GE·Canon은 영상 좌표라 검증 없이 넣지 않았다. 가중 볼륨 중 하나라도 방향이 없으면 쓰지 않는다 (0을 채우면 텐서 계산이 조용히 틀린다)
 - Philips MR: 우리 값은 화면 표시값(dcm2niix의 `-p n`)이고 dcm2niix의 기본값(`-p y`)은 신호 자체의 배율(2005,100E)까지 적용한 값이다. 그 비를 `series.csv`의 `philips_factor`에 적는다 (`_philips_factor`; 볼륨 안에서 하나로 정해지지 않으면 비운다)

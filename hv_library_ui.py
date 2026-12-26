@@ -72,7 +72,7 @@ _COL_KEYS += tuple(f'lib_f_{f}' for f in _COL_FIELDS.values())
 _DETAIL_WIDTH = 370         # where it stands below the list
 # (least, usual) width of the columns that make room for the description in a
 # narrow window; what is in them is in the details of the study as well.
-_GIVING_WAY = {C_MEMO: (76, 220), C_LOC: (64, 170)}
+_GIVING_WAY = {C_MEMO: (72, 220), C_LOC: (80, 170)}
 _DESC_WIDTH = 240           # never less: then the list scrolls sideways
 # Fields that say the same of many studies, and are entered for all that are selected.
 _FIELDS_FOR_MANY = {'group', 'timepoint', 'decision', 'reason', 'level', 'category'}
@@ -656,7 +656,7 @@ STRINGS = {
         'lib_col_date':       "Fecha",
         'lib_col_mod':        "Mod.",
         'lib_col_desc':       "Descripción",
-        'lib_col_counts':     "Series / Imágenes",
+        'lib_col_counts':     "Series / Imág.",
         'lib_col_memo':       "Nota",
         'lib_col_loc':        "Ubicación",
         'lib_status':         "Estado",

@@ -404,9 +404,9 @@ class LibraryPageTests(unittest.TestCase):
             self.assertEqual(page.table.viewport().width(), fixed + room)
             return [hh.sectionSize(c) for c in (hv_library_ui.C_DESC, hv_library_ui.C_MEMO, hv_library_ui.C_LOC)]
         aside = page.table.horizontalScrollBar()
-        self.assertEqual((widths(380), aside.maximum()), ([240, 76, 64], 0))
-        self.assertEqual((widths(300), aside.maximum()), ([240, 76, 64], 80))
-        self.assertEqual((widths(505), aside.maximum()), ([240, 148, 117], 0))
+        self.assertEqual((widths(392), aside.maximum()), ([240, 72, 80], 0))
+        self.assertEqual((widths(300), aside.maximum()), ([240, 72, 80], 92))
+        self.assertEqual((widths(511), aside.maximum()), ([240, 146, 125], 0))
         self.assertEqual((widths(900), aside.maximum()), ([510, 220, 170], 0))
         # Back from a collection with columns of its own.
         cid = self.lib.create_collection('Cases', os.path.join(self.tmp, 'home'), purpose='teaching')
@@ -414,15 +414,15 @@ class LibraryPageTests(unittest.TestCase):
         self.choose(('root', cid))
         self.assertEqual(hh.sectionSize(hv_library_ui.C_MEMO), 220)
         self.choose(('quick', 'all'))
-        self.assertEqual(widths(380), [240, 76, 64])
+        self.assertEqual(widths(392), [240, 72, 80])
         # A width that the user chose stays, and the others make up for it at once.
         hh.resizeSection(hv_library_ui.C_MEMO, 160)
         self.pump(0.03)
-        self.assertEqual((hh.sectionSize(hv_library_ui.C_DESC), aside.maximum()), (240, 84))
+        self.assertEqual((hh.sectionSize(hv_library_ui.C_DESC), aside.maximum()), (240, 88))
         self.assertEqual(widths(900), [570, 160, 170])
-        self.assertEqual((widths(420), aside.maximum()), ([240, 160, 64], 44))
+        self.assertEqual((widths(420), aside.maximum()), ([240, 160, 80], 60))
         hh.resizeSection(hv_library_ui.C_DESC, 300)
-        self.assertEqual(widths(430), [300, 160, 64])
+        self.assertEqual(widths(430), [300, 160, 80])
         self.assertEqual(widths(900), [570, 160, 170])
 
     def test_hangul_typed_on_the_list_searches_from_the_first_letter(self):

@@ -331,7 +331,9 @@ class FileSets(ExportCase):
         for kind in hve.KINDS:
             for how, told in (('killed', 1), ('held', 1), ('whole', 0), ('done', 0)):
                 with self.subTest(kind=kind, how=how):
-                    with mock.patch.object(hve, 'export', write):
+                    # (that it is at work is to be seen at once, not when a thread gets to it)
+                    with mock.patch.object(hve, 'export', write), \
+                            mock.patch.object(threading, 'Thread'):
                         try:
                             self.export(kind)
                         except KeyboardInterrupt:

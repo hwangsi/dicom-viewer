@@ -1518,14 +1518,15 @@ class Library:
         tmp_dir = tempfile.mkdtemp(prefix=_EXPORT_TMP)
         stop_file, over = os.path.join(tmp_dir, 'stop'), threading.Event()
 
+        def at_work():
+            try:
+                open(os.path.join(tmp_dir, _ALIVE), 'w').close()
+            except OSError:
+                pass
+
         def watch():
-            while True:
-                try:
-                    open(os.path.join(tmp_dir, _ALIVE), 'w').close()
-                except OSError:
-                    pass
-                if over.wait(0.3):
-                    return
+            while not over.wait(0.3):
+                at_work()
                 if is_cancelled():
                     open(stop_file, 'w').close()
                 elif get_executor is not None and kind == hve.NIFTI:
@@ -1533,6 +1534,7 @@ class Library:
         watcher = threading.Thread(target=watch, name="export-watch", daemon=True)
         watcher.start()
         note = {'kind': kind, 'folder': folder, 'tmp': tmp_dir}
+        at_work()                                 # before another window can read the note
         self._put_exports([*self._exports(), note])
         left = True
         try:
