@@ -5,23 +5,32 @@ v4.2.1 (2026-12-24)
 
 ## 파일
 - `dicom_viewer.py` : 뷰어 전체 (5832 lines)
-- `ai_*.py` : AI 검토 패널 (v4.3 개발 중, 아래 절 참고)
+- `ai_*.py` : AI 검토 패널 (연구판 5.0 예정, 아래 절 참고)
+- `docs/ROADMAP.md` : 전체 로드맵. 버전과 개발 순서의 기준 (4.x 임상판, 5.0부터 연구판)
+- `docs/AI_PLUGIN_ROADMAP.md` : AI 검토 패널의 설계 (좌표 규약, 비용, 안전장치)
 - `tests/` : AI 패널 시험 (`python -m unittest discover -s tests`)
 - `HwangViewer.spec` : PyInstaller 빌드 스펙 (`HWANG_BUILD_MODE=onedir`이면 폴더형 빌드)
 - `build.bat` : 가상환경 생성 + 의존성 설치 + PyInstaller 빌드 자동화 (`build.bat onedir` 지원)
 - `.gitattributes` : `*.bat`를 항상 CRLF로 체크아웃 (cmd의 LF 라벨 파싱 문제 방지)
 
-## 이어서 작업하기 (2026-12-24, 브랜치 `AI_plugin`)
+## 이어서 작업하기 (2026-12-26, 브랜치 `AI_plugin`)
+전체 계획은 `docs/ROADMAP.md`가 기준이다: 4.x에서 임상 모델을 완성하고, 5.0부터 연구판을 더한다. 이 브랜치는 연구 흐름(로드맵 8절의 흐름 B)을 맡는다. 임상 흐름(4.7~4.9)은 `main` 계열 브랜치에서 진행한다
+
 새 PC 준비: `git clone -b AI_plugin <저장소>` → `python -m venv .venv` → `.venv\Scripts\pip install -r requirements.txt` → 위 시험 실행 (71개 통과가 기준)
 
-끝난 것: v4.3 선택 영상 분석. 처리 방식 4개(모의, OpenAI, Claude, MedGemma 2). Mac·Windows 시험과 단일 EXE 실행 확인. MedGemma 2는 합성 CT로 LM Studio(E4B)와 llama-server(E4B, 26B)에서 실제 모델까지 확인
+끝난 것: 선택 영상 분석(AI 검토 패널). 처리 방식 4개(모의, OpenAI, Claude, MedGemma 2). Mac·Windows 시험과 단일 EXE 실행 확인. MedGemma 2는 합성 CT로 LM Studio(E4B)와 llama-server(E4B, 26B)에서 실제 모델까지 확인
 
-남은 것:
-1. OpenAI와 Claude 실제 API 시험: `python tests/synth.py <폴더>`의 합성 CT를 열고 본인 키로 분석. 성공하면 `APP_VERSION`을 4.3으로 올림
+다음 할 일:
+1. `origin/main`(v4.6.0)을 이 브랜치에 합침. 시험 병합(2026-12-26)에서 충돌한 파일은 `CLAUDE.md`, `README.md`, `dicom_viewer.py` 세 개. 합친 뒤 AI 패널 시험과 `main`의 시험이 모두 통과해야 하고, 수동 ROI·동기화·영상 복사/저장 회귀를 확인. `APP_VERSION`은 `main`의 값을 따름
 2. Unsloth Studio(키 필요)와 다른 PC의 서버 연결 시험
-3. MedGemma 2 위치 정확도: 약 6 mm 합성 결석을 못 맞힘. 실제 비식별 CT로 평가 필요. 영상당 토큰(`--image-min-tokens`)과 RGB 윈도의 효과 비교
-4. 수동 ROI·동기화·영상 복사/저장 회귀 확인 (로드맵 7절)
-5. 배포(Release)는 v5.0까지 버전을 다 올린 뒤 한 번에 진행
+3. 연구 묶음 규격 초안과 Qt 없는 구현 (로드맵 5.2의 앞부분, 합성 자료로 시험)
+4. MedGemma 2 위치 정확도: 약 6 mm 합성 결석을 못 맞힘. 실제 비식별 CT로 평가 필요(사용자 승인 뒤). 영상당 토큰(`--image-min-tokens`)과 RGB 윈도의 효과 비교
+5. `main`에 확장 지점(로드맵 2절)이 들어오면 `ai_*.py`를 `research/`로 옮겨 5.0으로 이식
+
+하지 않는 것:
+- `APP_VERSION`을 4.3으로 올리지 않음. v4.3~v4.6은 `main`에서 이미 다른 기능으로 배포됨. AI 패널은 5.0의 연구판에서 공개
+- `dicom_viewer.py`의 연결 지점을 지금보다 늘리지 않음. 코어 파일은 임상 흐름이 맡음
+- OpenAI와 Claude 실제 API 시험, 전체 시리즈 분석, 전립선 MRI 다중 시리즈는 뒤로 미룸 (로드맵 6절)
 
 ## 타이머 출력 예시
 ```
@@ -139,7 +148,7 @@ v4.2.1 (2026-12-24)
 - **패닝 모드(P)** — Shift+드래그로 패널 위치 조정 (간격/오버랩)
 - **레이아웃 상태 유지** — 레이아웃 변경 시 W/L·줌·어노테이션 상태 복원
 
-## AI 검토 패널 (v4.3 개발 중, `docs/AI_PLUGIN_ROADMAP.md`)
+## AI 검토 패널 (연구판 5.0 예정, `docs/AI_PLUGIN_ROADMAP.md`)
 - `DicomViewer._toggle_ai_panel()`이 처음 눌릴 때만 `ai_panel`을 import. ai_* 가 없거나 깨져도 뷰어는 동작해야 함
 - 의존 방향: ai_panel → (ai_roi, ai_worker, ai_provider) → (ai_export, ai_schema, ai_usage). ai_* 는 `dicom_viewer`를 import하지 않음 (`__main__`으로 실행되어 중복 로드됨)
 - `ai_schema`/`ai_export`/`ai_provider`/`ai_usage`는 Qt 없이 유지
