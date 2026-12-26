@@ -217,22 +217,22 @@ v4.8.1 (2026-12-26) — 초음파 익명화 사본(영상 바깥을 지우고 �
 | `Library.filters()` / `save_filter()` / `_filters_moved()` | hv_library.py:1293 / 1314 / 1343 | 저장된 필터 읽기 / 저장 / 폴더가 옮겨졌을 때 경로 고치기 |
 | `export()` / `copy_files()` / `write_directory()` | hv_export.py:94 / 291 / 386 | 내보내기 전체 / DICOM 워커 작업 하나 / DICOMDIR 쓰기 |
 | `convert_series()` / `_arrange()` / `_step()` / `_volumes()` | hv_nifti.py:597 / 358 / 306 / 335 | NIfTI 워커 작업 하나 / 영상을 볼륨으로 나누기 / 간격 확인 / 같은 자리의 여러 영상 나누기 |
-| `anonymize_files()` / `anonymize_studies()` | hv_anonymize.py:1068 / 1087 | 워커 작업 하나 / 복사 작업 전체 |
-| `image_regions()` / `erased_frame()` / `_erase()` / `_is_black()` | hv_anonymize.py:345 / 397 / 452 / 488 | 초음파 영상의 영역 / 지운 화소(화면과 사본 공용) / 데이터셋의 화소 바꾸기 / 쓴 파일 확인 |
+| `anonymize_files()` / `anonymize_studies()` | hv_anonymize.py:1094 / 1113 | 워커 작업 하나 / 복사 작업 전체 |
+| `image_regions()` / `erased_frame()` / `_erase()` / `_is_black()` | hv_anonymize.py:345 / 404 / 478 / 514 | 초음파 영상의 영역 / 지운 화소(화면과 사본 공용) / 데이터셋의 화소 바꾸기 / 쓴 파일 확인 |
 | `LibraryPage._review()` / `_add_reviewed()` | hv_library_ui.py:4537 / 4557 | 확인 창 띄우기 / 확인한 영상 복사 |
 | `Library._carry_fields()` / `text_identifiers()` / `found_in_text()` | hv_library.py:1684 / hv_anonymize.py:495 / 565 | 적어 둔 내용을 익명화 사본으로 옮기기 / 글에서 찾을 이름·번호·날짜 / 글 검사 |
-| `why_not()` / `anonymize()` / `_passes()` | hv_anonymize.py:365 / 913 / 952 | 빼야 할 영상인지 / 데이터셋 익명화 / 쓴 파일 다시 검사 |
-| `LibraryPage.save_linking_table()` / `save_list()` / `_save_table()` | hv_library_ui.py:4820 / 4842 / 4790 | 연결표 / 검사 목록 저장 (`.xlsx` 또는 CSV) / 둘이 같이 쓰는 파일 쓰기 |
+| `why_not()` / `anonymize()` / `_passes()` | hv_anonymize.py:365 / 939 / 978 | 빼야 할 영상인지 / 데이터셋 익명화 / 쓴 파일 다시 검사 |
+| `LibraryPage.save_linking_table()` / `save_list()` / `_save_table()` | hv_library_ui.py:4823 / 4845 / 4793 | 연결표 / 검사 목록 저장 (`.xlsx` 또는 CSV) / 둘이 같이 쓰는 파일 쓰기 |
 | `LibraryPage.hide_diagnoses()` / `_cover()` / `hides_diagnosis()` | hv_library_ui.py:3611 / 3625 / 3605 | 진단 가리기 켜고 끄기 / 고른 검사의 칸 가리기 / 뷰어가 묻는 것 |
 | `ViewerGrid.hide_diagnosis()` | 4080 | 그 탭의 오버레이에서 검사명 빼기 |
-| `LibraryPage.add_to_collection()` / `take_out()` / `delete_collection()` | hv_library_ui.py:4469 / 4916 / 4993 | 컬렉션에 복사 / 빼기 / 삭제 |
-| `LibraryPage.export_studies_dialog()` / `_on_exported()` | hv_library_ui.py:4658 / 4711 | 내보내기 창 / 결과 알리기 |
+| `LibraryPage.add_to_collection()` / `take_out()` / `delete_collection()` | hv_library_ui.py:4469 / 4919 / 4996 | 컬렉션에 복사 / 빼기 / 삭제 |
+| `LibraryPage.export_studies_dialog()` / `_on_exported()` | hv_library_ui.py:4661 / 4714 | 내보내기 창 / 결과 알리기 |
 | `LibraryPage._set_conditions()` / `_on_conditions()` / `save_filter()` / `_count()` | hv_library_ui.py:3844 / 3869 / 3924 / 3880 | 검색란과 단추 채우기 / 사용자가 조건을 바꿨을 때 / 필터 저장 / 필터가 찾는 검사 수 |
 | `merge_fields()` | hv_collection.py:310 | 입력 칸의 3-way 병합 |
 | `LibraryPage._arrange()` / `_show_fields()` / `_save_fields()` | hv_library_ui.py:3555 / 4113 / 4134 | 보는 컬렉션에 맞게 열·오른쪽 칸 배치 / 입력 칸 채우기 / 저장 |
 | `DicomViewer._close_sources()` | 6184 | 휴지통으로 갈 사본을 열어 둔 탭 닫기 |
 | `_dir_tree()` / `LibraryPage._attach_dirs()` | hv_library_ui.py:1641 / 3461 | 하위 폴더 트리 만들기 / 펼칠 때만 항목 생성 |
-| `LibraryPage.reload()` / `open_selected()` / `add_folders()` | hv_library_ui.py:3350 / 4256 / 5024 | 목록 새로고침 / 선택 스터디 열기(여러 개면 탭 하나씩) / 폴더 등록 + 스캔 |
+| `LibraryPage.reload()` / `open_selected()` / `add_folders()` | hv_library_ui.py:3350 / 4256 / 5027 | 목록 새로고침 / 선택 스터디 열기(여러 개면 탭 하나씩) / 폴더 등록 + 스캔 |
 
 ## 뷰어 탭 (여러 스터디 동시에 열기)
 
@@ -357,12 +357,13 @@ v4.8.1 (2026-12-26) — 초음파 익명화 사본(영상 바깥을 지우고 �
 
 ### 초음파 익명화 사본 (v4.8.1; `hv_anonymize.py`의 Pictures of an ultrasound screen, `hv_review_ui.py`)
 - 초음파 영상은 이름이 찍힌 화면 그림이다. `image_regions`(파일의 `SequenceOfUltrasoundRegions`)가 준 사각형 밖을 검게 지우고, **사람이 결과를 본 영상만** 넣는다. **보지 않은 초음파가 들어가는 길을 만들지 말 것**
-- 복사는 두 번 돈다. 첫 번째: `why_not`이 `REVIEW`를 주면 워커는 쓰지 않고 `_about_review`(지울 영역, 파일의 크기와 수정 시각, 프레임 수)를 돌려주고, 이것이 `res['review']`에 모인다. CT·MR은 이때 들어간다. `LibraryPage._review`가 창을 띄우고, `_add_reviewed`가 확인한 것만으로 계획(`copy_plan`)을 **새로 만들어** 두 번째 복사를 한다. 확인하는 사이에 번호가 다른 환자에게 갔을 수 있기 때문이다. 두 번의 결과는 합쳐서 끝에 한 번만 알린다 (`enqueue(…, before)`, `_together`). 첫 번째가 중지나 오류로 끝났으면 창을 띄우지 않는다
-- **화면에 보이는 것과 쓰는 것은 같은 함수(`erased_frame`)와 같은 사각형에서 나온다.** 한쪽만 고치지 말 것. 두 번째 복사 때 파일이나 영역이 확인했을 때와 다르면 실패로 센다. 쓴 파일은 다시 풀어 밖이 검은지 본다(`_is_black`; 클립은 세 프레임)
+- 복사는 두 번 돈다. 첫 번째: `why_not`이 `REVIEW`를 주면 워커는 쓰지 않고 `_about_review`(지울 영역, 파일의 크기와 수정 시각, 프레임 수)를 돌려주고, 이것이 `res['review']`에 모인다. CT·MR은 이때 들어간다. `LibraryPage._review`가 창을 띄우고, `_add_reviewed`가 확인한 것만으로 계획(`copy_plan`)을 **새로 만들어** 두 번째 복사를 한다. 확인하는 사이에 번호가 다른 환자에게 갔을 수 있기 때문이다. 두 번의 결과는 합쳐서 끝에 한 번만 알린다 (`enqueue(…, before)`, `_together`). 첫 번째가 중지나 오류로 끝났으면 창을 띄우지 않는다. 마지막 묶음 도중의 중지도 중지다: 확인할 것이 남아 있으면 `cancelled`로 끝낸다. 확인하는 사이에 원본이 옮겨지고 그 폴더를 다시 읽었으면 새 계획에 그 영상이 없다. 확인했는데 계획에 없는 것은 실패로 센다
+- **화면에 보이는 것과 쓰는 것은 같은 함수(`erased_frame`)와 같은 사각형에서 나온다.** 한쪽만 고치지 말 것. 두 번째 복사 때 파일이나 영역이 확인했을 때와 다르면 실패로 센다. 쓴 파일은 다시 풀어 밖이 검은지 본다(`_is_black`; 클립은 세 프레임). 둘 다 헤더의 rescale을 적용하지 않은 값(`_stored`)을 본다: 적용하면 검은 0이 0이 아닐 수 있다
+- 확인 창의 밝기: 저장된 값 그대로 보인다. 다만 회색 영상에서 파일의 W/L이 더 밝게 보이라고 하면 그만큼 밝힌다(`_white`, `erased_picture`). 값이 0~15뿐인 영상이 검게 나와 글자를 놓치는 일을 막으려는 것이다. W/L을 그대로 적용하지 않는 것은 잘려 나간 밝기에 글자가 숨을 수 있기 때문이다. 쓰는 화소는 바뀌지 않는다
 - 영역이 없거나, 하나라도 영상 밖으로 나가거나, 그래픽(5)뿐이면 `regions`로 뺀다. 영역이 화면 거의 전부(97%)면 지운 것이 없으므로 창에 주의 문구가 나온다(`_hardly_erased`)
 - 압축은 openjpeg의 `encode_buffer`로 JPEG 2000 무손실. pydicom의 인코더를 거치지 않는 것은 spec에 숨은 import를 늘리지 않으려는 것이다. 색은 RGB로 풀어 `YBR_RCT`로 쓴다. 원본이 손실 압축이었으면 `LossyImageCompression`을 `01`로 남긴다
 - 두 번째 복사는 파일 하나씩, 워커의 절반으로 한다(`run`의 `long`). 클립 하나에 수십 초가 걸리므로 중지는 파일로 알리고 그동안 풀이 꺼지지 않게 한다: `_watched` (내보내기와 같이 쓴다)
-- 확인 창: `Item.seen`은 그림이 실제로 화면에 나왔을 때만 켜진다(클립은 첫 프레임). 그림은 워커가 만들고 워커가 없거나 죽으면 스레드가 만든다. 워커에 맡기는 함수는 `hv_anonymize`에 둘 것 (`hv_review_ui`에 두면 워커가 Qt를 불러온다). 닫을 때 아직 읽는 중인 것은 `reading()`으로 `_thumb_jobs`에 넘긴다. 키는 목록이 아니라 `QShortcut`이 받는다. Enter로는 넣지 않는다
+- 확인 창: `Item.seen`은 그림이 실제로 화면에 나왔을 때만 켜진다(클립은 첫 프레임). 그림은 워커가 만들고 워커가 없거나 죽으면 스레드가 만든다. 워커에 맡기는 함수는 `hv_anonymize`에 둘 것 (`hv_review_ui`에 두면 워커가 Qt를 불러온다). 닫을 때 아직 읽는 중인 것은 `reading()`으로 `_thumb_jobs`에 넘긴다. 키는 목록이 아니라 `QShortcut`이 받는다. Enter로는 넣지 않는다. 재생 타이머는 `PreciseTimer`여야 한다 (기본 타이머는 Windows에서 초당 30장이 21장이 된다)
 
 ### 저장된 필터
 - `meta`의 `filters`(JSON 목록): 이름, 보기, 검색어, 기간(일 수), 종류. 보기가 폴더면 **경로**로 저장한다 (root id는 다시 쓰인다). 그 폴더가 등록돼 있지 않으면 `view`가 None이고 화면에 나오지 않지만 지우지는 않는다. 색인 위치 이동(`_follow_moved_roots`)과 가져오기(`_merge_filters`)는 `_filters_moved`로 경로를 고친다
@@ -428,7 +429,7 @@ v4.8.1 (2026-12-26) — 초음파 익명화 사본(영상 바깥을 지우고 �
 
 ## 배포
 - `build.bat` 실행: 가상환경 생성 → 의존성 설치 → PyInstaller 빌드
-- `HwangViewer.spec` 기준 단독 EXE 생성 (~47 MB)
+- `HwangViewer.spec` 기준 단독 EXE 생성 (~50 MB)
 - `build.bat onedir`: `dist\HwangViewer\` 폴더 + `dist\HwangViewer-win64.zip` (실행 시 %TEMP% 압축 해제가 없어 시작이 빠름)
 - UPX 끔 (Qt DLL UPX 압축은 백신 오탐·시작 지연의 흔한 원인)
 - Windows 파일 버전 정보: spec이 `APP_VERSION`을 읽어 생성

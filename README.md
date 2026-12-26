@@ -34,7 +34,7 @@ python dicom_viewer.py "D:\PACS\CT_20260101"     # 폴더/파일을 바로 열�
 
 ```
 방법 1: build.bat 더블클릭 (Windows)
-        → dist\HwangViewer.exe 생성 (약 47 MB, Python 설치 불필요)
+        → dist\HwangViewer.exe 생성 (약 50 MB, Python 설치 불필요)
 방법 2: build.bat onedir
         → dist\HwangViewer\ 폴더 + dist\HwangViewer-win64.zip
 방법 3: .venv\Scripts\python.exe -m PyInstaller HwangViewer.spec
@@ -481,16 +481,17 @@ README.md          — 본 문서
 
 - 영상 안의 글자는 프로그램이 찾지 못합니다. 확인 창에서 직접 봐야 합니다.
 - 영역이 적혀 있지 않은 초음파와, 초음파가 아닌 컬러 영상은 여전히 빠집니다.
-- 긴 클립은 프레임을 모두 다시 압축하므로 시간이 걸립니다 (1024×768 200장에 Mac에서 약 11초). 도중에 중지할 수 있습니다.
+- 긴 클립은 프레임을 모두 다시 압축하므로 시간이 걸립니다 (1024×768 200장에 노트북에서 약 30초). 도중에 중지할 수 있습니다.
 
 ### 내부
 
 - `hv_review_ui.py`(확인 창)를 추가했습니다. 새로 설치할 패키지는 없습니다. 소스로 실행하는 경우 `pylibjpeg-openjpeg`는 2.2 이상이어야 합니다 (`pip install -r requirements.txt`).
-- **자동 테스트** — `tests/` 452개. 합성 DICOM만 씁니다: `python -m unittest discover -s tests`
+- **자동 테스트** — `tests/` 463개. 합성 DICOM만 씁니다: `python -m unittest discover -s tests`
 
 ### 확인한 범위
 
 - 자동 테스트는 macOS(Python 3.12, 3.10)에서 통과했습니다.
+- Windows에서 one-file EXE로 확인: 확인 창(끌어 지우기, 빼기, 재생, 한글 입력 상태의 단축키), 중지, 넣는 도중에 닫기, 다시 실행, 사본의 색과 거리, DICOM 내보내기. 합성 데이터로 했고, 화면 배율은 200%입니다.
 - 색 공간과 압축 방식이 다른 합성 초음파의 낱장과 클립에서, 사본의 영역 안은 원본과 화소가 같고 밖은 모두 검은 것을 확인했습니다.
 - CT와 MR의 사본은 공개 팬텀 자료([dcm2niix 시험용](https://github.com/neurolabusc/dcm_qa))와 pydicom에 든 견본 4,041개 파일에서 v4.8.0이 만든 것과 바이트까지 같습니다.
 - 실제 환자 초음파로는 확인하지 못했습니다.
