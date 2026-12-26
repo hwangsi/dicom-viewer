@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 from datetime import date, timedelta
+from unittest import mock
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -20,7 +21,7 @@ try:
     from PyQt6.QtCore import Qt
     from PyQt6.QtGui import QInputMethodEvent, QInputMethodQueryEvent
     from PyQt6.QtTest import QTest
-    from PyQt6.QtWidgets import QApplication
+    from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
     import hv_library_ui
     from hv_library_ui import LibraryPage
     HAVE_QT = True
@@ -105,6 +106,57 @@ class LibraryPageTests(unittest.TestCase):
     def stored(self, uid):
         return next(s for s in self.lib.studies() if s['study_uid'] == uid)
 
+    def entries(self):
+        """{view: (text, count)} of the tree, what is highlighted in it."""
+        tree, out = self.page.tree, {}
+
+        def walk(item):
+            for k in range(item.childCount()):
+                kid = item.child(k)
+                out[kid.data(0, Qt.ItemDataRole.UserRole)] = (kid.text(0), kid.text(1))
+                walk(kid)
+        walk(tree.invisibleRootItem())
+        now = tree.currentItem()
+        return out, now and now.data(0, Qt.ItemDataRole.UserRole)
+
+    def choose(self, view):
+        """Click on an entry of the tree."""
+        tree = self.page.tree
+
+        def find(item):
+            for k in range(item.childCount()):
+                kid = item.child(k)
+                if kid.data(0, Qt.ItemDataRole.UserRole) == view:
+                    return kid
+                if find(kid) is not None:
+                    return find(kid)
+        QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton,
+                         pos=tree.visualItemRect(find(tree.invisibleRootItem())).center())
+        self.pump(0.12)
+
+    def answer(self, *names, replace=True):
+        """Answer the questions for a name, and whether to replace."""
+        names = list(names)
+        yes = QMessageBox.StandardButton.Yes if replace else QMessageBox.StandardButton.No
+        asked = []
+
+        def text(_parent, _title, label, text=''):
+            asked.append((label, text))
+            name = names.pop(0) if names else None
+            return (text if name is ... else name or '', name is not None)
+        for what in (mock.patch.object(QInputDialog, 'getText', text),
+                     mock.patch.object(QMessageBox, 'question', side_effect=lambda *a: asked.append(
+                         a[2]) or yes)):
+            what.start()
+            self.addCleanup(what.stop)
+        return asked
+
+    def state(self):
+        page = self.page
+        return (page._view, page.search.text(),
+                next(b.property('days') for b in page._date_chips if b.isChecked()),
+                {m for m, b in page._mod_chips.items() if b.isChecked()})
+
     # ── list ──────────────────────────────────────────────────
     def test_lists_newest_first_with_counts(self):
         self.assertEqual(self.shown(), [self.kim, self.lee, self.old])
@@ -156,6 +208,188 @@ class LibraryPageTests(unittest.TestCase):
         ev.setCommitString(commit)
         QApplication.sendEvent(self.page.table, ev)
         self.pump(0.02)
+
+    # ── saved filters ─────────────────────────────────────────
+    def test_save_a_filter_and_use_it(self):
+        page = self.page
+        self.assertFalse(page.save_act.isVisible())               # nothing to save
+        QTest.keyClicks(page.search, 'chest')
+        page._mod_chips['CT'].click()
+        page._date_chips[2].click()                               # 7 days
+        self.assertTrue(page.save_act.isVisible())
+        asked = self.answer(...)
+        page.save_act.trigger()
+        self.assertEqual(asked, [('Name shown in the list on the left', 'reading · chest · CT · 7 days')]
+                         if page._view[0] == 'root' else
+                         [('Name shown in the list on the left', 'chest · CT · 7 days')])
+        name = asked[0][1]
+        entries, now = self.entries()
+        self.assertEqual((entries[('saved', name)], now), ((name, '1'), ('saved', name)))
+        self.assertFalse(page.save_act.isVisible())               # that is saved now
+        saved = self.state()
+        # leaving it takes its conditions along
+        self.choose(('quick', 'all'))
+        self.assertEqual(self.state(), (('quick', 'all'), '', None, set()))
+        self.assertEqual(self.shown(), [self.kim, self.lee, self.old])
+        self.choose(('saved', name))
+        self.assertEqual((self.state(), self.shown()), (saved, [self.lee]))
+        self.choose(saved[0])                                     # also to the view it is in
+        self.assertEqual(self.state(), (saved[0], '', None, set()))
+        self.assertEqual(self.entries()[1], saved[0])
+
+    def test_a_filter_that_is_changed_is_no_longer_the_saved_one(self):
+        page = self.page
+        page._show_view(('quick', 'all'))
+        page.search.setText('chest')
+        page.save_filter('Chest')
+        QTest.keyClicks(page.search, ' ct')
+        self.pump(0.1)
+        self.assertEqual((self.entries()[1], self.shown()), (('quick', 'all'), [self.lee]))
+        self.assertTrue(page.save_act.isVisible())
+        # what was typed stays when another view is chosen now
+        self.choose(('quick', '7d'))
+        self.assertEqual(self.state()[:2], (('quick', '7d'), 'chest ct'))
+        # saved again: the same name is offered while it is a change of that one
+        self.choose(('saved', 'Chest'))
+        QTest.keyClicks(page.search, ' ct')
+        asked = self.answer(..., replace=True)
+        page.save_act.trigger()
+        self.assertEqual([a if isinstance(a, str) else a[1] for a in asked],
+                         ['Chest', "There is a filter 'Chest' already. Replace it with what is set now?"])
+        self.assertEqual([(f['name'], f['text']) for f in self.lib.filters()], [('Chest', 'chest ct')])
+        self.assertEqual(self.entries()[1], ('saved', 'Chest'))
+
+    def test_a_name_that_is_taken_and_not_to_be_replaced(self):
+        self.page.search.setText('one')
+        self.page.save_filter('Mine')
+        self.page.search.setText('two')
+        asked = self.answer('Mine', '  Other   name ', replace=False)
+        self.page.save_act.trigger()
+        self.assertEqual(len(asked), 3)
+        self.assertEqual([(f['name'], f['text']) for f in self.lib.filters()],
+                         [('Mine', 'one'), ('Other name', 'two')])
+        self.page.search.setText('three')
+        self.answer(None)                                         # cancelled
+        self.page.save_act.trigger()
+        self.answer('   ')
+        self.page.save_act.trigger()
+        self.assertEqual(len(self.lib.filters()), 2)
+
+    def test_the_same_conditions_are_not_offered_twice(self):
+        page = self.page
+        page._show_view(('quick', 'all'))
+        page.search.setText('Chest  CT')
+        page.save_filter('x')
+        for text, offered in (('chest', True), ('chest ct ', False), ('', False)):
+            page.search.setText(text)
+            self.assertEqual(page.save_act.isVisible(), offered, text)
+        page.search.setText('chest ct')
+        page._show_view(('quick', 'today'))                       # another view, another filter
+        self.assertTrue(page.save_act.isVisible())
+
+    def test_rename_and_delete_a_filter(self):
+        page = self.page
+        page.search.setText('chest')
+        page.save_filter('A')
+        page.search.setText('liver')
+        page.save_filter('B')
+
+        def menu(name, action):
+            item = next(i for i in self.items() if i.data(0, Qt.ItemDataRole.UserRole) == ('saved', name))
+            with mock.patch.object(QMenu, 'exec', lambda m, *_a: next(
+                    a for a in m.actions() if a.text() == action)):
+                page._source_menu(page.tree.visualItemRect(item).center())
+        asked = self.answer('A', 'C')
+        menu('B', 'Rename…')                                      # to one that is taken, first
+        self.assertEqual([label for label, _t in asked],
+                         ['Name shown in the list on the left',
+                          'There is a filter with this name already. Choose another one.'])
+        self.assertEqual([f['name'] for f in self.lib.filters()], ['A', 'C'])
+        self.assertEqual(self.entries()[1], ('saved', 'C'))        # it is still in use
+        menu('C', 'Delete filter')
+        entries, now = self.entries()
+        self.assertEqual(([v for v in entries if v and v[0] == 'saved'], now), ([('saved', 'A')], page._view))
+        self.assertEqual(page.search.text(), 'liver')             # the list stays as it is
+        menu('A', 'Delete filter')
+        self.assertNotIn('Saved filters', [page.tree.topLevelItem(i).text(0)
+                                           for i in range(page.tree.topLevelItemCount())])
+
+    def items(self):
+        tree = self.page.tree
+        return [tree.topLevelItem(i).child(k) for i in range(tree.topLevelItemCount())
+                for k in range(tree.topLevelItem(i).childCount())]
+
+    def test_filter_of_a_subfolder(self):
+        page, rid = self.page, self.lib.roots()[0]['id']
+        page._show_view(('dir', rid, 'lee'))
+        page._mod_chips['CT'].click()
+        page.save_filter('Lee')
+        item = next(i for i in self.items() if i.data(0, Qt.ItemDataRole.UserRole) == ('saved', 'Lee'))
+        self.assertEqual((item.text(1), item.toolTip(0)), ('1', 'reading › lee · CT'))
+        self.choose(('quick', 'all'))
+        self.choose(('saved', 'Lee'))
+        self.assertEqual((self.state(), self.shown()), ((('dir', rid, 'lee'), '', None, {'CT'}), [self.lee]))
+        # its folder is taken off the list, and comes back
+        page.remove_folder(rid)
+        self.assertNotIn(('saved', 'Lee'), self.entries()[0])
+        self.assertEqual((page._view, page._applied), (('quick', 'all'), None))
+        page.add_folders([self.data])
+        self.wait_idle()
+        self.assertIn(('saved', 'Lee'), self.entries()[0])
+
+    def test_counts_of_filters_follow_the_studies(self):
+        page = self.page
+        page._show_view(('quick', 'unread'))
+        page._mod_chips['CT'].click()
+        page.save_filter('to read')
+        self.assertEqual(self.entries()[0][('saved', 'to read')][1], '1')
+        write_study(os.path.join(self.data, 'new'), series=[(1, 'x', 2)], modality='CT')
+        page.rescan()
+        self.wait_idle()
+        self.assertEqual(self.entries()[0][('saved', 'to read')][1], '2')
+        self.assertEqual(self.entries()[1], ('saved', 'to read'))
+        self.assertEqual(len(self.shown()), 2)
+
+    def test_modality_buttons_for_a_filter(self):
+        """There is a button for what the list is limited to, however rare, and
+        never more of them than fit."""
+        for k, m in enumerate(('AA', 'BB', 'CC', 'DD', 'EE', 'FF', 'GG')):
+            for n in range(2):
+                write_study(os.path.join(self.data, f'{m}{n}'), series=[(1, 'x', 1)], modality=m)
+        page = self.page
+        page.rescan()
+        self.wait_idle()
+        self.assertEqual(list(page._mod_chips), ['AA', 'BB', 'CC', 'DD', 'EE', 'FF', 'GG'])
+        self.lib.save_filter('rare', ('quick', 'all'), mods={'CR', 'AA'})
+        page.reload()
+        self.choose(('saved', 'rare'))
+        self.assertEqual(list(page._mod_chips), ['AA', 'BB', 'CC', 'DD', 'EE', 'FF', 'CR'])
+        self.assertEqual(self.state()[3], {'AA', 'CR'})
+        self.assertIn(self.old, self.shown())
+        page._mod_chips['CR'].click()                             # and it can be switched off
+        self.assertEqual(page.proxy.mods, {'AA'})
+
+    def test_filter_applied_while_a_syllable_is_composed(self):
+        page = self.page
+        page.search.setText('chest')
+        page.save_filter('x')
+        self.choose(('quick', 'all'))
+        page.table.setFocus()
+        self.app.sendEvent(page.table, QInputMethodEvent('김', []))
+        self.assertEqual(page.search.text(), '김')
+        self.choose(('saved', 'x'))
+        self.assertEqual((page.search.text(), page._ime_tail), ('chest', ''))
+
+    def test_filter_button_does_not_widen_the_page(self):
+        page = self.page
+        least = page.minimumSizeHint().width()
+        page.search.setText('chest')
+        self.pump(0.05)
+        self.assertTrue(page.save_act.isVisible())
+        self.assertEqual(page.minimumSizeHint().width(), least)
+        page.save_filter('a name that is a good deal longer than the list on the left is wide')
+        self.pump(0.05)
+        self.assertEqual(page.minimumSizeHint().width(), least)
 
     def test_hangul_typed_on_the_list_searches_from_the_first_letter(self):
         page = self.page

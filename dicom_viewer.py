@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Hwang Viewer for Radiologic Presentation v4.6.0
+Hwang Viewer for Radiologic Presentation v4.7.0
 ==========================================
 ?ㅼ튂: pip install pydicom pyqt6 numpy pylibjpeg
 
@@ -38,7 +38,7 @@ except ImportError:
     PYDICOM_OK = False
 
 APP_NAME    = "HwangViewer"
-APP_VERSION = "4.6.0"
+APP_VERSION = "4.7.0"
 
 
 # ─────────────────────────────────────────────────────────────
@@ -5292,6 +5292,12 @@ class DicomViewer(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._update_toolbar_layout()
+
+    def closeEvent(self, event):
+        if self.library_page is not None and not self.library_page.may_close():
+            event.ignore()
+        else:
+            super().closeEvent(event)
 
     def showEvent(self, event):
         super().showEvent(event)

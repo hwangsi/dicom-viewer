@@ -777,6 +777,18 @@ class FieldsPageTests(unittest.TestCase):
         page.search.clear()
         self.assertEqual([k for k in (None, '', f'/data/x@{rid}', f'study:x@{rid}1', f'study:x@1{rid}',
                                       f'study:x@{self.lib.roots()[0]["id"]}') if page.hides_diagnosis(k)], [])
+        # nor how many studies a saved filter finds, from wherever it is looked at
+        for text in ('adiagnosis', 'ahistory'):
+            page.search.setText(text)
+            page.save_filter(text)
+        for view in (rid, None):
+            self.show(view)
+            counts = {f['name']: page._count(f, date.today()) for f in page._filters}
+            self.assertEqual(counts, {'adiagnosis': 0, 'ahistory': 1})
+        for text in counts:
+            page.delete_filter(text)
+        page.search.clear()
+        self.show(rid)
         # shown for one study, until another is selected
         self.select(ahn)
         QTest.mouseClick(form.show_btn, Qt.MouseButton.LeftButton)

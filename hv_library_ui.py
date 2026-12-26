@@ -19,6 +19,7 @@ import traceback
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait as wait_for
 from datetime import date, datetime, timedelta
+from functools import partial
 
 from PyQt6.QtCore import (
     Qt, QObject, pyqtSignal, QAbstractTableModel, QModelIndex, QPoint, QPointF,
@@ -45,6 +46,7 @@ from hv_library import (
 )
 import hv_anonymize as hva
 import hv_collection as hvc
+import hv_export as hve
 import hv_xlsx
 
 THUMB_PX        = 144
@@ -296,6 +298,62 @@ STRINGS = {
         'lib_q_show':        "답 보기",
         'lib_q_cover':       "답 가리기",
         'lib_cl_unwritten':  "검사 {n}개에 적은 내용을 아직 컬렉션 폴더에 저장하지 못했습니다. 드라이브가 연결되지 않았거나 쓸 수 없는 상태입니다. 지금 진행하면 그 내용은 사라집니다.",
+        'lib_sf_head':       "저장된 필터",
+        'lib_sf_save':       "필터 저장",
+        'lib_sf_tip':        "지금 검색어와 필터를 저장해 왼쪽 목록에 두기",
+        'lib_sf_name':       "왼쪽 목록에 표시할 이름",
+        'lib_sf_there':      "'{name}' 필터가 이미 있습니다. 지금 조건으로 바꿀까요?",
+        'lib_sf_taken':      "이 이름의 필터가 이미 있습니다. 다른 이름을 쓰세요.",
+        'lib_sf_delete':     "필터 삭제",
+        'lib_sf_msg':        "필터를 저장했습니다: {name}",
+        'lib_ex_menu':       "검사 내보내기…",
+        'lib_ex_series':     "이 시리즈만 내보내기…",
+        'lib_ex_title':      "검사 내보내기",
+        'lib_ex_what':       "내용",
+        'lib_ex_total':      "검사 {studies}개, 시리즈 {series}개, 영상 {images}장 ({size})",
+        'lib_ex_kind':       "형식",
+        'lib_ex_dicom':      "DICOM (DICOMDIR)",
+        'lib_ex_nifti':      "NIfTI (.nii.gz)",
+        'lib_ex_dicom_about': "CD나 USB로 다른 병원에 보낼 때 쓰는 형식입니다. 파일을 규격에 맞는 폴더로 정리하고 목록(DICOMDIR)을 만들어, 받는 쪽 PACS나 뷰어에서 폴더째 읽을 수 있습니다.",
+        'lib_ex_nifti_about': "3D Slicer, ITK-SNAP, Python 같은 분석 프로그램에서 쓰는 형식입니다. 시리즈를 볼륨 파일로 바꾸고 촬영 조건을 표(series.csv)로 함께 저장합니다. 슬라이스 간격이 일정하지 않은 시리즈처럼 위치가 정확하지 않게 될 것은 빼고 알려 드립니다.",
+        'lib_ex_dicom_names': "환자 이름과 등록번호가 그대로 들어갑니다. 연구나 교육에 쓸 것이면 익명화 사본을 내보내세요.",
+        'lib_ex_nifti_names': "파일 안에는 환자 이름이 들어가지 않지만, 폴더 이름에 대상자 번호나 환자 ID가 들어갑니다. 환자 ID를 감추려면 익명화 사본을 내보내세요.",
+        'lib_ex_only':       "시리즈",
+        'lib_ex_only_ph':    "시리즈 이름에 든 말 (쉼표로 여러 개, 비우면 전부)",
+        'lib_ex_folder':     "폴더 이름",
+        'lib_ex_folder_ph':  "비우면 저장 위치에 바로 (USB 맨 위에 둘 때)",
+        'lib_ex_go':         "내보내기",
+        'lib_ex_missing':    "고른 검사 중 {n}개는 드라이브가 연결되어 있지 않아 빠집니다.",
+        'lib_ex_none':       "이 말이 이름에 든 시리즈가 없습니다.",
+        'lib_ex_taken':      "그 폴더에 이미 다른 파일이 있습니다. 다른 이름을 쓰세요.",
+        'lib_ex_inside':     "컬렉션 폴더 안으로는 내보낼 수 없습니다. 다른 위치를 고르세요.",
+        'lib_ex_gone':       "저장 위치를 찾을 수 없습니다. 다른 위치를 고르세요.",
+        'lib_ex_working':    "내보내는 중: 영상 {done} / {total}",
+        'lib_ex_done_dicom': "영상 {n}장을 내보냈습니다: {path}",
+        'lib_ex_done_nifti': "NIfTI 파일 {n}개를 만들었습니다: {path}",
+        'lib_ex_stopped_dicom': "내보내기를 중지했습니다. 만들던 폴더는 지웠습니다.",
+        'lib_ex_stopped_nifti': "내보내기를 중지했습니다. 그때까지 만든 파일 {n}개는 남아 있습니다: {path}",
+        'lib_ex_space':      "디스크 공간이 부족해 내보내기를 마치지 못했습니다.\n\n필요한 공간 {need}, 남은 공간 {free}",
+        'lib_ex_error':      "저장 위치에 쓸 수 없어 내보내기를 멈췄습니다: {error}",
+        'lib_ex_failed':     "파일 {failed}개는 읽지 못해 빠졌습니다. 원본 드라이브를 확인하세요.",
+        'lib_ex_nothing':    "내보낼 수 있는 영상이 없습니다.",
+        'lib_ex_quit':       "검사를 내보내는 중입니다. 지금 끄면 내보내기가 중지됩니다. 그래도 끌까요?",
+        'lib_ex_left_title': "내보내지 않은 영상",
+        'lib_ex_left':       "아래 영상 {n}장은 내보내지 않았습니다.",
+        'lib_ex_look_dicom': "DICOMDIR에는 규격에 맞는 파일만 넣을 수 있습니다.",
+        'lib_ex_look_nifti': "빠진 시리즈와 이유는 series.csv에도 적혀 있습니다.",
+        'lib_ex_r_unreadable': "영상을 읽지 못함",
+        'lib_ex_r_noimage':  "영상이 아닌 자료 (리포트, 구조 등)",
+        'lib_ex_r_color':    "컬러 영상",
+        'lib_ex_r_position': "위치 정보가 없음 (X선, 초음파, 캡처 등)",
+        'lib_ex_r_localizer': "위치 잡이 영상 (localizer)",
+        'lib_ex_r_mosaic':   "여러 슬라이스를 한 장에 모은 영상 (mosaic)",
+        'lib_ex_r_single':   "한 장뿐이라 볼륨이 되지 않음",
+        'lib_ex_r_incomplete': "위치마다 영상 수가 다름",
+        'lib_ex_r_gaps':     "슬라이스 간격이 일정하지 않음",
+        'lib_ex_r_tilt':     "갠트리가 기울어진 CT",
+        'lib_ex_r_nouid':    "검사·시리즈·영상의 고유 번호(UID)가 없음",
+        'lib_ex_r_private':  "제조사 전용 형식",
     },
     'en': {
         'lib_quick':          "Quick views",
@@ -510,6 +568,62 @@ STRINGS = {
         'lib_q_show':        "Show answer",
         'lib_q_cover':       "Hide answer",
         'lib_cl_unwritten':  "What was entered for {n} of its studies has not been saved in the collection's folder: the drive is not connected, or cannot be written to. If you go on now, it is lost.",
+        'lib_sf_head':       "Saved filters",
+        'lib_sf_save':       "Save filter",
+        'lib_sf_tip':        "Keep this search and these filters in the list on the left",
+        'lib_sf_name':       "Name shown in the list on the left",
+        'lib_sf_there':      "There is a filter '{name}' already. Replace it with what is set now?",
+        'lib_sf_taken':      "There is a filter with this name already. Choose another one.",
+        'lib_sf_delete':     "Delete filter",
+        'lib_sf_msg':        "Filter saved: {name}",
+        'lib_ex_menu':       "Export studies…",
+        'lib_ex_series':     "Export this series only…",
+        'lib_ex_title':      "Export studies",
+        'lib_ex_what':       "Contents",
+        'lib_ex_total':      "{studies} studies, {series} series, {images} images ({size})",
+        'lib_ex_kind':       "Format",
+        'lib_ex_dicom':      "DICOM (DICOMDIR)",
+        'lib_ex_nifti':      "NIfTI (.nii.gz)",
+        'lib_ex_dicom_about': "For another hospital, on a CD or USB stick. The files are arranged in standard folders with a directory (DICOMDIR), so that a PACS or a viewer can read the folder as a whole.",
+        'lib_ex_nifti_about': "For analysis programs such as 3D Slicer, ITK-SNAP or Python. Series become volume files, with the scan parameters in a table (series.csv). Series whose geometry would come out wrong, such as those with uneven slice spacing, are left out and listed.",
+        'lib_ex_dicom_names': "Patient names and IDs are in the files as they are. For research or teaching, export a de-identified copy instead.",
+        'lib_ex_nifti_names': "The files do not hold patient names, but the folders are named after the subject number or the patient ID. To keep IDs out, export a de-identified copy instead.",
+        'lib_ex_only':       "Series",
+        'lib_ex_only_ph':    "Words in the series name (separate with commas; empty = all)",
+        'lib_ex_folder':     "Folder name",
+        'lib_ex_folder_ph':  "Empty: directly in that place (the top of a USB stick)",
+        'lib_ex_go':         "Export",
+        'lib_ex_missing':    "{n} of the selected studies are left out: their drive is not connected.",
+        'lib_ex_none':       "No series has this in its name.",
+        'lib_ex_taken':      "That folder already holds other files. Choose another name.",
+        'lib_ex_inside':     "Studies cannot be exported into the folder of a collection. Choose another place.",
+        'lib_ex_gone':       "That place cannot be found. Choose another one.",
+        'lib_ex_working':    "Exporting: {done} / {total} images",
+        'lib_ex_done_dicom': "{n} images exported: {path}",
+        'lib_ex_done_nifti': "{n} NIfTI files made: {path}",
+        'lib_ex_stopped_dicom': "The export was stopped. The unfinished folder was deleted.",
+        'lib_ex_stopped_nifti': "The export was stopped. The {n} files made so far are still there: {path}",
+        'lib_ex_space':      "There is not enough disk space to finish the export.\n\nNeeded {need}, free {free}",
+        'lib_ex_error':      "The export stopped: that place cannot be written to ({error})",
+        'lib_ex_failed':     "{failed} file(s) could not be read and are missing. Check the drive they are on.",
+        'lib_ex_nothing':    "There was no image that could be exported.",
+        'lib_ex_quit':       "Studies are being exported. Closing the program now stops that. Close it anyway?",
+        'lib_ex_left_title': "Images not exported",
+        'lib_ex_left':       "These {n} image(s) were not exported:",
+        'lib_ex_look_dicom': "A DICOMDIR can only list files that follow the standard.",
+        'lib_ex_look_nifti': "What was left out, and why, is in series.csv as well.",
+        'lib_ex_r_unreadable': "Image could not be read",
+        'lib_ex_r_noimage':  "Not an image (report, structure set…)",
+        'lib_ex_r_color':    "Color image",
+        'lib_ex_r_position': "No position (radiograph, ultrasound, screenshot…)",
+        'lib_ex_r_localizer': "Localizer",
+        'lib_ex_r_mosaic':   "Many slices in one image (mosaic)",
+        'lib_ex_r_single':   "Only one image: not a volume",
+        'lib_ex_r_incomplete': "Not the same number of images at each position",
+        'lib_ex_r_gaps':     "Uneven slice spacing",
+        'lib_ex_r_tilt':     "CT with a tilted gantry",
+        'lib_ex_r_nouid':    "No unique identifiers (UIDs) in the file",
+        'lib_ex_r_private':  "The manufacturer's own format",
     },
     'es': {
         'lib_quick':          "Vistas rápidas",
@@ -724,6 +838,62 @@ STRINGS = {
         'lib_q_show':        "Ver respuesta",
         'lib_q_cover':       "Ocultar respuesta",
         'lib_cl_unwritten':  "Lo escrito en {n} de sus estudios aún no se ha guardado en la carpeta de la colección: la unidad no está conectada o no admite escritura. Si continúa ahora, se perderá.",
+        'lib_sf_head':       "Filtros guardados",
+        'lib_sf_save':       "Guardar filtro",
+        'lib_sf_tip':        "Guardar esta búsqueda y estos filtros en la lista de la izquierda",
+        'lib_sf_name':       "Nombre en la lista de la izquierda",
+        'lib_sf_there':      "Ya existe un filtro '{name}'. ¿Sustituirlo por las condiciones actuales?",
+        'lib_sf_taken':      "Ya existe un filtro con este nombre. Elija otro.",
+        'lib_sf_delete':     "Eliminar filtro",
+        'lib_sf_msg':        "Filtro guardado: {name}",
+        'lib_ex_menu':       "Exportar estudios…",
+        'lib_ex_series':     "Exportar solo esta serie…",
+        'lib_ex_title':      "Exportar estudios",
+        'lib_ex_what':       "Contenido",
+        'lib_ex_total':      "{studies} estudios, {series} series, {images} imágenes ({size})",
+        'lib_ex_kind':       "Formato",
+        'lib_ex_dicom':      "DICOM (DICOMDIR)",
+        'lib_ex_nifti':      "NIfTI (.nii.gz)",
+        'lib_ex_dicom_about': "Para otro hospital, en CD o USB. Los archivos se ordenan en carpetas estándar con un directorio (DICOMDIR), de modo que un PACS o un visor pueda leer la carpeta entera.",
+        'lib_ex_nifti_about': "Para programas de análisis como 3D Slicer, ITK-SNAP o Python. Las series se convierten en volúmenes, con los parámetros de adquisición en una tabla (series.csv). Las series cuya geometría quedaría mal, como las de espaciado irregular, se omiten y se indican.",
+        'lib_ex_dicom_names': "Los archivos conservan el nombre y el ID del paciente. Para investigación o docencia, exporte una copia anonimizada.",
+        'lib_ex_nifti_names': "Los archivos no contienen el nombre del paciente, pero las carpetas llevan el número de sujeto o el ID del paciente. Para ocultar el ID, exporte una copia anonimizada.",
+        'lib_ex_only':       "Series",
+        'lib_ex_only_ph':    "Palabras del nombre de la serie (separadas por comas; vacío = todas)",
+        'lib_ex_folder':     "Nombre de carpeta",
+        'lib_ex_folder_ph':  "Vacío: directamente en esa ubicación (raíz de un USB)",
+        'lib_ex_go':         "Exportar",
+        'lib_ex_missing':    "{n} de los estudios elegidos se omiten: su unidad no está conectada.",
+        'lib_ex_none':       "Ninguna serie tiene esto en el nombre.",
+        'lib_ex_taken':      "Esa carpeta ya contiene otros archivos. Elija otro nombre.",
+        'lib_ex_inside':     "No se puede exportar dentro de la carpeta de una colección. Elija otra ubicación.",
+        'lib_ex_gone':       "No se encuentra esa ubicación. Elija otra.",
+        'lib_ex_working':    "Exportando: {done} / {total} imágenes",
+        'lib_ex_done_dicom': "{n} imágenes exportadas: {path}",
+        'lib_ex_done_nifti': "{n} archivos NIfTI creados: {path}",
+        'lib_ex_stopped_dicom': "Se detuvo la exportación. La carpeta sin terminar se eliminó.",
+        'lib_ex_stopped_nifti': "Se detuvo la exportación. Los {n} archivos ya creados siguen ahí: {path}",
+        'lib_ex_space':      "No hay espacio suficiente en el disco para terminar la exportación.\n\nNecesario {need}, libre {free}",
+        'lib_ex_error':      "La exportación se detuvo: no se puede escribir en esa ubicación ({error})",
+        'lib_ex_failed':     "No se pudieron leer {failed} archivos y faltan. Compruebe la unidad de origen.",
+        'lib_ex_nothing':    "No había ninguna imagen que se pudiera exportar.",
+        'lib_ex_quit':       "Se están exportando estudios. Si cierra el programa ahora, se detendrá. ¿Cerrarlo de todos modos?",
+        'lib_ex_left_title': "Imágenes no exportadas",
+        'lib_ex_left':       "Estas {n} imágenes no se exportaron:",
+        'lib_ex_look_dicom': "Un DICOMDIR solo puede incluir archivos que cumplen el estándar.",
+        'lib_ex_look_nifti': "Lo omitido y el motivo también están en series.csv.",
+        'lib_ex_r_unreadable': "No se pudo leer la imagen",
+        'lib_ex_r_noimage':  "No es una imagen (informe, estructuras…)",
+        'lib_ex_r_color':    "Imagen en color",
+        'lib_ex_r_position': "Sin posición (radiografía, ecografía, captura…)",
+        'lib_ex_r_localizer': "Localizador",
+        'lib_ex_r_mosaic':   "Varios cortes en una imagen (mosaico)",
+        'lib_ex_r_single':   "Una sola imagen: no forma un volumen",
+        'lib_ex_r_incomplete': "Distinto número de imágenes por posición",
+        'lib_ex_r_gaps':     "Espaciado irregular entre cortes",
+        'lib_ex_r_tilt':     "TC con el gantry inclinado",
+        'lib_ex_r_nouid':    "El archivo no tiene identificadores únicos (UID)",
+        'lib_ex_r_private':  "Formato propio del fabricante",
     },
     'ja': {
         'lib_quick':          "クイック表示",
@@ -938,6 +1108,62 @@ STRINGS = {
         'lib_q_show':        "答えを見る",
         'lib_q_cover':       "答えを隠す",
         'lib_cl_unwritten':  "検査{n}件に入力した内容が、まだコレクションのフォルダに保存されていません。ドライブが接続されていないか、書き込めない状態です。このまま続けると、その内容は失われます。",
+        'lib_sf_head':       "保存したフィルター",
+        'lib_sf_save':       "フィルターを保存",
+        'lib_sf_tip':        "今の検索語とフィルターを左の一覧に保存",
+        'lib_sf_name':       "左の一覧に表示する名前",
+        'lib_sf_there':      "フィルター「{name}」はすでにあります。今の条件に置き換えますか？",
+        'lib_sf_taken':      "この名前のフィルターはすでにあります。別の名前にしてください。",
+        'lib_sf_delete':     "フィルターを削除",
+        'lib_sf_msg':        "フィルターを保存しました: {name}",
+        'lib_ex_menu':       "検査を書き出す…",
+        'lib_ex_series':     "このシリーズだけ書き出す…",
+        'lib_ex_title':      "検査の書き出し",
+        'lib_ex_what':       "内容",
+        'lib_ex_total':      "検査 {studies} 件、シリーズ {series} 件、画像 {images} 枚 ({size})",
+        'lib_ex_kind':       "形式",
+        'lib_ex_dicom':      "DICOM (DICOMDIR)",
+        'lib_ex_nifti':      "NIfTI (.nii.gz)",
+        'lib_ex_dicom_about': "CD や USB で他の病院に渡すための形式です。ファイルを規格どおりのフォルダに整理して一覧 (DICOMDIR) を作るので、相手の PACS やビューアでフォルダごと読み込めます。",
+        'lib_ex_nifti_about': "3D Slicer、ITK-SNAP、Python などの解析プログラム用の形式です。シリーズをボリュームファイルに変換し、撮影条件を表 (series.csv) に保存します。スライス間隔が不均一なシリーズなど、位置が不正確になるものは除いてお知らせします。",
+        'lib_ex_dicom_names': "患者の氏名と ID がそのまま入ります。研究や教育に使う場合は匿名化コピーを書き出してください。",
+        'lib_ex_nifti_names': "ファイルの中に患者の氏名は入りませんが、フォルダ名に対象者番号または患者 ID が入ります。ID を隠すには匿名化コピーを書き出してください。",
+        'lib_ex_only':       "シリーズ",
+        'lib_ex_only_ph':    "シリーズ名に含まれる語 (カンマ区切り、空欄ならすべて)",
+        'lib_ex_folder':     "フォルダ名",
+        'lib_ex_folder_ph':  "空欄なら保存場所に直接 (USB の一番上に置くとき)",
+        'lib_ex_go':         "書き出す",
+        'lib_ex_missing':    "選んだ検査のうち {n} 件は、ドライブが接続されていないため含まれません。",
+        'lib_ex_none':       "この語を名前に含むシリーズはありません。",
+        'lib_ex_taken':      "そのフォルダにはすでに他のファイルがあります。別の名前にしてください。",
+        'lib_ex_inside':     "コレクションのフォルダの中には書き出せません。別の場所を選んでください。",
+        'lib_ex_gone':       "保存場所が見つかりません。別の場所を選んでください。",
+        'lib_ex_working':    "書き出し中: 画像 {done} / {total}",
+        'lib_ex_done_dicom': "画像 {n} 枚を書き出しました: {path}",
+        'lib_ex_done_nifti': "NIfTI ファイルを {n} 個作成しました: {path}",
+        'lib_ex_stopped_dicom': "書き出しを中止しました。作りかけのフォルダは削除しました。",
+        'lib_ex_stopped_nifti': "書き出しを中止しました。それまでに作成した {n} 個のファイルは残っています: {path}",
+        'lib_ex_space':      "ディスクの空き容量が足りないため、書き出しを完了できませんでした。\n\n必要 {need}、空き {free}",
+        'lib_ex_error':      "保存場所に書き込めないため、書き出しを中止しました: {error}",
+        'lib_ex_failed':     "{failed} 個のファイルは読み取れず、含まれていません。元のドライブを確認してください。",
+        'lib_ex_nothing':    "書き出せる画像がありませんでした。",
+        'lib_ex_quit':       "検査を書き出しています。今終了すると書き出しは中止されます。終了しますか？",
+        'lib_ex_left_title': "書き出さなかった画像",
+        'lib_ex_left':       "次の画像 {n} 枚は書き出しませんでした。",
+        'lib_ex_look_dicom': "DICOMDIR には規格に合ったファイルだけを入れられます。",
+        'lib_ex_look_nifti': "除いたシリーズと理由は series.csv にも書かれています。",
+        'lib_ex_r_unreadable': "画像を読み取れない",
+        'lib_ex_r_noimage':  "画像ではないデータ (レポート、構造など)",
+        'lib_ex_r_color':    "カラー画像",
+        'lib_ex_r_position': "位置情報がない (X 線、超音波、画面キャプチャなど)",
+        'lib_ex_r_localizer': "位置決め画像 (localizer)",
+        'lib_ex_r_mosaic':   "複数スライスを 1 枚にまとめた画像 (mosaic)",
+        'lib_ex_r_single':   "1 枚だけでボリュームにならない",
+        'lib_ex_r_incomplete': "位置ごとの画像数が異なる",
+        'lib_ex_r_gaps':     "スライス間隔が一定でない",
+        'lib_ex_r_tilt':     "ガントリーを傾けた CT",
+        'lib_ex_r_nouid':    "固有番号 (UID) がない",
+        'lib_ex_r_private':  "メーカー独自の形式",
     },
     'zh': {
         'lib_quick':          "快速查看",
@@ -1152,6 +1378,62 @@ STRINGS = {
         'lib_q_show':        "显示答案",
         'lib_q_cover':       "隐藏答案",
         'lib_cl_unwritten':  "有 {n} 个检查中填写的内容尚未保存到合集文件夹：驱动器未连接或无法写入。现在继续的话，这些内容将会丢失。",
+        'lib_sf_head':       "已保存的筛选",
+        'lib_sf_save':       "保存筛选",
+        'lib_sf_tip':        "将当前搜索词和筛选条件保存到左侧列表",
+        'lib_sf_name':       "左侧列表中显示的名称",
+        'lib_sf_there':      "已有名为“{name}”的筛选。要替换为当前条件吗？",
+        'lib_sf_taken':      "已有同名的筛选，请使用其他名称。",
+        'lib_sf_delete':     "删除筛选",
+        'lib_sf_msg':        "已保存筛选: {name}",
+        'lib_ex_menu':       "导出检查…",
+        'lib_ex_series':     "仅导出此序列…",
+        'lib_ex_title':      "导出检查",
+        'lib_ex_what':       "内容",
+        'lib_ex_total':      "检查 {studies} 个，序列 {series} 个，图像 {images} 张 ({size})",
+        'lib_ex_kind':       "格式",
+        'lib_ex_dicom':      "DICOM (DICOMDIR)",
+        'lib_ex_nifti':      "NIfTI (.nii.gz)",
+        'lib_ex_dicom_about': "用于通过 CD 或 U 盘交给其他医院。文件会整理成符合标准的文件夹并生成目录 (DICOMDIR)，对方的 PACS 或阅片软件可以整个文件夹读取。",
+        'lib_ex_nifti_about': "用于 3D Slicer、ITK-SNAP、Python 等分析程序。序列转换为体数据文件，扫描参数保存在表格 (series.csv) 中。层间距不均匀等会导致位置不准确的序列将被跳过并列出。",
+        'lib_ex_dicom_names': "文件中保留患者姓名和 ID。用于研究或教学时，请导出匿名副本。",
+        'lib_ex_nifti_names': "文件中不含患者姓名，但文件夹名称含有受试者编号或患者 ID。如需隐藏 ID，请导出匿名副本。",
+        'lib_ex_only':       "序列",
+        'lib_ex_only_ph':    "序列名称中的词 (用逗号分隔，留空为全部)",
+        'lib_ex_folder':     "文件夹名称",
+        'lib_ex_folder_ph':  "留空则直接保存在该位置 (U 盘根目录)",
+        'lib_ex_go':         "导出",
+        'lib_ex_missing':    "所选检查中有 {n} 个因驱动器未连接而未包含。",
+        'lib_ex_none':       "没有名称包含该词的序列。",
+        'lib_ex_taken':      "该文件夹中已有其他文件，请使用其他名称。",
+        'lib_ex_inside':     "不能导出到合集的文件夹内，请选择其他位置。",
+        'lib_ex_gone':       "找不到该保存位置，请选择其他位置。",
+        'lib_ex_working':    "正在导出: 图像 {done} / {total}",
+        'lib_ex_done_dicom': "已导出 {n} 张图像: {path}",
+        'lib_ex_done_nifti': "已生成 {n} 个 NIfTI 文件: {path}",
+        'lib_ex_stopped_dicom': "已停止导出，未完成的文件夹已删除。",
+        'lib_ex_stopped_nifti': "已停止导出，已生成的 {n} 个文件仍保留: {path}",
+        'lib_ex_space':      "磁盘空间不足，无法完成导出。\n\n需要 {need}，剩余 {free}",
+        'lib_ex_error':      "无法写入保存位置，导出已停止: {error}",
+        'lib_ex_failed':     "有 {failed} 个文件无法读取，未包含在内。请检查源驱动器。",
+        'lib_ex_nothing':    "没有可以导出的图像。",
+        'lib_ex_quit':       "正在导出检查。现在关闭程序将停止导出。仍要关闭吗？",
+        'lib_ex_left_title': "未导出的图像",
+        'lib_ex_left':       "以下 {n} 张图像未导出：",
+        'lib_ex_look_dicom': "DICOMDIR 只能包含符合标准的文件。",
+        'lib_ex_look_nifti': "跳过的序列和原因也写在 series.csv 中。",
+        'lib_ex_r_unreadable': "无法读取图像",
+        'lib_ex_r_noimage':  "不是图像的资料 (报告、结构等)",
+        'lib_ex_r_color':    "彩色图像",
+        'lib_ex_r_position': "没有位置信息 (X 线、超声、截图等)",
+        'lib_ex_r_localizer': "定位像 (localizer)",
+        'lib_ex_r_mosaic':   "多层拼在一张图中 (mosaic)",
+        'lib_ex_r_single':   "只有一张，无法构成体数据",
+        'lib_ex_r_incomplete': "各位置的图像数不同",
+        'lib_ex_r_gaps':     "层间距不均匀",
+        'lib_ex_r_tilt':     "机架倾斜的 CT",
+        'lib_ex_r_nouid':    "没有唯一标识 (UID)",
+        'lib_ex_r_private':  "厂商专用格式",
     },
 }
 
@@ -1449,32 +1731,52 @@ class LibraryScanner(QObject):
 
 
 class CollectionCopier(QObject):
-    """Copies studies into collections, one job after another, on a worker
-    thread.  A job is (collection id, plans from Library.copy_plan)."""
+    """Copies studies into collections and exports them, one job after another,
+    on a worker thread."""
     progress = pyqtSignal(int, int, int)     # collection id, files done, total
     job_done = pyqtSignal(int, dict)         # collection id, Library.copy_into() result
+    exporting = pyqtSignal(int, int)         # images done, total
+    exported = pyqtSignal(dict)              # Library.export_studies() result
 
     def __init__(self, library, get_executor=None, discard_executor=None, parent=None):
         super().__init__(parent)
         self._library = library
         self._get_executor = get_executor
         self._discard_executor = discard_executor
-        self._queue = deque()
+        self._queue = deque()                # (kind, ids of the roots it uses, work, tell, done)
         self._lock = threading.Lock()
         self._thread = None
-        self._current = None
+        self._current = ('', ())
         self._cancel = threading.Event()
 
     def busy(self):
         return self._thread is not None
 
     def busy_with(self, root_id):
+        """Whether a job copies into this collection, or exports from it."""
         with self._lock:
-            return self._current == root_id or any(j[0] == root_id for j in self._queue)
+            return any(root_id in job[1] for job in (self._current, *self._queue))
+
+    def busy_exporting(self):
+        with self._lock:
+            return any(job[0] == 'export' for job in (self._current, *self._queue))
 
     def enqueue(self, root_id, plans):
+        """Copy studies into a collection; plans from Library.copy_plan()."""
+        self._add('copy', {root_id}, lambda *how: self._library.copy_into(root_id, plans, *how),
+                  partial(self.progress.emit, root_id),
+                  lambda res: self.job_done.emit(root_id, res))
+
+    def export(self, kind, folder, plans):
+        """Write studies to a folder; plans from Library.export_plan()."""
+        about = {'kind': kind, 'folder': folder, 'skipped': []}
+        self._add('export', {plan['source'] for plan in plans},
+                  lambda *how: self._library.export_studies(kind, folder, plans, *how),
+                  self.exporting.emit, lambda res: self.exported.emit({**about, **res}))
+
+    def _add(self, *job):
         with self._lock:
-            self._queue.append((root_id, plans))
+            self._queue.append(job)
             if self._thread is None:
                 self._cancel = threading.Event()
                 self._thread = threading.Thread(target=self._run, args=(self._cancel,),
@@ -1494,30 +1796,29 @@ class CollectionCopier(QObject):
         try:
             while True:
                 with self._lock:
-                    self._current = None
+                    self._current = ('', ())
                     if not self._queue:
                         self._thread = None
                         return
                     if cancel.is_set():          # queued after a stop: a job of its own
                         cancel = self._cancel = threading.Event()
-                    rid, plans = self._queue.popleft()
-                    self._current = rid
+                    self._current = job = self._queue.popleft()
+                _kind, _roots, work, tell, done = job
                 last = [0.0]
 
-                def on_progress(done, total, rid=rid):
+                def on_progress(n, total, tell=tell):
                     now = time.monotonic()
-                    if done >= total or now - last[0] > 0.1:
+                    if n >= total or now - last[0] > 0.1:
                         last[0] = now
-                        self.progress.emit(rid, done, total)
+                        tell(n, total)
 
                 try:
-                    res = self._library.copy_into(
-                        rid, plans, cancel.is_set, on_progress,
-                        self._get_executor, self._discard_executor)
+                    res = work(cancel.is_set, on_progress,
+                               self._get_executor, self._discard_executor)
                 except Exception as exc:
                     # Type only: the text can hold a path with a patient's name.
                     res = {**hvc.new_result(), 'error': type(exc).__name__}
-                self.job_done.emit(rid, res)
+                done(res)
         finally:
             self._library.close()                # this thread's connection
 
@@ -1686,21 +1987,23 @@ class _StudyProxy(QSortFilterProxyModel):
             return row['flagged']
         return True
 
-    def accepts(self, row, today):
-        if not self.in_view(row, self.view, today):
+    @classmethod
+    def matches(cls, row, today, view, days, mods, tokens, text_of):
+        if not cls.in_view(row, view, today):
             return False
-        if self.days is not None:
-            if row['day'] is None or row['day'] < today - timedelta(days=self.days - 1):
+        if days is not None:
+            if row['day'] is None or row['day'] < today - timedelta(days=days - 1):
                 return False
-        if self.mods and not (self.mods & row['mod_set']):
+        if mods and not (mods & row['mod_set']):
             return False
-        if not self.tokens:
+        if not tokens:
             return True
-        text = self.text_of(row)
-        return all(t in text for t in self.tokens)
+        text = text_of(row)
+        return all(t in text for t in tokens)
 
     def filterAcceptsRow(self, source_row, source_parent):
-        return self.accepts(self.sourceModel().rows[source_row], date.today())
+        return self.matches(self.sourceModel().rows[source_row], date.today(), self.view,
+                            self.days, self.mods, self.tokens, self.text_of)
 
     def lessThan(self, left, right):
         m = self.sourceModel()
@@ -1780,6 +2083,20 @@ def _arrow_icon():
     p.drawPolyline([QPointF(4, 6), QPointF(8, 10), QPointF(12, 6)])
     p.end()
     return QIcon(pm)
+
+
+def _bookmark_icon():
+    pix = QPixmap(48, 48)
+    pix.setDevicePixelRatio(2)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(QPen(QColor('#4c9be8'), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                  Qt.PenJoinStyle.RoundJoin))
+    p.drawPolygon([QPointF(x, y) for x, y in ((6.5, 4), (17.5, 4), (17.5, 20), (12, 15.5),
+                                             (6.5, 20))])
+    p.end()
+    return QIcon(pix)
 
 
 class _Combo(QComboBox):
@@ -2030,7 +2347,98 @@ class _FieldsForm(QFrame):
         self._on_change(field)
 
 
-class _NewCollectionDialog(QDialog):
+class _FormDialog(QDialog):
+    """A form that makes a folder somewhere: self.home is where."""
+
+    def __init__(self, tr, title, home, parent=None):
+        super().__init__(parent)
+        self._tr = tr
+        self.home = home
+        self.setWindowTitle(title)
+        self.setMinimumWidth(640)
+        self._grid = QGridLayout(self)
+        self._grid.setContentsMargins(18, 16, 18, 16)
+        self._grid.setHorizontalSpacing(12)
+        self._grid.setVerticalSpacing(10)
+        self._grid.setColumnStretch(1, 1)
+
+    def _add_place(self, line):
+        self.where = _ElideLabel(Qt.TextElideMode.ElideMiddle)
+        change = QPushButton(self._tr('lib_cl_change'))
+        change.setAutoDefault(False)
+        change.clicked.connect(self._change)
+        self._grid.addWidget(QLabel(self._tr('lib_cl_where')), line, 0)
+        self._grid.addWidget(self.where, line, 1)
+        self._grid.addWidget(change, line, 2)
+
+    def _add_text(self, line, column=0, color=''):
+        """A place for a text that wraps."""
+        label = QLabel()
+        label.setWordWrap(True)
+        if color:
+            label.setStyleSheet(f"color:{color};")
+        else:
+            label.setObjectName('dim')
+        self._grid.addWidget(label, line, column, 1, 3 - column)
+        return label
+
+    def _add_choice(self, line, *texts):
+        """Buttons of which one is down."""
+        group = QButtonGroup(self)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        for text in texts:
+            b = QPushButton(text)
+            b.setCheckable(True)
+            b.setAutoDefault(False)
+            b.setProperty('chip', True)
+            group.addButton(b)
+            row.addWidget(b)
+        row.addStretch(1)
+        self._grid.addLayout(row, line, 1, 1, 2)
+        return group.buttons()
+
+    def _add_buttons(self, line, text):
+        """'Cancel', and self.ok, which says what is going to happen."""
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addStretch(1)
+        cancel = QPushButton(self._tr('lib_cl_cancel'))
+        cancel.setAutoDefault(False)
+        cancel.clicked.connect(self.reject)
+        self.ok = QPushButton(text)
+        self.ok.setObjectName('primary')
+        self.ok.setDefault(True)
+        self.ok.clicked.connect(self.accept)
+        row.addWidget(cancel)
+        row.addWidget(self.ok)
+        self._grid.addLayout(row, line, 0, 1, 3)
+
+    def _check(self):
+        """Something was changed: show what follows from it."""
+        raise NotImplementedError
+
+    def _fit(self):
+        """As tall as the wrapped texts need: a dialog does not follow them."""
+        self.layout().activate()
+        self.resize(self.width(), max(self.layout().totalHeightForWidth(self.width()),
+                                      self.minimumSizeHint().height()))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._fit()                         # the fonts are only known now
+
+    def _change(self):
+        start = self.home
+        while not os.path.isdir(start) and os.path.dirname(start) != start:
+            start = os.path.dirname(start)
+        path = QFileDialog.getExistingDirectory(self, self._tr('lib_cl_where'), start)
+        if path:
+            self.home = os.path.normpath(path)
+            self._check()
+
+
+class _NewCollectionDialog(_FormDialog):
     """Name, place and purpose of a new collection, and whether its copies are
     de-identified.  create(name, home, None or (prefix, what happens to dates),
     purpose) -> '' or what is wrong, in which case the dialog stays open.
@@ -2040,38 +2448,23 @@ class _NewCollectionDialog(QDialog):
 
     def __init__(self, tr, home, create, parent=None, name='', anonymous=False, lost='',
                  purpose='general', entered=()):
-        super().__init__(parent)
-        self._tr, self._create, self._entered = tr, create, entered
-        self.home = home
+        super().__init__(tr, tr('lib_cl_title'), home, parent)
+        self._create, self._entered = create, entered
         self._stand_in = (home, lost)
-        self.setWindowTitle(tr('lib_cl_title'))
-        self.setMinimumWidth(640)
-        grid = QGridLayout(self)
-        grid.setContentsMargins(18, 16, 18, 16)
-        grid.setHorizontalSpacing(12)
-        grid.setVerticalSpacing(10)
+        grid = self._grid
         self.name = QLineEdit(name)
         self.name.setPlaceholderText(tr('lib_cl_name_ph'))
         self.name.setMaxLength(80)
         grid.addWidget(QLabel(tr('lib_cl_name')), 0, 0)
         grid.addWidget(self.name, 0, 1, 1, 2)
-        self.where = _ElideLabel(Qt.TextElideMode.ElideMiddle)
-        change = QPushButton(tr('lib_cl_change'))
-        change.setAutoDefault(False)
-        change.clicked.connect(self._change)
-        grid.addWidget(QLabel(tr('lib_cl_where')), 1, 0)
-        grid.addWidget(self.where, 1, 1)
-        grid.addWidget(change, 1, 2)
+        self._add_place(1)
 
-        self.purposes = dict(zip(hvc.PURPOSES, self._choice(
-            grid, 2, *(tr(f'lib_pp_{p}') for p in hvc.PURPOSES))))
+        self.purposes = dict(zip(hvc.PURPOSES, self._add_choice(
+            2, *(tr(f'lib_pp_{p}') for p in hvc.PURPOSES))))
         self.purposes[purpose if purpose in self.purposes else 'general'].setChecked(True)
         grid.addWidget(QLabel(tr('lib_cl_purpose')), 2, 0)
-        self.about_purpose = QLabel()
-        self.about_purpose.setObjectName('dim')
-        self.about_purpose.setWordWrap(True)
-        grid.addWidget(self.about_purpose, 3, 1, 1, 2)
-        plain, self.anonymous = self._choice(grid, 4, tr('lib_an_plain'), tr('lib_an_make'))
+        self.about_purpose = self._add_text(3, 1)
+        plain, self.anonymous = self._add_choice(4, tr('lib_an_plain'), tr('lib_an_make'))
         (self.anonymous if anonymous else plain).setChecked(True)
         grid.addWidget(QLabel(tr('lib_an_copies')), 4, 0)
         self.prefix = QLineEdit()
@@ -2085,40 +2478,17 @@ class _NewCollectionDialog(QDialog):
         numbers.addWidget(self.prefix)
         numbers.addWidget(self.example, 1)
         grid.addLayout(numbers, 5, 1, 1, 2)
-        shift, self.no_dates = self._choice(grid, 6, tr('lib_an_shift'), tr('lib_an_remove'))
+        shift, self.no_dates = self._add_choice(6, tr('lib_an_shift'), tr('lib_an_remove'))
         shift.setChecked(True)
-        self.about_dates = QLabel()
-        self.about_dates.setObjectName('dim')
-        self.about_dates.setWordWrap(True)
-        grid.addWidget(self.about_dates, 7, 1, 1, 2)
+        self.about_dates = self._add_text(7, 1)
         labels = [QLabel(tr('lib_an_prefix')), QLabel(tr('lib_an_dates'))]
         grid.addWidget(labels[0], 5, 0)
         grid.addWidget(labels[1], 6, 0)
         self._only_anonymous = labels + [self.prefix, self.example, shift, self.no_dates,
                                          self.about_dates]
-
-        self.about = QLabel()
-        self.about.setObjectName('dim')
-        self.about.setWordWrap(True)
-        grid.addWidget(self.about, 8, 0, 1, 3)
-        self.problem = QLabel()
-        self.problem.setWordWrap(True)
-        self.problem.setStyleSheet("color:#e8a23c;")
-        grid.addWidget(self.problem, 9, 0, 1, 3)
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        row.addStretch(1)
-        cancel = QPushButton(tr('lib_cl_cancel'))
-        cancel.setAutoDefault(False)
-        cancel.clicked.connect(self.reject)
-        self.ok = QPushButton(tr('lib_cl_create'))
-        self.ok.setObjectName('primary')
-        self.ok.setDefault(True)
-        self.ok.clicked.connect(self.accept)
-        row.addWidget(cancel)
-        row.addWidget(self.ok)
-        grid.addLayout(row, 10, 0, 1, 3)
-        grid.setColumnStretch(1, 1)
+        self.about = self._add_text(8)
+        self.problem = self._add_text(9, color='#e8a23c')
+        self._add_buttons(10, tr('lib_cl_create'))
         self.name.textChanged.connect(self._check)
         self.prefix.textEdited.connect(self._on_prefix)
         self.anonymous.toggled.connect(self._check)
@@ -2126,22 +2496,6 @@ class _NewCollectionDialog(QDialog):
         for b in self.purposes.values():
             b.toggled.connect(self._check)
         self._check()
-
-    def _choice(self, grid, line, *texts):
-        """Buttons of which one is down."""
-        group = QButtonGroup(self)
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        for text in texts:
-            b = QPushButton(text)
-            b.setCheckable(True)
-            b.setAutoDefault(False)
-            b.setProperty('chip', True)
-            group.addButton(b)
-            row.addWidget(b)
-        row.addStretch(1)
-        grid.addLayout(row, line, 1, 1, 2)
-        return group.buttons()
 
     def _on_prefix(self, text):
         self._own_prefix = bool(text)
@@ -2175,25 +2529,6 @@ class _NewCollectionDialog(QDialog):
     def _purpose(self):
         return next((p for p, b in self.purposes.items() if b.isChecked()), 'general')
 
-    def _fit(self):
-        """As tall as the wrapped texts need: a dialog does not follow them."""
-        self.layout().activate()
-        self.resize(self.width(), max(self.layout().totalHeightForWidth(self.width()),
-                                      self.minimumSizeHint().height()))
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        self._fit()                         # the fonts are only known now
-
-    def _change(self):
-        start = self.home
-        while not os.path.isdir(start) and os.path.dirname(start) != start:
-            start = os.path.dirname(start)
-        path = QFileDialog.getExistingDirectory(self, self._tr('lib_cl_where'), start)
-        if path:
-            self.home = os.path.normpath(path)
-            self._check()
-
     def accept(self):
         if not self.ok.isEnabled():
             return
@@ -2207,12 +2542,109 @@ class _NewCollectionDialog(QDialog):
             super().accept()
 
 
-class _LeftOutDialog(QDialog):
-    """What did not go into a de-identified collection, and why: one table for
-    images, one for entered texts, or both.
-    parts: [(title, texts above, column names, column widths, rows, text below)]"""
+class _ExportDialog(_FormDialog):
+    """Which series of some studies to write where, and as what.
+    names: whether they say who the patients are.
+    missing: how many studies that were chosen cannot be had.
+    name_for(kind, home) -> a name for the folder, for when none is typed.
+    inside(folder) -> whether it is in a collection.
+    go(kind, folder, plans) is called at the end."""
 
-    def __init__(self, parts, parent=None):
+    def __init__(self, tr, plans, home, kind, names, missing, name_for, inside, go, parent=None):
+        super().__init__(tr, tr('lib_ex_title'), home, parent)
+        self._plans, self._names, self._name_for = plans, names, name_for
+        self._missing = missing
+        self._inside, self._go = inside, go
+        grid = self._grid
+        self.total = QLabel()
+        grid.addWidget(QLabel(tr('lib_ex_what')), 0, 0)
+        grid.addWidget(self.total, 0, 1, 1, 2)
+        self.only = QLineEdit()
+        self.only.setPlaceholderText(tr('lib_ex_only_ph'))
+        only = QLabel(tr('lib_ex_only'))
+        grid.addWidget(only, 1, 0)
+        grid.addWidget(self.only, 1, 1, 1, 2)
+        if hve.totals(plans)[1] < 2:              # nothing to choose from
+            only.hide()
+            self.only.hide()
+        self.kinds = dict(zip(hve.KINDS, self._add_choice(
+            2, *(tr(f'lib_ex_{k}') for k in hve.KINDS))))
+        self.kinds[kind if kind in self.kinds else hve.DICOM].setChecked(True)
+        grid.addWidget(QLabel(tr('lib_ex_kind')), 2, 0)
+        self.about = self._add_text(3, 1)
+        self._add_place(4)
+        self.name = QLineEdit()
+        self.name.setPlaceholderText(tr('lib_ex_folder_ph'))
+        self.name.setMaxLength(80)
+        self._own_name = False                    # typed by the user
+        grid.addWidget(QLabel(tr('lib_ex_folder')), 5, 0)
+        grid.addWidget(self.name, 5, 1, 1, 2)
+        self.about_names = self._add_text(6)
+        self.problem = self._add_text(7, color='#e8a23c')
+        self._add_buttons(8, tr('lib_ex_go'))
+        self.only.textChanged.connect(self._check)
+        self.name.textEdited.connect(self._on_name)
+        self.kinds[hve.DICOM].toggled.connect(self._check)
+        self._check()
+
+    def _on_name(self, _text):
+        self._own_name = True
+        self._check()
+
+    def kind(self):
+        return next(k for k, b in self.kinds.items() if b.isChecked())
+
+    def folder(self):
+        name = self.name.text().strip()
+        return os.path.join(self.home, hvc.safe_name(name, 80)) if name else self.home
+
+    def _check(self):
+        tr, kind = self._tr, self.kind()
+        self._chosen = hve.only(self._plans, self.only.text())
+        studies, series, images, size = hve.totals(self._chosen)
+        self.total.setText(tr('lib_ex_total').format(
+            studies=f"{studies:,}", series=f"{series:,}", images=f"{images:,}",
+            size=_fmt_bytes(size)))
+        self.about.setText(tr(f'lib_ex_{kind}_about'))
+        self.about_names.setText(tr(f'lib_ex_{kind}_names') if self._names else '')
+        self.about_names.setVisible(self._names)
+        self.where.setText(self.home)
+        if not self._own_name:
+            self.name.setText(self._name_for(kind, self.home))
+        folder, problem = self.folder(), ''
+        try:
+            if not self._chosen:
+                problem = 'lib_ex_none'
+            elif not os.path.isdir(self.home):
+                problem = 'lib_ex_gone'
+            elif self._inside(folder):
+                problem = 'lib_ex_inside'
+            elif hve.in_the_way(folder, kind):
+                problem = 'lib_ex_taken'
+        except OSError:                           # not to be looked into
+            problem = 'lib_ex_gone'
+        self.ok.setEnabled(not problem)
+        if not problem and self._names and hvc.synced_folder(folder):
+            problem = 'lib_cl_synced'             # a warning
+        self.problem.setText('\n'.join(
+            ([tr('lib_ex_missing').format(n=f"{self._missing:,}")] if self._missing else [])
+            + ([tr(problem)] if problem else [])))
+        self._fit()
+
+    def accept(self):
+        self._check()                             # the disk may have changed
+        if self.ok.isEnabled():
+            super().accept()
+            self._go(self.kind(), self.folder(), self._chosen)
+
+
+class _LeftOutDialog(QDialog):
+    """What did not go into a de-identified collection or an export, and why:
+    one table for images, one for entered texts, or both.
+    parts: [(title, texts above, column names, column widths, rows, text below)]
+    reveal: (text of a button, what it does)"""
+
+    def __init__(self, parts, parent=None, reveal=None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowTitle(' · '.join(part[0] for part in parts))
@@ -2241,6 +2673,10 @@ class _LeftOutDialog(QDialog):
             self.lists.append(table)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
         buttons.accepted.connect(self.accept)
+        if reveal:
+            b = buttons.addButton(reveal[0], QDialogButtonBox.ButtonRole.ActionRole)
+            b.setAutoDefault(False)
+            b.clicked.connect(reveal[1])
         box.addWidget(buttons)
 
     @staticmethod
@@ -2276,6 +2712,10 @@ class LibraryPage(QWidget):
         self._roots = {}                   # id -> root dict
         self._view = ('quick', 'all')      # or ('root', id) / ('dir', id, 'sub/folder')
         self._expanded = set()             # folder views whose subfolders are shown
+        self._filters = []                 # Library.filters()
+        self._applied = None               # name of the saved filter the list shows
+        self._last_filter = ''             # ...or did, before something was changed
+        self._setting = False              # search box and buttons being set by code
         self._detail_uid = None            # study the detail pane is showing
         self._series_sig = None            # what the series strip is showing
         self._fields_of = None             # (collection id, study UIDs) the fields are shown of
@@ -2296,6 +2736,8 @@ class LibraryPage(QWidget):
         self.copier = CollectionCopier(library, get_executor, discard_executor, self)
         self.copier.progress.connect(self._on_copy_progress)
         self.copier.job_done.connect(self._on_copied)
+        self.copier.exporting.connect(self._on_export_progress)
+        self.copier.exported.connect(self._on_exported)
         self._scan_text = self._copy_text = ''
         self._after_copy = set()           # collections whose next scan only follows a copy
         self._trash = _to_recycle_bin
@@ -2380,6 +2822,11 @@ class LibraryPage(QWidget):
         self.search = QLineEdit()
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self._on_search)
+        self.save_act = self.search.addAction(
+            _bookmark_icon(), QLineEdit.ActionPosition.TrailingPosition)
+        self.save_act.triggered.connect(lambda: self.save_filter_dialog())
+        self.save_act.setVisible(False)
+        self.search.setMinimumWidth(70)           # the same with the bookmark and without
         self.search.installEventFilter(self)
         bar.addWidget(self.search, 1)
         self._date_group = QButtonGroup(self)
@@ -2498,6 +2945,8 @@ class LibraryPage(QWidget):
         self.series.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.series.itemDoubleClicked.connect(
             lambda it: self.open_current(it.data(Qt.ItemDataRole.UserRole) or ''))
+        self.series.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.series.customContextMenuRequested.connect(self._series_menu)
         self._blank = QPixmap(THUMB_PX, THUMB_PX)
         self._blank.fill(QColor('#1c1c1c'))
 
@@ -2636,6 +3085,8 @@ class LibraryPage(QWidget):
         self.more_btn.setToolTip(tr('lib_more_tip'))
         self.stop_btn.setText(tr('lib_stop'))
         self.search.setPlaceholderText(tr('lib_search_ph'))
+        self.save_act.setText(tr('lib_sf_save'))
+        self.save_act.setToolTip(tr('lib_sf_tip'))
         for b in self._date_chips:
             b.setText(tr(b.property('trkey')))
         for st, b in self._status_btns.items():
@@ -2714,6 +3165,9 @@ class LibraryPage(QWidget):
                 _StudyProxy.in_view(r, self._view, None) for r in rows):
             self._view = ('root', self._view[1])     # the subfolder is gone
         self._expanded = {v for v in self._expanded if v[1] in self._roots}
+        self._filters = self._library.filters()
+        if not any(f['name'] == self._applied and f['view'] == self._view for f in self._filters):
+            self._applied = None
         self.proxy.view = self._view
         hiding = frozenset(
             r['id'] for r in self._roots.values() if r['purpose'] == 'teaching'
@@ -2723,8 +3177,9 @@ class LibraryPage(QWidget):
             self.hiding_changed.emit()
         self._arrange()
         self.model.set_rows(rows)
-        self._rebuild_mod_chips(rows)
+        self._rebuild_mod_chips()
         self._rebuild_sources()
+        self._offer_save()
         self._restore_selection(keep, current)
         self._update_stack()
         self._select_timer.start()
@@ -2753,6 +3208,14 @@ class LibraryPage(QWidget):
         for key, label in _QUICK:
             n = sum(1 for r in rows if _StudyProxy.in_view(r, ('quick', key), today))
             self._source_entry(quick, tr(label), n, ('quick', key))
+        saved = [f for f in self._filters if f['view'] is not None]    # its folder is there
+        if saved:
+            filters = section(tr('lib_sf_head'))
+            for f in saved:
+                self._source_entry(filters, f['name'], self._count(f, today),
+                                   ('saved', f['name'])).setToolTip(0, ' · '.join(
+                                       self._words_for(**{**f, 'name': None})))
+            filters.setExpanded(True)
         folders = section(tr('lib_folders'))
         collections = section(tr('lib_collections'))
         self.tree.collections = {r['id'] for r in self._roots.values() if self._is_collection(r['id'])}
@@ -2797,7 +3260,7 @@ class LibraryPage(QWidget):
         it.setData(0, Qt.ItemDataRole.UserRole, view)
         it.setForeground(1, QBrush(QColor('#8a8a8a')))
         it.setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        if view == self._view:
+        if view == (self._view if self._applied is None else ('saved', self._applied)):
             self.tree.setCurrentItem(it)
         return it
 
@@ -2849,27 +3312,31 @@ class LibraryPage(QWidget):
         else:
             item.setExpanded(True)             # section headers stay open
 
-    def _rebuild_mod_chips(self, rows):
+    def _rebuild_mod_chips(self):
+        """A button for each of the most frequent modalities, and for those
+        the list is limited to."""
         counts = {}
-        for r in rows:
+        for r in self.model.rows:
             for m in r['modalities']:
                 counts[m] = counts.get(m, 0) + 1
         wanted = [m for m, _n in sorted(counts.items(), key=lambda x: (-x[1], x[0]))][:7]
-        if wanted == list(self._mod_chips):
-            return
-        checked = {m for m, b in self._mod_chips.items() if b.isChecked()}
-        for b in self._mod_chips.values():
-            self._mod_bar.removeWidget(b)
-            b.deleteLater()
-        self._mod_chips = {}
-        for m in wanted:
-            b = self._chip()
-            b.setText(m)
-            b.setChecked(m in checked)
-            b.clicked.connect(self._on_mod_chip)
-            self._mod_bar.addWidget(b)
-            self._mod_chips[m] = b
-        self.proxy.mods = {m for m in checked if m in self._mod_chips}
+        active = self.proxy.mods
+        for m in sorted(active - set(wanted)):
+            if len(wanted) >= 7:                  # the bar is not to grow
+                wanted.remove(next(x for x in reversed(wanted) if x not in active))
+            wanted.append(m)
+        if wanted != list(self._mod_chips):
+            for b in self._mod_chips.values():
+                self._mod_bar.removeWidget(b)
+                b.deleteLater()
+            self._mod_chips = {}
+            for m in wanted:
+                b = self._mod_chips[m] = self._chip()
+                b.setText(m)
+                b.clicked.connect(self._on_mod_chip)
+                self._mod_bar.addWidget(b)
+        for m, b in self._mod_chips.items():
+            b.setChecked(m in active)
 
     def _composing_on_list(self):
         return bool(self._ime_tail) and self.window().focusWidget() is self.table
@@ -2979,9 +3446,10 @@ class LibraryPage(QWidget):
             row['patient_id'], row['sexage'], row['date_fmt'], row['mod_text'],
             '' if self._covers() else row['description']) if x)
 
-    def _visible_text(self, r):
-        """What a search goes through while diagnoses are hidden: what is seen."""
-        fields = {f: text for f, text in r['fields'].get(self.model.collection, {}).items()
+    def _visible_text(self, r, rid=None):
+        """What a search goes through while diagnoses are hidden: what is seen
+        in the collection the list shows, or in another."""
+        fields = {f: text for f, text in r['fields'].get(rid or self.model.collection, {}).items()
                   if f in hvc.FIELDS['teaching'] and f not in _ANSWERS}
         return ' '.join((
             r['patient_name'], r['patient_id'], r['mod_text'], r['date_fmt'], r['study_date'],
@@ -3100,27 +3568,153 @@ class LibraryPage(QWidget):
         self._select_timer.start()
 
     def _on_source_changed(self, item, _prev):
+        # Called by the tree while its current entry changes: it must not be
+        # filled anew in here.
         view = item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
-        if not view or view == self._view:
+        if not view:
             return
+        if view[0] == 'saved':
+            f = next(f for f in self._filters if f['name'] == view[1])
+            self._applied = self._last_filter = f['name']
+            self._set_conditions(f['text'], f['days'], f['mods'])
+            self._show_view(f['view'])
+            return
+        leaving = self._applied is not None
+        if view == self._view and not leaving:
+            return
+        self._applied, self._last_filter = None, ''
+        if leaving:                               # what came with the filter goes with it
+            self._set_conditions()
+        self._show_view(view)
+
+    def _show_view(self, view):
         self._view = view
         self.proxy.view = view
         self._answer_shown = False
+        self._offer_save()
         self._arrange()
         self._cover()
         self._refilter()
 
+    def _set_conditions(self, text='', days=None, mods=()):
+        """Fill in the search box and the buttons next to it."""
+        self._setting = True
+        self._ime_tail = ''
+        self.search.setText(text)
+        self._setting = False
+        self.proxy.tokens = text.casefold().split()
+        self.proxy.days, self.proxy.mods = days, set(mods)
+        for b in self._date_chips:
+            if b.property('days') == days:
+                b.setChecked(True)
+        self._rebuild_mod_chips()
+
     def _on_search(self, text):
         self.proxy.tokens = text.casefold().split()
-        self._refilter()
+        self._on_conditions()
 
     def _on_date_chip(self, button):
         self.proxy.days = button.property('days')
-        self._refilter()
+        self._on_conditions()
 
     def _on_mod_chip(self):
         self.proxy.mods = {m for m, b in self._mod_chips.items() if b.isChecked()}
+        self._on_conditions()
+
+    def _on_conditions(self):
+        """The user changed what the list is limited to."""
+        if self._setting:
+            return
+        if self._applied is not None:             # that is not the saved one any more
+            self._applied = None
+            self._rebuild_sources()
+        self._offer_save()
         self._refilter()
+
+    # ── saved filters ─────────────────────────────────────────
+    def _count(self, f, today):
+        """How many studies a saved filter finds."""
+        view, tokens = f['view'], f['text'].casefold().split()
+        rid = view[1] if view[0] == 'root' and view[1] in self._hiding else None
+        text_of = _all_text if rid is None else partial(self._visible_text, rid=rid)
+        return sum(_StudyProxy.matches(r, today, view, f['days'], f['mods'], tokens, text_of)
+                   for r in self.model.rows)
+
+    def _words_for(self, view, text, days, mods, name=None):
+        """What a filter does, for its tooltip or as a name for it."""
+        if view[0] == 'quick':
+            where = self._tr(dict(_QUICK).get(view[1], 'lib_all'))
+        else:
+            where = ' › '.join((self._root_name(view[1]),
+                                *(view[2].split('/') if view[0] == 'dir' else ())))
+        chip = next((b.text() for b in self._date_chips if b.property('days') == days), '')
+        return [x for x in (where, ' '.join(text.split()), '/'.join(sorted(mods)),
+                            chip if days is not None else '') if x]
+
+    def _offer_save(self):
+        """The bookmark in the search box is there when there is something to
+        save: the list is limited to something, and no saved filter does that."""
+        now = (self.proxy.tokens, self.proxy.days, self.proxy.mods)
+        self.save_act.setVisible(any(x not in (None, [], set()) for x in now) and not any(
+            f['view'] == self._view and (f['text'].casefold().split(), f['days'], f['mods']) == now
+            for f in self._filters))
+
+    def save_filter_dialog(self):
+        """Ask for a name for what the list is limited to now."""
+        tr = self._tr
+        words = self._words_for(self._view, self.search.text(), self.proxy.days, self.proxy.mods)
+        name = self._last_filter or ' · '.join(
+            words[1:] if self._view == ('quick', 'all') else words)[:60]
+        while True:
+            name, ok = QInputDialog.getText(self, tr('lib_sf_save'), tr('lib_sf_name'), text=name)
+            name = ' '.join(name.split())[:80]
+            if not ok or not name:
+                return
+            if not any(f['name'] == name for f in self._filters) or QMessageBox.question(
+                    self, tr('lib_sf_save'), tr('lib_sf_there').format(name=name)
+            ) == QMessageBox.StandardButton.Yes:
+                break
+        self.save_filter(name)
+
+    def save_filter(self, name):
+        """Keep what the list is limited to now, under a name."""
+        self._library.save_filter(name, self._view, self.search.text().strip(), self.proxy.days,
+                                  self.proxy.mods)
+        self._applied = self._last_filter = name
+        self._filters = self._library.filters()
+        self._rebuild_sources()
+        self._offer_save()
+        self.message.emit(self._tr('lib_sf_msg').format(name=name))
+
+    def rename_filter(self, name, new):
+        """-> whether it was; another filter may have that name."""
+        if new != name and not self._library.rename_filter(name, new):
+            return False
+        if self._applied == name:
+            self._applied = self._last_filter = new
+        self.reload()
+        return True
+
+    def delete_filter(self, name):
+        self._library.delete_filter(name)
+        self.reload()
+
+    def _filter_menu(self, name, pos):
+        tr = self._tr
+        menu = QMenu(self)
+        a_rename = menu.addAction(tr('lib_rename'))
+        a_delete = menu.addAction(tr('lib_sf_delete'))
+        chosen = menu.exec(self.tree.viewport().mapToGlobal(pos))
+        if chosen is a_delete:
+            self.delete_filter(name)
+        elif chosen is a_rename:
+            new, label = name, tr('lib_sf_name')
+            while True:
+                new, ok = QInputDialog.getText(self, tr('lib_sf_head'), label, text=new)
+                new = ' '.join(new.split())[:80]
+                if not ok or not new or self.rename_filter(name, new):
+                    return
+                label = tr('lib_sf_taken')
 
     def _focus_search(self):
         self.search.setFocus()
@@ -3492,6 +4086,8 @@ class LibraryPage(QWidget):
         menu.addSeparator()
         targets, a_out = self._collection_actions(menu)
         menu.addSeparator()
+        a_export = menu.addAction(tr('lib_ex_menu'))
+        a_export.setEnabled(any(r['online'] for r in self._selected_rows()))
         a_reveal = menu.addAction(tr('lib_reveal'))
         a_reveal.setEnabled(row['online'])
         chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
@@ -3515,8 +4111,25 @@ class LibraryPage(QWidget):
         elif chosen is a_star:
             self._on_star_clicked(a_star.isChecked())
             self.star_btn.setChecked(a_star.isChecked())
+        elif chosen is a_export:
+            self.export_studies_dialog(self._selected_uids())
         elif chosen is a_reveal:
             self._reveal_current()
+
+    def _series_menu(self, pos):
+        item = self.series.itemAt(pos)
+        if item is None or not self._series_sig[2]:            # its drive is not there
+            return
+        study, rid = self._series_sig[:2]
+        series = item.data(Qt.ItemDataRole.UserRole) or ''
+        menu = QMenu(self)
+        a_open = menu.addAction(self._tr('lib_open'))
+        a_export = menu.addAction(self._tr('lib_ex_series'))
+        chosen = menu.exec(self.series.viewport().mapToGlobal(pos))
+        if chosen is a_open:
+            self.open_current(series)
+        elif chosen is a_export:
+            self.export_studies_dialog([study], rid, series)
 
     # ── collections ───────────────────────────────────────────
     def _collection_actions(self, menu):
@@ -3541,10 +4154,16 @@ class LibraryPage(QWidget):
         return targets, a_out
 
     def _warn(self, text):
+        self._tell(text, self._tr('lib_collections'), True)
+
+    def _tell(self, text, title, trouble, reveal=None):
         """Something the user has to know about, and may not be looking at the
-        window for: a message box that waits, without holding anything up."""
-        box = QMessageBox(QMessageBox.Icon.Warning, self._tr('lib_collections'), text,
-                          QMessageBox.StandardButton.Ok, self)
+        window for: a message box that waits, without holding anything up.
+        reveal: as for _LeftOutDialog."""
+        box = QMessageBox(QMessageBox.Icon.Warning if trouble else QMessageBox.Icon.Information,
+                          title, text, QMessageBox.StandardButton.Ok, self)
+        if reveal:
+            box.addButton(reveal[0], QMessageBox.ButtonRole.ActionRole).clicked.connect(reveal[1])
         box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         box.open()
 
@@ -3706,11 +4325,128 @@ class LibraryPage(QWidget):
         who, pid, day = plan['who']
         return '  '.join(x for x in (who, f"({pid})" if pid else '', _fmt_day(day or '')) if x)
 
-    def _left_out_row(self, plan, series, why, n):
+    def _left_out_row(self, plan, series, why, n, reasons='lib_an_r_'):
         number, desc = plan['labels'][series]
         return (self._who(plan),
                 '  '.join(x for x in ('' if number is None else str(number), desc) if x),
-                f"{n:,}", self._tr(f'lib_an_r_{why}'))
+                f"{n:,}", self._tr(reasons + why))
+
+    # ── export of studies ─────────────────────────────────────
+    def _export_plans(self, uids, source=None, series=''):
+        """Library.export_plan() of studies, or of one series of them, from
+        the folder or collection `source` if they are there."""
+        plans, online = [], {}
+        for uid in uids:
+            i = self.model.row_of(uid)
+            if i < 0:
+                continue
+            places = self.model.rows[i]['locations']
+            for rid, _n in places:
+                if rid not in online:             # asked once, not for every study
+                    online[rid] = self._library.check_root(rid)
+            rid = self._library.pick_root([x for x in places if online[x[0]]], source)
+            plan = self._library.export_plan(uid, rid) if rid is not None else None
+            if plan is not None and series:
+                plan['series'] = [s for s in plan['series'] if s['uid'] == series]
+            if plan is not None and plan['series']:
+                plans.append(plan)
+        return plans
+
+    def export_studies_dialog(self, uids, source=None, series=''):
+        """Ask how and where to write studies, then do it in the background."""
+        tr = self._tr
+        self._flush_edits()                       # the subject number names a folder
+        source = self._viewed_root() if source is None else source
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            plans = self._export_plans(uids, source, series)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not plans:
+            self.reload()                         # unplugged since the last scan
+            self.message.emit(tr('lib_msg_offline').format(name=', '.join(dict.fromkeys(
+                self._root_name(rid) for r in self.model.rows if r['study_uid'] in uids
+                for rid, _n in r['locations']))))
+            return
+        home = self._library.setting('export_home') or ''
+        if not os.path.isdir(home):
+            home = os.path.dirname(_default_collection_home())
+        base = self._root_name(source) if self._is_collection(source) else 'HwangViewer'
+
+        def name_for(kind, home):
+            """The first of 'Name_NIfTI_20261226', '..._2' etc. that is free."""
+            stem = f"{hvc.safe_name(base, 40)}_{'DICOM' if kind == hve.DICOM else 'NIfTI'}_" \
+                   f"{date.today():%Y%m%d}"
+            name, n = stem, 2
+            while os.path.lexists(os.path.join(home, name)):
+                name, n = f'{stem}_{n}', n + 1
+            return name
+
+        def inside(folder):
+            """In a collection: a study there would be taken for one of its own."""
+            return any(self._is_collection(rid) and (
+                os.path.normcase(folder) == os.path.normcase(root['path'])
+                or _is_inside(folder, root['path'])) for rid, root in self._roots.items())
+
+        def go(kind, folder, plans):
+            self._library.set_setting('export_home', dlg.home)
+            self._library.set_setting('export_kind', kind)
+            self.export_studies(kind, folder, plans)
+        dlg = _ExportDialog(tr, plans, home, self._library.setting('export_kind') or hve.DICOM,
+                            not all(self._is_anonymous(p['source']) for p in plans),
+                            len(uids) - len(plans), name_for, inside, go, self)
+        dlg.exec()
+
+    def export_studies(self, kind, folder, plans):
+        """Write studies to a folder, in the background."""
+        self.copier.export(kind, folder, plans)
+
+    def _on_export_progress(self, done, total):
+        self._copy_text = self._tr('lib_ex_working').format(done=f"{done:,}", total=f"{total:,}")
+        self._show_work()
+
+    def _on_exported(self, res):
+        tr, kind, folder = self._tr, res['kind'], res['folder']
+        self._copy_text = ''
+        self._show_work()
+        left = sum(n for *_x, n in res['skipped'])
+        # Counts only: series names and paths can say who the patient is.
+        self._log("[LIBRARY] export as {}: {} written, {} failed, {} left out{}{}".format(
+            kind, res['new'], res['failed'], left, "  [stopped]" if res['cancelled'] else "",
+            f"  [error: {res['error']}]" if res['error'] else ""))
+        n = f"{res['new']:,}"
+        there = bool(res['new'] or kind == hve.NIFTI) and os.path.isdir(folder)
+        trouble = True
+        if res['error'] == 'space':
+            text = tr('lib_ex_space').format(need=_fmt_bytes(res['need']),
+                                             free=_fmt_bytes(res['free']))
+        elif res['error'] == 'taken':
+            text = tr('lib_ex_taken')
+        elif res['error']:
+            text = tr('lib_ex_error').format(error=res['error'])
+        elif res['cancelled']:
+            self.message.emit(tr('lib_ex_stopped_nifti' if kind == hve.NIFTI and res['new']
+                                 else 'lib_ex_stopped_dicom').format(n=n, path=folder))
+            return
+        elif not res['new']:
+            text = tr('lib_ex_nothing')
+        else:
+            text, trouble = tr(f'lib_ex_done_{kind}').format(n=n, path=folder), False
+        if res['failed'] and not res['error']:
+            text, trouble = '\n\n'.join((text, tr('lib_ex_failed').format(
+                failed=f"{res['failed']:,}"))), True
+        reveal = None
+        if there and (kind == hve.NIFTI or not res['error']):
+            reveal = (tr('lib_reveal'),
+                      lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(folder)))
+        if left and not res['error']:
+            _LeftOutDialog([(
+                tr('lib_ex_left_title'), [text, tr('lib_ex_left').format(n=f"{left:,}")],
+                tr('lib_an_left_head').split('|'), (290, 220, 80),
+                [self._left_out_row(*x, 'lib_ex_r_') for x in res['skipped']],
+                tr(f'lib_ex_look_{kind}'))], self, reveal).open()
+        else:
+            self._tell(text, tr('lib_ex_title'), trouble, reveal)
 
     # ── tables to save: who is who, and the studies of a collection ──
     def _ask_table(self, title, name, names=True):
@@ -4024,6 +4760,13 @@ class LibraryPage(QWidget):
         """Called once after the window is up: refresh every folder's index."""
         self.rescan()
 
+    def may_close(self):
+        """Before the program ends: an export under way would be lost."""
+        return not self.copier.busy_exporting() or QMessageBox.question(
+            self, self._tr('lib_ex_title'), self._tr('lib_ex_quit'),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel) == QMessageBox.StandardButton.Yes
+
     def shutdown(self):
         self._select_timer.stop()
         self._flush_edits()
@@ -4035,6 +4778,9 @@ class LibraryPage(QWidget):
     def _source_menu(self, pos):
         item = self.tree.itemAt(pos)
         view = item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
+        if view and view[0] == 'saved':
+            self._filter_menu(view[1], pos)
+            return
         if not view or view[0] not in ('root', 'dir'):
             return
         root = self._roots.get(view[1])
@@ -4046,6 +4792,9 @@ class LibraryPage(QWidget):
         a_scan = menu.addAction(tr('lib_rescan'))
         a_reveal = menu.addAction(tr('lib_reveal'))
         a_reveal.setEnabled(root['online'])
+        inside = [r['study_uid'] for r in self.model.rows if _StudyProxy.in_view(r, view, None)]
+        a_export = menu.addAction(tr('lib_ex_menu'))
+        a_export.setEnabled(bool(root['online'] and inside))
         a_rename = a_remove = a_anon = a_table = a_list = None
         purposes = {}
         if view[0] == 'root':                  # a subfolder is not registered itself
@@ -4079,6 +4828,8 @@ class LibraryPage(QWidget):
             if view[0] == 'dir':
                 folder = os.path.join(folder, *view[2].split('/'))
             QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+        elif chosen is a_export:
+            self.export_studies_dialog(inside, root['id'])
         elif chosen is a_rename:
             name, ok = QInputDialog.getText(self, tr('lib_rename'), tr('lib_rename_label'),
                                             text=root['name'])
@@ -4094,8 +4845,7 @@ class LibraryPage(QWidget):
             self.list_dialog(root['id'])
         elif chosen is a_anon:
             self.new_collection_dialog(
-                [r['study_uid'] for r in self.model.rows
-                 if any(x == root['id'] for x, _n in r['locations'])],
+                inside,
                 tr('lib_an_from_name').format(name=root['name']), True, root['purpose'],
                 root['id'])
         elif chosen is a_remove and copies:

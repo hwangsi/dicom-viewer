@@ -801,13 +801,13 @@ class CollectionPageTests(unittest.TestCase):
     def test_stop_and_busy_collection_is_left_alone(self):
         rid, other = self.make('one'), self.make('two')
         gate, started = threading.Event(), threading.Event()
-        real = hvc._copy_file
+        real = hvc.copy_file
 
         def slow(*args):
             started.set()
             gate.wait(10)
             return real(*args)
-        with mock.patch.object(hvc, '_copy_file', slow):
+        with mock.patch.object(hvc, 'copy_file', slow):
             self.page.add_to_collection([self.kim], rid)
             self.page.add_to_collection([self.kim], other)
             started.wait(5)
