@@ -119,6 +119,12 @@ def is_video(ds):
     return re.match(r'1\.2\.840\.10008\.1\.2\.4\.10\d', _transfer_syntax(ds)) is not None
 
 
+def is_slow(ds):
+    """Compressed in a way that takes long to decode, during which no other
+    thread gets a turn: neither uncompressed nor the JPEG that hv_jpeg does."""
+    return re.fullmatch(r'1\.2\.840\.10008\.1\.2(\.1|\.2|\.1\.99|\.4\.50|\.4\.51)?', _transfer_syntax(ds)) is None
+
+
 # ─────────────────────────────────────────────────────────────
 #  Multi-frame files
 # ─────────────────────────────────────────────────────────────

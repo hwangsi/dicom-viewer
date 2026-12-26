@@ -5,11 +5,14 @@ real main window).  Needs PyQt6; no display.
 """
 
 import os
+import pickle
 import shutil
 import sys
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from unittest import mock
 
@@ -29,9 +32,11 @@ except ImportError:
 
 import hv_dicom as hd                                                    # noqa: E402
 from make_dicom import QUARTERS, region, us_frame, write_file, write_us  # noqa: E402
+from test_jpeg import jpeg                                              # noqa: E402
 import pydicom                                                           # noqa: E402
 from pydicom.encaps import encapsulate                                   # noqa: E402
-from pydicom.uid import generate_uid                                     # noqa: E402
+from pydicom.pixels import get_decoder                                   # noqa: E402
+from pydicom.uid import JPEGBaseline8Bit, RLELossless, generate_uid      # noqa: E402
 
 
 @unittest.skipUnless(HAVE_QT, "PyQt6 is not installed")
@@ -264,7 +269,7 @@ class ClipTests(unittest.TestCase):
     # ── playing ──
     def clip(self, *before, frames=12, rate=40, **more):
         self.series(*before, dict(frames=frames, tags={'CineRate': rate}), **more)
-        panel = self.open()[0]
+        panel = self.open(more.get('folder', 'us'))[0]
         if before:
             panel._navigate_slice(9, images=True)
         return panel
@@ -331,6 +336,54 @@ class ClipTests(unittest.TestCase):
             self.pump(0.1)
         self.assertGreater(len(seen), 5)
         self.assertEqual(seen, [k % 30 for k in range(len(seen))])
+
+    def test_kinds_that_block_the_program_are_decoded_elsewhere(self):
+        self.series(dict(frames=30, compress=RLELossless, tags={'CineRate': 100}), {}, {}, folder='rle')
+        self.series(dict(compress=RLELossless), dict(compress=RLELossless), folder='stills')
+        elsewhere = ThreadPoolExecutor(1)
+        self.addCleanup(elsewhere.shutdown)
+        workers = mock.Mock(submit=mock.Mock(side_effect=lambda f, *args: elsewhere.submit(
+            f, *pickle.loads(pickle.dumps(args)))))
+        with mock.patch.object(dv, '_POOL', workers):
+            panel = self.open('rle')[0]
+            panel._navigate_slice(-9, images=True)
+            workers.submit.reset_mock()
+            panel.player.start()
+            self.pump_until(lambda: panel.idx > 5)
+            self.assertGreater(workers.submit.call_count, 5)
+            self.assertEqual(self.frame_on_screen(panel), panel.idx)
+            workers.submit.side_effect = BrokenProcessPool     # and if a worker has died:
+            self.pump_until(lambda: panel.idx < 5)             # it goes on without
+            self.pump_until(lambda: panel.idx > 5)
+            self.assertIsNone(dv._POOL)
+            panel.player.stop()
+        for folder, slow in (('stills', True), ('jpeg', False), ('us', False)):
+            if folder == 'jpeg':
+                self.series(dict(frames=9, colour='YBR_FULL', compress=jpeg), folder=folder)
+            elif folder == 'us':
+                self.series(dict(frames=9), folder=folder)
+            panel = self.open(folder)[0]
+            with mock.patch.object(dv, '_POOL', workers):
+                workers.submit.reset_mock()
+                self.assertEqual(hd.is_slow(panel._get_ds()), slow)
+                panel._reset_pixel_cache()
+                panel._schedule_prefetch()
+                self.assertTrue(panel._prefetch)
+                workers.submit.assert_not_called()
+
+    def test_the_workers_are_called_for_a_slow_clip(self):
+        with mock.patch.object(dv, '_ensure_pool_warm') as warm:
+            for how, called in (({}, False), (dict(compress=RLELossless), True)):
+                warm.reset_mock()
+                panel = self.clip(folder='slow' if called else 'us', **how)
+                self.assertEqual(warm.called, called)
+                warm.reset_mock()
+                panel.player.start()
+                self.assertEqual(warm.called, called)
+                panel.player.stop()
+
+    def test_the_viewer_decodes_jpeg_with_qt(self):
+        self.assertEqual(get_decoder(JPEGBaseline8Bit).available_plugins, ('hv_jpeg',))
 
     def test_slow_drawing_leaves_frames_out_and_keeps_the_speed(self):
         panel = self.clip(rate=100, frames=30)
@@ -442,8 +495,8 @@ class ClipTests(unittest.TestCase):
         self.assertEqual([p.idx for p in (a, b, c)], [8, 8, 2])
 
     # ── the bar ──
-    def mouse(self, bar, kind, x):
-        pos = QPointF(x, 10)
+    def mouse(self, bar, kind, x, y=10):
+        pos = QPointF(x, y)
         left = Qt.MouseButton.LeftButton
         event = QMouseEvent(kind, pos, bar.mapToGlobal(pos), left, left, Qt.KeyboardModifier.NoModifier)
         QApplication.sendEvent(bar, event)
@@ -473,6 +526,83 @@ class ClipTests(unittest.TestCase):
         self.assertTrue(bar.isVisible())
         self.win._toggle_tags()
         self.assertFalse(bar.isVisible())
+
+    def test_the_bar_keeps_clear_of_the_text(self):
+        self.series(dict(frames=150, rows=600, columns=800, tags={'CineRate': 30}))
+        panel = self.open()[0]
+        bar = panel._clip_bar
+        self.assertLessEqual(abs(bar.geometry().center().x() - panel.letterbox().center().x()), 1)
+        grid, beside, above = self.win.viewer_grid, 0, 0
+        self.win.viewer_grid.set_layout('3x3')
+        panel = grid.panels[0]
+        for width in range(1400, 500, -60):
+            self.win.resize(width, 900)
+            self.pump(0.01)
+            box, bar = panel.letterbox(), panel._clip_bar
+            if not bar.isVisible():
+                self.assertLess(box.width(), 140)
+                continue
+            left, right, height = panel.bottom_text(box.width())
+            self.assertGreater(left, 60)
+            self.assertTrue(box.contains(bar.geometry()))
+            if bar.y() + bar.height() <= box.bottom() - height + 1:
+                above += 1
+            else:
+                beside += 1
+                self.assertGreaterEqual(bar.x() - box.x(), left)
+                self.assertLessEqual(bar.x() + bar.width() - box.x(), box.width() - right)
+        self.assertTrue(beside and above, (beside, above))
+        panel.wl = 1234567890.0
+        self.assertGreater(panel.bottom_text(box.width())[0], left)
+
+    def test_the_bar_goes_where_the_image_goes(self):
+        self.series(dict(frames=5))
+        self.series(dict(frames=5), number=2)
+        self.open()
+        self.win.viewer_grid.set_layout('2x2')
+        self.pump(0.05)
+        panel = self.win.viewer_grid.panels[0]
+        before, was = panel.letterbox(), panel._clip_bar.x()
+        self.win.viewer_grid.set_image_offset(-20, 0)           # both towards the middle
+        moved = panel.letterbox().x() - before.x()
+        self.assertGreater(moved, 5)
+        self.assertEqual(panel._clip_bar.x() - was, moved)
+
+    def test_dragging_an_image_slowly(self):
+        self.series({}, folder='two')
+        self.series({}, number=2, folder='two')
+        panels = self.open('two')
+        self.win._toggle_pan_mode()
+        self.assertTrue(self.win._pan_mode)
+        a, at = panels[0], panels[0].letterbox().center()
+        self.mouse(a, QEvent.Type.MouseButtonPress, at.x(), at.y())
+        seen = []
+        for k in range(1, 13):                                  # one pixel at a time, away from the edges
+            self.mouse(a, QEvent.Type.MouseMove, at.x() + k, at.y() + k)
+            seen.append(a._pan_offset_x)
+        self.assertLessEqual(max(seen[:3]), 1)                  # the edge nearby holds it for 3 pixels
+        self.assertEqual(seen[4:], list(range(5, 13)))          # and lets go
+        self.assertEqual(a._pan_offset_y, 12)
+        for k in range(12, -1, -1):
+            self.mouse(a, QEvent.Type.MouseMove, at.x() + k, at.y() + k)
+        self.assertLessEqual(max(a._pan_offset_x, a._pan_offset_y), 1)
+        self.mouse(a, QEvent.Type.MouseMove, at.x() + 9, at.y())
+        self.mouse(a, QEvent.Type.MouseButtonRelease, at.x() + 9, at.y())
+        self.win.reset_image_offset()
+        self.mouse(a, QEvent.Type.MouseButtonPress, at.x(), at.y())
+        self.mouse(a, QEvent.Type.MouseMove, at.x() + 5, at.y())
+        self.assertEqual(a._pan_offset_x, 5)                    # nothing left of the drag before
+        self.mouse(a, QEvent.Type.MouseButtonRelease, at.x() + 5, at.y())
+
+    def test_the_first_size_is_large_enough_to_be_maximised(self):
+        sizes = []
+        with mock.patch.object(dv.DicomViewer, 'showMaximized', lambda win: sizes.append(win.size())):
+            win = dv.DicomViewer()
+        self.addCleanup(win.library_page._library.close)
+        self.addCleanup(win._shutdown_library)
+        room = win.screen().availableGeometry().size()
+        self.assertAlmostEqual(sizes[0].width(), room.width() * 0.8, delta=2)
+        self.assertGreaterEqual(sizes[0].height(), int(room.height() * 0.8))
 
     def test_it_is_not_in_copied_pictures(self):
         panel = self.clip()

@@ -50,7 +50,7 @@ APP_VERSION = "4.8.0"
 from hv_dicom import (
     _read_dicom_header, _read_dicom_headers, _read_pixel_array, _pixel_args,
     _thumbnail, _collect_dicom_candidates, _tag, _fmt_date,
-    _end_with_parent, images_of, image_starts, image_key, is_clip, is_colour, is_video,
+    _end_with_parent, images_of, image_starts, image_key, is_clip, is_colour, is_slow, is_video,
     header_window, windowed, luminance, scale_between, AS_STORED,
 )
 
@@ -141,8 +141,8 @@ def _discard_pool_if(pool):
         _discard_pool()
 
 
-# Pixel prefetch for smooth scrolling.  Threads are enough here: the pixel
-# decoders (openjpeg, libjpeg, numpy) release the GIL while they work.
+# Pixel prefetch for smooth scrolling.  Threads do for most images; some
+# decoders do not release the GIL, which matters for clips: see _read_ahead.
 _PREFETCH_POOL = None
 _prefetch_reads = set()     # futures not finished yet, also those no panel wants any more
 
@@ -1508,6 +1508,8 @@ class _ClipPlayer(QObject):
         if clip is None or self.panel._raw_pix is None:
             return False
         self.on = True
+        if is_slow(self.panel._get_ds()):
+            _ensure_pool_warm()         # (should they have gone home meanwhile)
         self._holds.discard('seek')     # (should the end of a drag have been missed)
         self._go_on()
         self.panel._clip_bar.update()
@@ -1596,8 +1598,17 @@ class _ClipBar(QWidget):
                 or self.panel.clip_range() is None):
             self.hide()
             return
+        # In the middle; in a small panel beside the text in the corners, or above it.
         w = max(110, min(340, int(box.width() * 0.4)))
-        self.setGeometry(box.x() + (box.width() - w) // 2, box.bottom() - self._H - 7, w, self._H)
+        left, right, height = self.panel.bottom_text(box.width())
+        x, y = (box.width() - w) // 2, box.height() - self._H - 7
+        room = box.width() - left - right - 16
+        if room >= 90:
+            w = min(w, room)
+            x = max(left + 8, min(x, box.width() - right - 8 - w))
+        else:
+            y = max(0, y - height)
+        self.setGeometry(box.x() + x, box.y() + y, w, self._H)
         self.setToolTip(tr('clip_tip'))
         self.show()
         self.raise_()
@@ -1717,6 +1728,7 @@ class DicomPanel(QWidget):
         # ?ъ슜??Panning offset (P 紐⑤뱶?먯꽌 醫뚰겢由??쒕옒洹몃줈 ?꾩쟻)
         self._pan_offset_x = 0
         self._pan_offset_y = 0
+        self._pan_wanted   = None      # during a drag: without the pull of the edges nearby
         self._annotations = []
         self._ann_drag = None
         self._ann_label_drag = None
@@ -1725,6 +1737,7 @@ class DicomPanel(QWidget):
         self._grey_idx = None      # first image with more than 256 shades of grey: W/L is for these
         self.player    = _ClipPlayer(self)
         self._clip_bar = _ClipBar(self)
+        self._bottom_text = None, None      # see bottom_text()
 
         self.setMinimumSize(200, 200)
         # 諛곌꼍 transparent ??letterbox ?곸뿭??ViewerGrid??寃?뺤씠 鍮꾩튂怨?
@@ -1747,6 +1760,8 @@ class DicomPanel(QWidget):
         self.player.stop()
         self.series        = file_header_pairs
         self._index_images()
+        if any(is_clip(self.series[i][1]) and is_slow(self.series[i][1]) for i in self._starts):
+            _ensure_pool_warm()    # they will be needed: see _read_ahead
         self._reset_pixel_cache()
         if start_idx is not None:
             self.idx = max(0, min(len(file_header_pairs) - 1, start_idx))
@@ -1942,9 +1957,23 @@ class DicomPanel(QWidget):
         self._prefetch_queued = False
         self._schedule_prefetch()
 
+    def _read_ahead(self, idx):
+        """-> Future of the pixels.
+
+        RLE and the kinds of JPEG that Qt does not know take long to decode and
+        keep the whole program waiting (a frame of JPEG 2000 a quarter of a
+        second): in a clip that is work for the worker processes."""
+        args = _pixel_args(self.series[idx])
+        if self.clip_range() is not None and is_slow(self.series[idx][1]) and _pool_running():
+            try:
+                return _get_pool().submit(_read_pixel_array, *args)
+            except RuntimeError:             # a worker has died
+                _discard_pool()
+        return _prefetch_pool().submit(_read_pixel_array, *args)
+
     def _schedule_prefetch(self):
-        """Read neighbouring slices in background threads so the next scroll
-        step comes from memory instead of disk + decoder."""
+        """Read neighbouring slices in the background so the next scroll step
+        comes from memory instead of disk + decoder."""
         if not self.series or not self.isVisible():
             return                 # nothing to read ahead for a tab in the background
         if self.player.on and self._pixel_cache:
@@ -1955,11 +1984,10 @@ class DicomPanel(QWidget):
         for i in [i for i in self._prefetch if i not in keep]:
             self._prefetch.pop(i).cancel()   # a running read just finishes unused
         try:
-            pool = _prefetch_pool()
             for i in wanted:
                 if i in self._pixel_cache or i in self._prefetch:
                     continue
-                fut = pool.submit(_read_pixel_array, *_pixel_args(self.series[i]))
+                fut = self._read_ahead(i)
                 self._prefetch[i] = fut
                 _prefetch_reads.add(fut)
                 fut.add_done_callback(_prefetch_reads.discard)
@@ -2155,14 +2183,37 @@ class DicomPanel(QWidget):
                 p.setPen(QPen(QColor(0, 160, 255), 3))
                 p.drawRect(1, 1, self.width() - 2, self.height() - 2)
 
+    @staticmethod
+    def _overlay_font(width):
+        """-> (font, line height) for the text on an image of this width."""
+        font = QFont("Consolas")
+        size = max(8, min(13, round(width * 0.011)))
+        font.setPixelSize(size)
+        return font, size + 5
+
+    def _window_text(self):
+        zoom = f"{self.zoom:.1f}x"
+        return f"WL {self.wl:.0f}  WW {self.ww:.0f}   {zoom}" if self._window_applies() else zoom
+
+    def bottom_text(self, width):
+        """(width on the left, width on the right, height) of the text in the
+        lower corners of a clip; that of its last frame, which has the longest."""
+        last = self.series[self.clip_range()[1] - 1][1]
+        key = (id(last), width, self._window_text(), len(self.series))
+        if self._bottom_text[0] != key:
+            _tl, _tr, left, right = build_overlay(last, *self._virtual_idx_total(), self.hiding)
+            font, line = self._overlay_font(width)
+            measure = QFontMetrics(font).horizontalAdvance
+            self._bottom_text = key, (5 + max(map(measure, left + [key[2]])),
+                                      5 + max(map(measure, right)) if right else 0,
+                                      line * (1 + max(len(left), len(right))))
+        return self._bottom_text[1]
+
     def _paint_overlay(self, painter, cx, cy, cw, ch):
         """letterbox ?곸뿭 (cx,cy,cw,ch) ?꾩뿉 DICOM ?쒓렇 ?띿뒪??+ ?쒖꽦 ?뚮몢由?洹몃━湲?
         zoom???곹뼢??諛쏆? ?딆븘 ??긽 letterbox 媛?μ옄由ъ뿉 ?꾩튂."""
-        _fpx = max(8, min(13, round(cw * 0.011)))
-        FONT = QFont("Consolas")
-        FONT.setPixelSize(_fpx)
+        FONT, LH = self._overlay_font(cw)
         painter.setFont(FONT)
-        LH = _fpx + 5
         M  = 5
 
         def draw_text(x_local, y_local, text, right=False):
@@ -2189,10 +2240,7 @@ class DicomPanel(QWidget):
 
         # WL / WW / Zoom (T ?좉? ???
         if self.show_tags:
-            wl_str = f"{self.zoom:.1f}x"
-            if self._window_applies():
-                wl_str = f"WL {self.wl:.0f}  WW {self.ww:.0f}   {wl_str}"
-            draw_text(M, ch - 6, wl_str)
+            draw_text(M, ch - 6, self._window_text())
 
         # DICOM ?쒓렇 4-corner ?ㅻ쾭?덉씠
         if self.show_tags and self.series:
@@ -2850,6 +2898,7 @@ class DicomPanel(QWidget):
             # ?쒖꽦 ?⑤꼸 ?꾪솚 + ?쒕옒洹??숈븞??醫뚰몴 異붿쟻? real???대떦
             vg._activate(real)
             real._last_pos   = QPoint(gx - real.x(), gy - real.y())
+            real._pan_wanted = None
             real._drag_accum = 0
             real._drag_moved = False
             real._gap_accum_x   = 0
@@ -2865,6 +2914,7 @@ class DicomPanel(QWidget):
             return
 
         self._last_pos   = event.pos()
+        self._pan_wanted = None
         self._drag_accum = 0
         self._drag_moved = False
         # Shift+?쒕옒洹??꾩쟻/lock 由ъ뀑 (???쒕옒洹??몄뀡 ?쒖옉)
@@ -3362,8 +3412,9 @@ class DicomPanel(QWidget):
             win = self.window()
             if getattr(win, '_pan_mode', False):
                 old_pan_x, old_pan_y = self._pan_offset_x, self._pan_offset_y
-                new_x = old_pan_x + dx
-                new_y = old_pan_y + dy
+                # Where the mouse has dragged it: an edge that has caught it lets go again.
+                new_x, new_y = self._pan_wanted or (old_pan_x, old_pan_y)
+                new_x, new_y = self._pan_wanted = new_x + dx, new_y + dy
 
                 # ?먯꽍 ?④낵: ?몄젒 ?⑤꼸???대?吏 媛?μ옄由ъ뿉 8px ?대궡濡?媛源뚯썙吏硫??뺥솗??留욎땄
                 vg = self.parentWidget()
@@ -3796,6 +3847,7 @@ class ViewerGrid(QWidget):
             x = c * cell_w + sx * widget_x
             y = r * cell_h + sy * widget_y
             p.setGeometry(int(x), int(y), int(cell_w), int(cell_h))
+            p._place_overlays()
             p.update()
 
     # ?? ?대?吏 ?대룞 (PPT 罹≪쿂??媛?議곗젅) ?????????????????????
@@ -4775,6 +4827,11 @@ class DicomViewer(QMainWindow):
         super().__init__()
         self._loading_window = loading_window or LoadingWindow()
         self._loading_show("Starting Hwang Viewer", 5, 100)
+        try:
+            import hv_jpeg
+            hv_jpeg.install()
+        except Exception:
+            traceback.print_exc()       # (JPEG is slower without)
         self.setWindowTitle(f"Hwang Viewer for Radiologic Presentation v{APP_VERSION}")
         self.setAcceptDrops(True)
         self._pan_mode    = False
@@ -4792,6 +4849,9 @@ class DicomViewer(QMainWindow):
         self._pool_idle_timer = QTimer(self)
         self._pool_idle_timer.timeout.connect(_trim_idle_pool)
         self._pool_idle_timer.start(30_000)
+        # (Maximised from a size that is too small for the page, Windows keeps the
+        # window at the smallest one that will do, at a scale of 200 %.)
+        self.resize(self.screen().availableGeometry().size() * 0.8)
         self.showMaximized()       # ???쒖옉遺???꾩껜?붾㈃
         self._loading_show("Ready", 100, 100)
         self._loading_hide()
