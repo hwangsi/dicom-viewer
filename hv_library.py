@@ -24,6 +24,7 @@ How it is put together
   * `anon_set` and `anon_study` say which patient is which number in the
     collections of de-identified copies (hv_anonymize).  They are nowhere else:
     not in the collection's folder, and no rescan can bring them back.
+  * Saved filters of the study list are in `meta` (see Library.filters).
   * A rescan only reads files whose size or modification time changed.
 
 One connection per thread.  The scanner thread does the bulk writes in short
@@ -49,6 +50,7 @@ from datetime import datetime
 from hv_dicom import pydicom, _is_image_header, _NON_DICOM_EXTS, _NON_DICOM_NAMES, _tag
 import hv_anonymize as hva
 import hv_collection as hvc
+import hv_export as hve
 
 SCHEMA_VERSION = 2      # 2: study_root.subdir
 # Versions whose file, series and study tables are laid out as they are now.
@@ -66,6 +68,7 @@ STATUS_ACTIVE = 1      # opened, not finished
 STATUS_DONE   = 2
 
 _BATCH          = 32     # files per worker task: short, so a study the user opens is not kept waiting
+_EXPORT_TMP, _ALIVE = 'hv-export-', 'alive'     # its folder in Temp; the file that shows it is at work
 _POOL_MIN_FILES = 64     # fewer changed files than this are read in the scanning thread
 _ANON_BATCH     = 8      # files per worker task when making de-identified copies
 _FLUSH_EVERY    = 400    # rows per write transaction (keeps the write lock short)
@@ -166,6 +169,10 @@ ON CONFLICT(root_id, relpath) DO UPDATE SET
     size=excluded.size, mtime_ns=excluded.mtime_ns, sop_uid=excluded.sop_uid,
     series_uid=excluded.series_uid, instance_number=excluded.instance_number
 """
+# For (study UID, folder id).  CROSS JOIN makes SQLite begin with the study: left
+# to itself it goes through every file of the folder, for each study again.
+_FILES_OF_STUDY = ("FROM series se CROSS JOIN file f ON f.series_uid = se.series_uid "
+                   "WHERE se.study_uid=? AND f.root_id=?")
 
 
 # ─────────────────────────────────────────────────────────────
@@ -316,19 +323,22 @@ def _abs(root, rel):
 
 
 def _read_in_batches(paths, get_executor, discard_executor, is_cancelled, on_error=None,
-                     work=read_index_records, size=_BATCH, settle=False):
+                     work=read_index_records, size=_BATCH, settle=False, least=_POOL_MIN_FILES,
+                     half=False):
     """Yield (offset, work(slice)) for consecutive slices of paths, in order.
 
     With an executor only a few batches are in flight at a time, so whatever
     else the viewer submits (opening a study) gets a worker within one batch.
     If the executor fails or is shut down, on_error(exception) is called and
     the rest is read in this thread.
+    least: with fewer paths than this the executor is not worth asking.
+    half: leave half of the workers alone, for batches that take long.
     settle: for work that writes.  A batch that a worker has begun cannot be
     called back, so before this ends early, for whatever reason, it waits for
     those, and yields what they did as well."""
     chunks = [(i, paths[i:i + size]) for i in range(0, len(paths), size)]
     rest = range(len(chunks))
-    if get_executor is not None and len(paths) >= _POOL_MIN_FILES:
+    if get_executor is not None and len(paths) >= least:
         pending = deque()      # (chunk index, future), oldest first
         nxt = 0
         ex = None
@@ -350,7 +360,7 @@ def _read_in_batches(paths, get_executor, discard_executor, is_cancelled, on_err
                     finished = call_back()
                     break
                 ex = get_executor()
-                window = max(2, getattr(ex, '_max_workers', 4))
+                window = max(2, getattr(ex, '_max_workers', 4)) // (2 if half else 1)
                 while nxt < len(chunks) and len(pending) < window:
                     pending.append((nxt, ex.submit(work, chunks[nxt][1])))
                     nxt += 1
@@ -760,7 +770,7 @@ class Library:
         conn = self._conn()
         rows = conn.execute("SELECT id, path, rel, kind FROM root").fetchall()
         now = {rid: (path, kind) for rid, path, _rel, kind in rows}
-        updates = []
+        updates, moves = [], []
         for rid, path, rel, kind in rows:
             if rel is None:                       # not recorded yet
                 updates.append((path, _rel_to(path, self._home), rid))
@@ -773,9 +783,12 @@ class Library:
                 continue        # not moved (or not here yet): the hint stays for next time
             now[rid] = (new, kind)
             updates.append((new, rel, rid))
+            moves.append((path, new))
         if updates:
             with conn:
                 conn.executemany("UPDATE root SET path=?, rel=? WHERE id=?", updates)
+        if moves and self._stored_filters():
+            self._put_filters(self._filters_moved(self._stored_filters(), moves))
 
     # ── roots ─────────────────────────────────────────────────
     def roots(self):
@@ -1091,8 +1104,7 @@ class Library:
         out, cur = [], None
         for suid, num, desc, mod, rel in self._conn().execute(
                 "SELECT se.series_uid, se.number, se.description, se.modality, f.relpath "
-                "FROM series se JOIN file f ON f.series_uid = se.series_uid "
-                "WHERE se.study_uid=? AND f.root_id=? "
+                f"{_FILES_OF_STUDY} "
                 "ORDER BY se.number IS NULL, se.number, se.series_uid, "
                 "         f.instance_number IS NULL, f.instance_number, f.relpath",
                 (study_uid, root_id)):
@@ -1115,9 +1127,7 @@ class Library:
             return []
         seen, out = set(), []
         for rel, sop in self._conn().execute(
-                "SELECT f.relpath, f.sop_uid FROM file f "
-                "JOIN series se ON se.series_uid = f.series_uid "
-                "WHERE se.study_uid=? AND f.root_id=? ORDER BY f.relpath",
+                f"SELECT f.relpath, f.sop_uid {_FILES_OF_STUDY} ORDER BY f.relpath",
                 (study_uid, root_id)):
             if sop:
                 if sop in seen:
@@ -1221,6 +1231,85 @@ class Library:
         with conn:
             conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", (key, str(value)))
 
+    # ── saved filters ─────────────────────────────────────────
+    # In meta, as a list of {'name', 'quick' or 'path', 'text', 'days', 'mods'}.
+    # A folder is kept by its path: ids are used again, and a folder that is
+    # taken off the list and added again, or absorbed by one above it, is still
+    # the one the filter was made for.
+    def _stored_filters(self, conn=None):
+        """conn: of another library."""
+        row = (conn or self._conn()).execute(
+            "SELECT value FROM meta WHERE key='filters'").fetchone()
+        try:
+            return [f for f in json.loads(row[0] if row else '[]')
+                    if isinstance(f, dict) and f.get('name')]
+        except (ValueError, TypeError):
+            return []
+
+    def filters(self):
+        """Saved filters as dicts: name, view (of the list; None while its
+        folder is not registered), text, days (None = any), mods (a set)."""
+        roots = self._conn().execute("SELECT id, path, kind FROM root").fetchall()
+
+        def view(f):
+            path = f.get('path')
+            if not path:
+                return ('quick', f.get('quick') or 'all')
+            for rid, root, _kind in roots:
+                if os.path.normcase(root) == os.path.normcase(path):
+                    return ('root', rid)
+            for rid, root, kind in roots:
+                if kind == 'folder' and _is_inside(path, root):
+                    return ('dir', rid, os.path.relpath(path, root).replace(os.sep, '/'))
+            return None
+        return [{'name': f['name'], 'view': view(f), 'text': str(f.get('text') or ''),
+                 'days': f['days'] if isinstance(f.get('days'), int) else None,
+                 'mods': frozenset(f.get('mods') or ())}
+                for f in self._stored_filters()]
+
+    def save_filter(self, name, view, text='', days=None, mods=()):
+        """Keep a filter under a name, instead of one that has it already."""
+        new = {'name': name, 'text': text, 'days': days, 'mods': sorted(mods)}
+        if view[0] == 'quick':
+            new['quick'] = view[1]
+        else:
+            new['path'] = os.path.join(self.root_path(view[1]), *(
+                view[2].split('/') if view[0] == 'dir' else ()))
+        stored = self._stored_filters()
+        if any(f['name'] == name for f in stored):
+            self._put_filters(new if f['name'] == name else f for f in stored)
+        else:
+            self._put_filters(stored + [new])
+
+    def rename_filter(self, name, new):
+        """-> whether it was; another filter may have that name."""
+        stored = self._stored_filters()
+        if any(f['name'] == new for f in stored):
+            return False
+        self._put_filters({**f, 'name': new} if f['name'] == name else f for f in stored)
+        return True
+
+    def delete_filter(self, name):
+        self._put_filters(f for f in self._stored_filters() if f['name'] != name)
+
+    def _put_filters(self, filters):
+        self.set_setting('filters', json.dumps(list(filters), ensure_ascii=False))
+
+    @staticmethod
+    def _filters_moved(filters, moves):
+        """filters with the folders at where they are now; moves: [(old, new)]"""
+        out = []
+        for f in filters:
+            for old, new in moves:
+                path = f.get('path')
+                if path and (os.path.normcase(path) == os.path.normcase(old)
+                             or _is_inside(path, old)):
+                    f = {**f, 'path': os.path.normpath(
+                        os.path.join(new, os.path.relpath(path, old)))}
+                    break
+            out.append(f)
+        return out
+
     # ── collections ───────────────────────────────────────────
     def create_collection(self, name, home, ctype='general', purpose='general'):
         """Make an empty collection, a new folder below `home` -> its root id.
@@ -1321,8 +1410,7 @@ class Library:
         files, series, labels, seen = [], {}, {}, set()
         for rel, size, sop, suid, number, desc in conn.execute(
                 "SELECT f.relpath, f.size, f.sop_uid, se.series_uid, se.number, se.description "
-                "FROM file f JOIN series se ON se.series_uid = f.series_uid "
-                "WHERE se.study_uid=? AND f.root_id=? "
+                f"{_FILES_OF_STUDY} "
                 "ORDER BY se.number IS NULL, se.number, se.series_uid, "
                 "         f.instance_number IS NULL, f.instance_number, f.relpath",
                 (study_uid, source_id)):
@@ -1343,8 +1431,7 @@ class Library:
             return None
         uid = study_uid if key is None else hva.new_uid(key['secret'], study_uid)
         have = conn.execute(
-            "SELECT f.sop_uid, f.relpath FROM file f JOIN series se ON se.series_uid = f.series_uid "
-            "WHERE se.study_uid=? AND f.root_id=? AND f.sop_uid IS NOT NULL",
+            f"SELECT f.sop_uid, f.relpath {_FILES_OF_STUDY} AND f.sop_uid IS NOT NULL",
             (uid, root_id)).fetchall()
         folder = ''
         try:
@@ -1385,6 +1472,122 @@ class Library:
             self.set_setting(f"parts:{root_id}", json.dumps(
                 known + [os.path.relpath(p, folder) for p in res['left']]))
         return res
+
+    # ── export of studies ─────────────────────────────────────
+    def export_plan(self, study_uid, source_id):
+        """What hv_export.export needs to know about a study, as it is in one
+        folder or collection; None if it has no files there."""
+        source, conn = self.root_path(source_id), self._conn()
+        info = conn.execute("SELECT patient_name, patient_id, study_date FROM study "
+                            "WHERE study_uid=?", (study_uid,)).fetchone()
+        if source is None or info is None:
+            return None
+        series, seen = {}, set()
+        for rel, size, sop, uid, number, desc, modality in conn.execute(
+                "SELECT f.relpath, f.size, f.sop_uid, se.series_uid, se.number, se.description, "
+                "       se.modality "
+                f"{_FILES_OF_STUDY} "
+                "ORDER BY se.number IS NULL, se.number, se.series_uid, "
+                "         f.instance_number IS NULL, f.instance_number, f.relpath",
+                (study_uid, source_id)):
+            if sop and sop in seen:
+                continue
+            seen.add(sop)
+            series.setdefault(uid, {
+                'uid': uid, 'number': number, 'description': desc or '',
+                'modality': modality or '', 'files': []})['files'].append(
+                    (_abs(source, rel), size, sop))
+        if not series:
+            return None
+        return {'study_uid': study_uid, 'source': source_id,
+                'who': tuple(x or '' for x in info),
+                'subject': (self._fields(conn, source_id, study_uid) or {}).get('subject', ''),
+                'series': list(series.values()),
+                'labels': {s['uid']: (s['number'], s['description']) for s in series.values()}}
+
+    def export_studies(self, kind, folder, plans, is_cancelled=lambda: False, progress=None,
+                       get_executor=None, discard_executor=None):
+        """Write studies to a folder -> the result of hv_export.export."""
+        def run(work, items, size, stop):
+            return _read_in_batches(items, get_executor, discard_executor, stop, work=work,
+                                    size=size, settle=True, half=kind == hve.NIFTI,
+                                    least=2 if kind == hve.NIFTI else _POOL_MIN_FILES)
+        # One series can take minutes.  Meanwhile somebody has to tell the
+        # workers that the user wants to stop, by a file, and to see to it
+        # that they are not taken for idle and sent home.
+        tmp_dir = tempfile.mkdtemp(prefix=_EXPORT_TMP)
+        stop_file, over = os.path.join(tmp_dir, 'stop'), threading.Event()
+
+        def at_work():
+            try:
+                open(os.path.join(tmp_dir, _ALIVE), 'w').close()
+            except OSError:
+                pass
+
+        def watch():
+            while not over.wait(0.3):
+                at_work()
+                if is_cancelled():
+                    open(stop_file, 'w').close()
+                elif get_executor is not None and kind == hve.NIFTI:
+                    get_executor()
+        watcher = threading.Thread(target=watch, name="export-watch", daemon=True)
+        watcher.start()
+        note = {'kind': kind, 'folder': folder, 'tmp': tmp_dir}
+        at_work()                                 # before another window can read the note
+        self._put_exports([*self._exports(), note])
+        left = True
+        try:
+            res = hve.export(kind, folder, plans, run, is_cancelled, stop_file, progress)
+            left = res['left']
+            return res
+        finally:
+            over.set()
+            watcher.join()
+            if not left:
+                self._put_exports([x for x in self._exports() if x != note])
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    # Exports under way are written down (in meta), and crossed out when nothing
+    # unfinished is left of them or the user has been told.  What is still there
+    # when the program starts ended with the program: patient images must not
+    # stay somewhere without anybody knowing.
+    def _exports(self):
+        try:
+            notes = json.loads(self.setting('exports', '[]'))
+            return [x for x in notes if x['kind'] in hve.KINDS and x['folder'] and x['tmp']]
+        except (ValueError, TypeError, KeyError):
+            return []
+
+    def _put_exports(self, notes):
+        try:
+            self.set_setting('exports', json.dumps(notes))
+        except sqlite3.OperationalError:          # an index that cannot be written to
+            pass
+
+    def export_told(self, folder):
+        """The user knows what is left of an export to this folder."""
+        self._put_exports([x for x in self._exports() if x['folder'] != folder])
+
+    def unfinished_exports(self):
+        """What exports left behind that ended with the program -> paths.  Each
+        is told once.  One that another window is still at is left alone."""
+        notes, busy, found = self._exports(), [], []
+        for note in notes:
+            tmp = note['tmp']
+            try:
+                if time.time() - os.path.getmtime(os.path.join(tmp, _ALIVE)) < 10:
+                    busy.append(note)
+                    continue
+            except OSError:
+                pass
+            if (os.path.basename(tmp).startswith(_EXPORT_TMP)
+                    and os.path.dirname(tmp) == tempfile.gettempdir()):
+                shutil.rmtree(tmp, ignore_errors=True)
+            found += hve.unfinished(note['kind'], note['folder'])
+        if notes:
+            self._put_exports(busy)
+        return found
 
     def _drop_parts(self, root_id, folder, found):
         """Delete half-written copies in a collection: those a copy job of this
@@ -1660,8 +1863,7 @@ class Library:
         folder = self._collection_path(root_id)
         conn = self._conn()
         rels = {rel for (rel,) in conn.execute(
-            "SELECT f.relpath FROM file f JOIN series se ON se.series_uid = f.series_uid "
-            "WHERE f.root_id=? AND se.study_uid=?", (root_id, study_uid))}
+            f"SELECT f.relpath {_FILES_OF_STUDY}", (study_uid, root_id))}
         row = conn.execute("SELECT subdir FROM study_root WHERE root_id=? AND study_uid=?",
                            (root_id, study_uid)).fetchone()
         sub = row[0] if row else ''
@@ -1787,14 +1989,15 @@ class Library:
             readable = row is not None and str(row[0]) in _IMPORTABLE_VERSIONS
             src_home = os.path.dirname(src_path)
             rel_col, purpose_col = (c if c in cols else 'NULL' for c in ('rel', 'purpose'))
-            added, scan, entries = [], [], set()
+            added, scan, entries, moves = [], [], set(), []
             for src_id, kind, path, name, ctype, rel, purpose in src.execute(
                     f"SELECT id, kind, path, name, ctype, {rel_col}, {purpose_col} "
                     "FROM root").fetchall():
                 samples = src.execute(_SAMPLES_SQL, (src_id,)).fetchall() if readable else []
-                rid, outcome, _detail = self.add_root(
-                    _moved_with(src_home, rel, path, samples), kind=kind or 'folder',
-                    name=name, ctype=ctype)
+                now = _moved_with(src_home, rel, path, samples)
+                moves.append((path, now))
+                rid, outcome, _detail = self.add_root(now, kind=kind or 'folder',
+                                                      name=name, ctype=ctype)
                 if rid not in scan:
                     scan.append(rid)
                 if outcome in ('added', 'merged'):
@@ -1805,6 +2008,7 @@ class Library:
                     entries |= self._merge_fields(src, src_id, rid, purpose)
             entries |= self._merge_user_entries(src)
             self._merge_linking(src)
+            self._merge_filters(src, moves)
         finally:
             if src is not None:
                 src.close()
@@ -1864,6 +2068,20 @@ class Library:
                         self._store_fields(conn, root_id, uid, new)
                         changed.add(uid)
         return changed
+
+    def _merge_filters(self, src, moves):
+        """Bring in the saved filters that are not here yet, under another
+        name if theirs is taken."""
+        theirs, mine = self._stored_filters(src), self._stored_filters()
+        for f in self._filters_moved(theirs, moves):
+            if any({**x, 'name': ''} == {**f, 'name': ''} for x in mine):
+                continue
+            name, n = f['name'], 2
+            while any(x['name'] == f['name'] for x in mine):
+                f, n = {**f, 'name': f'{name} ({n})'}, n + 1
+            mine.append(f)
+        if theirs:
+            self._put_filters(mine)
 
     def _merge_linking(self, src):
         """Bring in who is who in the collections of de-identified copies."""

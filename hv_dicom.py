@@ -6,7 +6,9 @@ imports Qt starts faster and uses less memory) and inside the prefetch and
 indexing threads.
 """
 
+import multiprocessing
 import os
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -18,6 +20,25 @@ try:
 except ImportError:
     pydicom = None
     PYDICOM_OK = False
+
+
+# ─────────────────────────────────────────────────────────────
+#  Worker processes
+# ─────────────────────────────────────────────────────────────
+def _end_with_parent():
+    """Initializer of the workers: end when the program has ended.
+
+    A program that is ended by force (task manager, crash) cannot send its
+    workers home.  They would wait for work for ever, and with them the EXE
+    would stay locked and its unpacked copy in Temp."""
+    parent = multiprocessing.parent_process()
+    if parent is None:
+        return
+
+    def wait():
+        parent.join()
+        os._exit(1)          # also in the middle of a file: nobody is left to tell
+    threading.Thread(target=wait, name="parent-watch", daemon=True).start()
 
 
 # ─────────────────────────────────────────────────────────────

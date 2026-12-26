@@ -535,7 +535,8 @@ def _text_pattern(identifiers):
             words = r'[-,.\s]{0,2}'.join(map(re.escape, s.split(' ')))
             parts.append(rf'(?<![0-9a-z]){words}(?![0-9a-z])')
         elif len(core) >= 5:
-            parts.append(rf"(?<![0-9a-z]){r'[-./\s]?'.join(core)}(?!\d)")
+            spread = r'[-./\s]?'.join(core)
+            parts.append(rf'(?<![0-9a-z]){spread}(?!\d)')
             parts += [rf'(?<!\d){run}(?!\d)' for run in re.findall(r'\d{5,}', s)]
         else:                             # not in 1234.5 or 1/5/10
             parts.append(rf'(?<![\d/])(?<!\d\.){re.escape(s)}(?![\d]|[./]\d)')

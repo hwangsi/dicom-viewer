@@ -398,31 +398,32 @@ def drop_empty_dirs(folder):
             pass
 
 
-class _SourceError(Exception):
+class SourceError(Exception):
     """This one file could not be read; the others may be fine."""
 
 
-def _copy_file(src, folder, name):
+def copy_file(src, folder, name, run=RUN):
     """Copy src into folder under `name`, or under the hash of its content
     when name is None -> True if a file was added, False if it was there.
 
     The copy is written under a temporary name and renamed when it is
     complete: a file with its final name is always whole.  Attributes are not
-    copied, or files from a CD would come out read-only."""
-    tmp = part_name(folder)
+    copied, or files from a CD would come out read-only.
+    run: as for part_name.  SourceError when it is `src` that gives trouble."""
+    tmp = part_name(folder, run)
     sha = hashlib.sha1()
     size = 0
     try:
         try:
             fin = open(src, 'rb')
         except OSError as exc:
-            raise _SourceError(str(exc.errno)) from None
+            raise SourceError(str(exc.errno)) from None
         with fin, open(tmp, 'wb') as fout:
             while True:
                 try:
                     chunk = fin.read(_CHUNK)
                 except OSError as exc:
-                    raise _SourceError(str(exc.errno)) from None
+                    raise SourceError(str(exc.errno)) from None
                 if not chunk:
                     break
                 sha.update(chunk)
@@ -431,9 +432,9 @@ def _copy_file(src, folder, name):
             try:
                 expected = os.fstat(fin.fileno()).st_size
             except OSError as exc:
-                raise _SourceError(str(exc.errno)) from None
+                raise SourceError(str(exc.errno)) from None
         if size != expected or not size:
-            raise _SourceError('incomplete')
+            raise SourceError('incomplete')
         final = os.path.join(folder, name or sha.hexdigest()[:20] + '.dcm')
         if os.path.exists(final):
             return False
@@ -529,9 +530,9 @@ def copy_studies(root, plans, register, is_cancelled=lambda: False, progress=Non
                 folder = os.path.join(root, plan['dir'], f['dir'])
                 os.makedirs(folder, exist_ok=True)
                 try:
-                    added = _copy_file(f['path'], folder, file_name(f['sop']) if f['sop'] else None)
+                    added = copy_file(f['path'], folder, file_name(f['sop']) if f['sop'] else None)
                     res['new' if added else 'old'] += 1
-                except _SourceError:
+                except SourceError:
                     res['failed'] += 1
                 done += 1
                 if progress:

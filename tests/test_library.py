@@ -159,6 +159,27 @@ class ScanTests(LibraryCase):
         self.lib.scan_root(rid)
         self.assertEqual(len(self.lib.study_files(study, rid)), 1)
 
+    def test_one_study_is_found_without_reading_the_whole_folder(self):
+        """Asked for every study when many are copied or exported, and on every
+        click in the list: with 500,000 files it took 0.1 s each time."""
+        study, _series = write_study(os.path.join(self.data, 'a'))
+        rid = self.add()
+        self.lib.scan_root(rid)
+        cid = self.lib.create_collection('Mine', os.path.join(self.tmp, 'col'))
+        conn, asked = self.lib._conn(), []
+        conn.set_trace_callback(asked.append)
+        self.lib.study_files(study, rid)
+        self.lib.series_of(study, rid)
+        self.lib.export_plan(study, rid)
+        self.lib.copy_plan(cid, study, rid)
+        self.lib.trash_list(cid, study)
+        conn.set_trace_callback(None)
+        asked = [q for q in asked if 'file f' in q]
+        self.assertEqual(len(asked), 6)
+        for question in asked:
+            plan = ' / '.join(r[3] for r in conn.execute('EXPLAIN QUERY PLAN ' + question))
+            self.assertIn('INDEX file_series', plan)
+
     def test_cancel_keeps_a_consistent_partial_index(self):
         write_study(os.path.join(self.data, 'a'), series=[(1, 'Ax', 40)])
         rid = self.add()
@@ -354,6 +375,75 @@ class UserDataTests(LibraryCase):
         self.assertEqual(self.by_uid()[self.uid]['comment'], 'from a thread')
 
 
+class FilterTests(LibraryCase):
+    """Saved filters of the study list."""
+
+    def setUp(self):
+        super().setUp()
+        write_study(os.path.join(self.data, 'a', 'b'), series=[(1, 'Ax', 2)])
+        write_study(os.path.join(self.data, 'c'), series=[(1, 'Ax', 2)])
+        self.rid = self.add()
+        self.lib.scan_root(self.rid)
+
+    def views(self, lib=None):
+        return {f['name']: f['view'] for f in (lib or self.lib).filters()}
+
+    def test_what_is_saved_comes_back(self):
+        self.assertEqual(self.lib.filters(), [])
+        self.lib.save_filter('간 CT', ('quick', 'all'), '간 liver', 7, {'CT', 'MR'})
+        self.lib.save_filter('here', ('root', self.rid), 'x')
+        self.lib.save_filter('below', ('dir', self.rid, 'a/b'), mods=['CT'])
+        self.assertEqual(self.lib.filters(), [
+            {'name': '간 CT', 'view': ('quick', 'all'), 'text': '간 liver', 'days': 7,
+             'mods': {'CT', 'MR'}},
+            {'name': 'here', 'view': ('root', self.rid), 'text': 'x', 'days': None, 'mods': set()},
+            {'name': 'below', 'view': ('dir', self.rid, 'a/b'), 'text': '', 'days': None,
+             'mods': {'CT'}}])
+
+    def test_replace_rename_delete(self):
+        for name in ('one', 'two', 'three'):
+            self.lib.save_filter(name, ('quick', 'all'), name)
+        self.lib.save_filter('two', ('quick', 'today'), 'other')
+        self.assertEqual([(f['name'], f['text']) for f in self.lib.filters()],     # in its place
+                         [('one', 'one'), ('two', 'other'), ('three', 'three')])
+        self.assertFalse(self.lib.rename_filter('one', 'three'))
+        self.assertTrue(self.lib.rename_filter('one', 'uno'))
+        self.lib.delete_filter('two')
+        self.assertEqual(list(self.views()), ['uno', 'three'])
+
+    def test_a_folder_taken_off_the_list_and_added_again(self):
+        self.lib.save_filter('f', ('dir', self.rid, 'a'), 'x')
+        self.lib.remove_root(self.rid)
+        self.assertEqual(self.views(), {'f': None})
+        other = os.path.join(self.tmp, 'other')
+        os.makedirs(other)
+        self.assertEqual(self.add(other), self.rid)              # ids are used again
+        self.assertEqual(self.views(), {'f': None})
+        rid = self.add()
+        self.assertEqual(self.views(), {'f': ('dir', rid, 'a')})
+
+    def test_a_folder_that_becomes_part_of_another(self):
+        self.lib.save_filter('all of it', ('root', self.rid), 'x')
+        self.lib.save_filter('part', ('dir', self.rid, 'a'), 'x')
+        rid = self.add(self.tmp)
+        self.assertEqual(self.views(), {'all of it': ('dir', rid, 'data'), 'part': ('dir', rid, 'data/a')})
+
+    def test_kept_when_the_index_is_rebuilt_and_gone_after_wipe(self):
+        self.lib.save_filter('f', ('quick', 'all'), 'x')
+        self.lib.clear_index()
+        self.assertEqual(list(self.views()), ['f'])
+        self.lib.wipe()
+        self.assertEqual(self.lib.filters(), [])
+
+    def test_unreadable_ones_do_no_harm(self):
+        for stored in ('{', '[1, {"text": "x"}]', 'null', '{"name": "x"}'):
+            self.lib.set_setting('filters', stored)
+            self.assertEqual(self.lib.filters(), [], stored)
+        self.lib.set_setting('filters', '[{"name": "x", "days": "7", "mods": null}]')
+        self.assertEqual(self.lib.filters(), [
+            {'name': 'x', 'view': ('quick', 'all'), 'text': '', 'days': None, 'mods': set()}])
+
+
 class StorageTests(LibraryCase):
     def test_damaged_database_is_set_aside(self):
         path = os.path.join(self.tmp, 'bad', 'library.db')
@@ -450,6 +540,30 @@ class PortableTests(LibraryCase):
         for r in lib.roots():                               # nothing has to be read again
             res = lib.scan_root(r['id'])
             self.assertEqual((res['read'], res['removed'], res['offline']), (0, 0, False))
+
+    def test_saved_filters_move_with_their_folders(self):
+        inner = next(r['id'] for r in self.lib.roots() if r['path'] == self.inner)
+        self.lib.save_filter('in', ('dir', inner, 'a'), 'x')
+        self.lib.save_filter('all', ('quick', 'all'), 'y')
+        self.lib.export_to(self.exported)
+        moved = os.path.join(self.tmp, 'other-drive')
+        os.rename(self.usb, moved)
+        portable = os.path.join(moved, 'HV', hv_library.PORTABLE_NAME)
+        lib = self.open(portable)
+        rid = next(r['id'] for r in lib.roots() if r['path'] == os.path.join(moved, 'HV', 'cases'))
+        self.assertEqual([(f['name'], f['view']) for f in lib.filters()],
+                         [('in', ('dir', rid, 'a')), ('all', ('quick', 'all'))])
+        lib.close()
+        # and into another library, which has one of these names and one of the filters
+        new = self.open(os.path.join(self.tmp, 'new', 'library.db'))
+        new.save_filter('in', ('quick', 'today'), 'mine')
+        new.save_filter('mine', ('quick', 'all'), 'y')
+        for _again in range(2):
+            new.import_from(portable)
+            rid = next(r['id'] for r in new.roots() if r['path'] == os.path.join(moved, 'HV', 'cases'))
+            self.assertEqual([(f['name'], f['view'], f['text']) for f in new.filters()], [
+                ('in', ('quick', 'today'), 'mine'), ('mine', ('quick', 'all'), 'y'),
+                ('in (2)', ('dir', rid, 'a'), 'x')])
 
     def test_folder_beside_is_not_swapped_for_a_lookalike(self):
         # Only the program folder is copied; DICOM stays where it was and an
