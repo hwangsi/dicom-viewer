@@ -44,6 +44,11 @@ def program(port):
 
 @unittest.skipUnless(HAVE_QT, "PyQt6 is not installed")
 class Workers(unittest.TestCase):
+    def test_what_they_work_with_does_without_qt(self):
+        code = ("import sys, hv_dicom, hv_library, hv_collection, hv_anonymize, hv_export, hv_nifti; "
+                "sys.exit(any(m.startswith('PyQt') for m in sys.modules))")
+        self.assertEqual(subprocess.run([sys.executable, '-c', code], cwd=os.path.dirname(HERE)).returncode, 0)
+
     def test_they_end_when_the_program_is_ended_by_force(self):
         """Or they stay for good, and keep the EXE from being replaced."""
         tmp = tempfile.mkdtemp(prefix='hvwork-')

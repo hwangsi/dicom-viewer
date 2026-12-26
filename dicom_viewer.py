@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Hwang Viewer for Radiologic Presentation v4.8.0
+Hwang Viewer for Radiologic Presentation v4.8.1
 ==========================================
 ?ㅼ튂: pip install pydicom pyqt6 numpy pylibjpeg
 
@@ -39,7 +39,7 @@ except ImportError:
     PYDICOM_OK = False
 
 APP_NAME    = "HwangViewer"
-APP_VERSION = "4.8.0"
+APP_VERSION = "4.8.1"
 
 
 # ─────────────────────────────────────────────────────────────

@@ -31,6 +31,7 @@ One connection per thread.  The scanner thread does the bulk writes in short
 transactions; the GUI thread reads and writes the small user edits.
 """
 
+import contextlib
 import errno
 import hashlib
 import json
@@ -389,6 +390,27 @@ def _read_in_batches(paths, get_executor, discard_executor, is_cancelled, on_err
         if is_cancelled():
             return
         yield chunks[k][0], work(chunks[k][1])
+
+
+@contextlib.contextmanager
+def _watched(is_cancelled, stop_file, meanwhile):
+    """While work goes on that takes the workers minutes: somebody has to tell
+    them that the user wants to stop, by a file, and to see to it that they are
+    not taken for idle and sent home.  meanwhile() is called every now and then."""
+    over = threading.Event()
+
+    def watch():
+        while not over.wait(0.3):
+            if is_cancelled():
+                open(stop_file, 'w').close()
+            meanwhile()
+    watcher = threading.Thread(target=watch, name="watch-workers", daemon=True)
+    watcher.start()
+    try:
+        yield
+    finally:
+        over.set()
+        watcher.join()
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1478,16 +1500,25 @@ class Library:
         latter with that of _carry_fields as 'carried' and 'held_back'."""
         folder = self._collection_path(root_id)
 
-        def run(work, items, stop):
+        def run(work, items, stop, long):
+            how = dict(size=1, least=1, half=True) if long else dict(size=_ANON_BATCH)
             return _read_in_batches(items, get_executor, discard_executor, stop,
-                                    work=work, size=_ANON_BATCH, settle=True)
+                                    work=work, settle=True, **how)
         if self._anon_key(root_id) is None:
             res = hvc.copy_studies(folder, plans, lambda p: self.register_copy(root_id, p),
                                    is_cancelled, progress)
         else:
-            res = hva.anonymize_studies(
-                folder, plans, lambda p: self.start_anonymous(root_id, p),
-                lambda p: self.undo_anonymous(root_id, p), run, is_cancelled, progress)
+            def go(stop_file=''):
+                return hva.anonymize_studies(
+                    folder, plans, lambda p: self.start_anonymous(root_id, p),
+                    lambda p: self.undo_anonymous(root_id, p), run, is_cancelled, progress, stop_file)
+            if any('reviewed' in p for p in plans):              # clips: these take long
+                with tempfile.TemporaryDirectory(prefix='hv-copy-', ignore_cleanup_errors=True) as tmp:
+                    stop_file = os.path.join(tmp, 'stop')
+                    with _watched(is_cancelled, stop_file, get_executor or (lambda: None)):
+                        res = go(stop_file)
+            else:
+                res = go()
             res['carried'], res['held_back'] = self._carry_fields(root_id, folder, plans)
         if res['left']:
             known = json.loads(self.setting(f"parts:{root_id}", '[]'))
@@ -1534,11 +1565,8 @@ class Library:
             return _read_in_batches(items, get_executor, discard_executor, stop, work=work,
                                     size=size, settle=True, half=kind == hve.NIFTI,
                                     least=2 if kind == hve.NIFTI else _POOL_MIN_FILES)
-        # One series can take minutes.  Meanwhile somebody has to tell the
-        # workers that the user wants to stop, by a file, and to see to it
-        # that they are not taken for idle and sent home.
         tmp_dir = tempfile.mkdtemp(prefix=_EXPORT_TMP)
-        stop_file, over = os.path.join(tmp_dir, 'stop'), threading.Event()
+        stop_file = os.path.join(tmp_dir, 'stop')
         so_far = _Progress(progress)
 
         def at_work():
@@ -1547,28 +1575,22 @@ class Library:
             except OSError:
                 pass
 
-        def watch():
-            while not over.wait(0.3):
-                at_work()
-                if kind == hve.NIFTI:
-                    so_far.with_unfinished(hve.under_way(stop_file))
-                if is_cancelled():
-                    open(stop_file, 'w').close()
-                elif get_executor is not None and kind == hve.NIFTI:
+        def meanwhile():
+            at_work()
+            if kind == hve.NIFTI:                 # one series can take minutes
+                so_far.with_unfinished(hve.under_way(stop_file))
+                if get_executor is not None and not is_cancelled():
                     get_executor()
-        watcher = threading.Thread(target=watch, name="export-watch", daemon=True)
-        watcher.start()
         note = {'kind': kind, 'folder': folder, 'tmp': tmp_dir}
         at_work()                                 # before another window can read the note
         self._put_exports([*self._exports(), note])
         left = True
         try:
-            res = hve.export(kind, folder, plans, run, is_cancelled, stop_file, so_far)
+            with _watched(is_cancelled, stop_file, meanwhile):
+                res = hve.export(kind, folder, plans, run, is_cancelled, stop_file, so_far)
             left = res['left']
             return res
         finally:
-            over.set()
-            watcher.join()
             if not left:
                 self._put_exports([x for x in self._exports() if x != note])
             shutil.rmtree(tmp_dir, ignore_errors=True)

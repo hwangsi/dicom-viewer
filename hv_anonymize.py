@@ -22,8 +22,15 @@ the dataset and once more in the file as written.  A file that does not pass is
 not written.
 
 What cannot be cleaned is left out and reported: images that may have text
-burned in (ultrasound, screen captures, dose reports, colour images) and
-objects that are not images.  The pixels themselves are not looked at.
+burned in (screen captures, dose reports, colour images) and objects that are
+not images.  The pixels of the others are not looked at.
+
+An ultrasound image is a picture of the screen, with the patient's name at the
+top.  Its file says where on it the image is (Sequence of Ultrasound Regions);
+everything else is blackened, and somebody has to look at the result before a
+copy is made: the first time, anonymize_files() says 'review' and about_review()
+has what the screen for that needs; the second time the job has 'reviewed', what
+was approved.  Copies of ultrasound images are compressed without loss.
 
 Top-level and Qt-free: anonymize_files() runs in the worker processes.
 """
@@ -38,22 +45,27 @@ import unicodedata
 import warnings
 from datetime import date, timedelta
 
+import numpy as np
 import pydicom
 from pydicom.datadict import dictionary_has_tag, dictionary_keyword
 from pydicom.dataset import Dataset, FileMetaDataset
+from pydicom.encaps import encapsulate
 from pydicom.multival import MultiValue
 from pydicom.tag import Tag
-from pydicom.uid import ExplicitVRBigEndian, ExplicitVRLittleEndian, ImplicitVRLittleEndian
+from pydicom.uid import (
+    ExplicitVRBigEndian, ExplicitVRLittleEndian, ImplicitVRLittleEndian, JPEG2000Lossless)
 
 import hv_collection as hvc
+import hv_dicom as hvd
 from hv_dicom import _dicom_text
 
 PROFILE = 'DICOM PS3.15 2026e Basic Profile'
 SHIFT, REMOVE = 'shift', 'remove'      # what happens to dates
 
 # Why an image is left out.
-R_MARKED, R_CAPTURE, R_KIND, R_COLOUR, R_OVERLAY, R_NO_IMAGE = SKIPPED = (
-    'marked', 'capture', 'kind', 'colour', 'overlay', 'no_image')
+(R_MARKED, R_CAPTURE, R_KIND, R_COLOUR, R_OVERLAY, R_NO_IMAGE, R_REGIONS, R_REFUSED) = SKIPPED = (
+    'marked', 'capture', 'kind', 'colour', 'overlay', 'no_image', 'regions', 'refused')
+REVIEW = 'review'                      # an ultrasound image that somebody has to look at first
 
 
 # ─────────────────────────────────────────────────────────────
@@ -318,10 +330,48 @@ def _filled(ds, tag):
     return tag in ds and not ds[tag].is_empty
 
 
+# Ultrasound Image and Multi-frame Image Storage, today's and the retired ones.
+_ULTRASOUND_CLASSES = frozenset('1.2.840.10008.5.1.4.1.1.' + x for x in ('6.1', '3.1', '6', '3'))
+
+
+_ERASABLE = frozenset(('MONOCHROME2', 'PALETTE COLOR', 'RGB', 'YBR_FULL', 'YBR_FULL_422', 'YBR_ICT', 'YBR_RCT'))
+
+
+def is_ultrasound(ds):
+    return (''.join(_texts(ds, 0x00080060)[:1]).upper() in ('US', 'IVUS')
+            and ''.join(_texts(ds, 0x00080016)[:1]) in _ULTRASOUND_CLASSES)
+
+
+def image_regions(ds):
+    """Where the image is on the picture of an ultrasound screen: rectangles
+    (left, top, right, bottom), the last two not included.  () if the file does
+    not say, or says something that cannot be."""
+    rows, columns = (hvd._number(ds.get(k)) for k in ('Rows', 'Columns'))
+    out, images = [], 0
+    for r in ds.get('SequenceOfUltrasoundRegions') or ():
+        box = [hvd._number(r.get(f'RegionLocation{k}')) for k in ('MinX0', 'MinY0', 'MaxX1', 'MaxY1')]
+        if None in box:
+            continue
+        x0, y0, x1, y1 = map(int, box)
+        if not (rows and columns and x1 <= columns and y1 <= rows):
+            return ()                 # those of a larger picture: see hv_dicom.scale_between
+        form = hvd._number(r.get('RegionSpatialFormat')) or 0
+        if x1 > x0 and y1 > y0 and 1 <= form <= 5:      # 5: graphics, such as the colour bar
+            out.append((x0, y0, min(x1 + 1, int(columns)), min(y1 + 1, int(rows))))
+            images += form < 5
+    return tuple(dict.fromkeys(out)) if images else ()
+
+
 def why_not(ds):
-    """'' when an image can be copied, else the reason to leave it out."""
+    """'' when an image can be copied, REVIEW when it can after somebody has
+    looked at it, else the reason to leave it out."""
     if not any(_filled(ds, t) for t in _PIXEL_TAGS) or not _filled(ds, 0x00280010):
         return R_NO_IMAGE
+    if is_ultrasound(ds):             # what is burned in, and where, is seen in the review
+        if (hvd._number(ds.get('BitsAllocated')) != 8 or hvd._number(ds.get('PixelRepresentation'))
+                or ''.join(_texts(ds, 0x00280004)).upper() not in _ERASABLE or hvd.is_video(ds)):
+            return R_KIND
+        return REVIEW if image_regions(ds) else R_REGIONS
     if 'YES' in (t.upper() for t in _texts(ds, 0x00280301)):
         return R_MARKED
     sop_class = ''.join(_texts(ds, 0x00080016)[:1])
@@ -339,6 +389,119 @@ def why_not(ds):
         if _filled(ds, (group, 0x0010)) and not _filled(ds, (group, 0x3000)):
             return R_OVERLAY
     return ''
+
+
+# ─────────────────────────────────────────────────────────────
+#  Pictures of an ultrasound screen
+# ─────────────────────────────────────────────────────────────
+def erased_frame(args, keep, black=()):
+    """One image or frame (args: hv_dicom._pixel_args) as it is in the copy:
+    uint8, black outside `keep` and inside `black`, both lists of rectangles as
+    image_regions() gives them.  None if it cannot be read.
+
+    What is looked at in the review and what is written both come from here."""
+    path, frame, source = (*args, None, None)[:3]
+    arr = hvd._read_pixel_array(path, frame, source, (1.0, 0.0))
+    if arr is None:
+        return None
+    arr = arr.astype(np.uint8, copy=False)
+    out = np.zeros_like(arr)
+    for x0, y0, x1, y1 in keep:
+        out[y0:y1, x0:x1] = arr[y0:y1, x0:x1]
+    for x0, y0, x1, y1 in black:
+        out[y0:y1, x0:x1] = 0
+    return out
+
+
+def erased_picture(args, keep, black=()):
+    """erased_frame() for the screen, as a worker task: (width, height, bytes)."""
+    arr = erased_frame(args, keep, black)
+    return None if arr is None else (arr.shape[1], arr.shape[0], arr.tobytes())
+
+
+def frames_of_file(path):
+    """A worker task: what erased_picture() needs to read single frames of a
+    file -> (number of frames, source or None, frames per second or None)."""
+    images = hvd.images_of(*hvd._read_dicom_header(path))
+    if not isinstance(images[0][1], hvd.Frame):
+        return 1, None, None
+    return len(images), images[0][1].source, images[0][1].rate
+
+
+def _stamp(path):
+    """To notice that a file is not the one that was looked at."""
+    st = os.stat(path)
+    return st.st_size, st.st_mtime_ns
+
+
+def _about_review(ds, path):
+    return {'keep': image_regions(ds), 'stamp': _stamp(path), 'frames': hvd.frame_count(ds),
+            'rows': int(ds.Rows), 'columns': int(ds.Columns)}
+
+
+class _Stopped(Exception):
+    """The user has stopped the copy."""
+
+
+_LOSSY = re.compile(r'1\.2\.840\.10008\.1\.2\.4\.(50|51|81|91|203)')
+# Colour tables, and the smallest and largest value of what the pixels were.
+_OF_THE_OLD_PIXELS = (0x00280106, 0x00280107, 0x00281101, 0x00281102, 0x00281103, 0x00281199, 0x00281201,
+                      0x00281202, 0x00281203, 0x00281221, 0x00281222, 0x00281223, 0x7FE00001, 0x7FE00002)
+
+
+def _erase(ds, path, look, syntax, stop):
+    """Give an ultrasound dataset the pixels that were approved in the review.
+    A long clip takes a minute: `stop` is a file that exists once it is not wanted."""
+    from openjpeg.utils import encode_buffer
+    del ds.PixelData                             # read again below, a frame at a time
+    frames = []
+    for image in hvd.images_of(*hvd._read_dicom_header(path)):
+        if stop and os.path.exists(stop):
+            raise _Stopped
+        arr = erased_frame(hvd._pixel_args(image), look['keep'], look['black'])
+        colour = arr.ndim == 3
+        frames.append(encode_buffer(
+            arr.tobytes(), columns=arr.shape[1], rows=arr.shape[0], samples_per_pixel=3 if colour else 1,
+            bits_stored=8, is_signed=False, photometric_interpretation=1 if colour else 2, use_mct=colour))
+    for tag in _OF_THE_OLD_PIXELS:
+        if tag in ds:
+            del ds[tag]
+    ds.SamplesPerPixel, ds.PhotometricInterpretation = (3, 'YBR_RCT') if colour else (1, 'MONOCHROME2')
+    if colour:
+        ds.PlanarConfiguration = 0
+    elif 'PlanarConfiguration' in ds:
+        del ds.PlanarConfiguration
+    ds.BitsAllocated = ds.BitsStored = 8
+    ds.HighBit, ds.PixelRepresentation = 7, 0
+    ds.PixelData = encapsulate(frames)
+    ds['PixelData'].VR = 'OB'
+    ds['PixelData'].is_undefined_length = True
+    if _LOSSY.fullmatch(syntax) and not _filled(ds, 0x00282110):
+        ds.LossyImageCompression = '01'       # what was lost before stays lost
+    kind = _texts(ds, 0x00080008)
+    ds.ImageType = ['DERIVED', *(kind[1:] or ['PRIMARY'])]
+    ds.BurnedInAnnotation = 'NO'
+    ds.DeidentificationMethod = [*ds.DeidentificationMethod, 'Screen around the image erased, result looked at']
+    ds.DeidentificationMethodCodeSequence.append(_code_item('113101', 'Clean Pixel Data Option'))
+
+
+def _is_black(path, look):
+    """Read a written copy back: can it be decoded, and is it black where it
+    should be?  Of a clip three frames: decoding takes as long as all the rest."""
+    images = hvd.images_of(*hvd._read_dicom_header(path))
+    for k in sorted({0, len(images) // 2, len(images) - 1}):
+        arr = hvd._read_pixel_array(*hvd._pixel_args(images[k]))
+        if arr is None:
+            return False
+        out = arr.any(axis=2) if arr.ndim == 3 else arr != 0
+        for x0, y0, x1, y1 in look['black']:
+            if out[y0:y1, x0:x1].any():
+                return False
+        for x0, y0, x1, y1 in look['keep']:
+            out[y0:y1, x0:x1] = False
+        if out.any():
+            return False
+    return True
 
 
 # ─────────────────────────────────────────────────────────────
@@ -832,12 +995,14 @@ def _transfer_syntax(ds):
 
 
 def _one_file(path, sop_uid, series_uid, job):
-    """-> 'new', 'old' (it was there), 'failed' or one of SKIPPED.  OSError only
-    for trouble on the side of the copies."""
+    """-> 'new', 'old' (it was there), 'failed', one of SKIPPED, or what is
+    needed to look at an ultrasound image first, as a dict.  OSError only for
+    trouble on the side of the copies."""
+    look = job.get('reviewed', {}).get(path)
     try:
         ds = pydicom.dcmread(path, force=True)
         reason = why_not(ds)
-        if reason:
+        if reason and reason != REVIEW:
             return reason
         # The file may have been replaced since the library read it: another
         # patient's images must not go out under this one's number.
@@ -845,11 +1010,21 @@ def _one_file(path, sop_uid, series_uid, job):
         own = ''.join(_texts(ds, 0x00080018)[:1])
         if (uid and uid != job['study_uid']) or (sop_uid and own != sop_uid):
             return 'failed'
+        if reason == REVIEW:
+            if look is None:
+                return _about_review(ds, path)
+            if (look['stamp'], look['keep']) != (_stamp(path), image_regions(ds)):
+                return 'failed'                              # not what was looked at
+        else:
+            look = None
         if not sop_uid:                       # none in the file: from its content
             with open(path, 'rb') as f:
                 sop_uid = hashlib.sha256(f.read()).hexdigest()
         syntax = _transfer_syntax(ds)
         pattern = anonymize(ds, job, series_uid, sop_uid)
+        if look:
+            _erase(ds, path, look, syntax, job.get('stop'))
+            syntax = JPEG2000Lossless
         meta = FileMetaDataset()              # the old one names stations and programs
         meta.MediaStorageSOPClassUID = ds.SOPClassUID
         meta.MediaStorageSOPInstanceUID = ds.SOPInstanceUID
@@ -858,6 +1033,8 @@ def _one_file(path, sop_uid, series_uid, job):
         ds.preamble = b'\0' * 128
         folder = os.path.join(job['folder'], hvc.series_dir_name(
             _number(ds), ds.get('SeriesDescription', '') or '', ds.SeriesInstanceUID))
+    except _Stopped:
+        raise
     except Exception:
         return 'failed'
     final = os.path.join(folder, hvc.file_name(ds.SOPInstanceUID))
@@ -868,7 +1045,7 @@ def _one_file(path, sop_uid, series_uid, job):
     try:
         try:
             ds.save_as(tmp, enforce_file_format=True)
-            ok = hvc.when_free(_passes, tmp, job, pattern)
+            ok = hvc.when_free(_passes, tmp, job, pattern) and (not look or _is_black(tmp, look))
         except OSError:
             raise
         except Exception:
@@ -891,7 +1068,7 @@ def _number(ds):
 def anonymize_files(job, items):
     """One worker task.  items: (path, SOP instance UID or None, series UID),
     the original's.  -> (what became of each, None or (errno, text) of the
-    trouble that ended it early).
+    trouble that ended it early).  Fewer than the items if it was stopped.
 
     The error's own text is not passed on: it holds the path."""
     out = []
@@ -900,12 +1077,15 @@ def anonymize_files(job, items):
         for path, sop_uid, series_uid in items:
             try:
                 out.append(_one_file(path, sop_uid, series_uid, job))
+            except _Stopped:
+                break
             except OSError as exc:
                 return out, (exc.errno, exc.strerror or type(exc).__name__)
     return out, None
 
 
-def anonymize_studies(root, plans, start, undo, run, is_cancelled=lambda: False, progress=None):
+def anonymize_studies(root, plans, start, undo, run, is_cancelled=lambda: False, progress=None,
+                      stop_file=''):
     """Like hv_collection.copy_studies, for an anonymised collection.
 
     start(plan) is called before a study's first file: it gives the patient a
@@ -913,11 +1093,16 @@ def anonymize_studies(root, plans, start, undo, run, is_cancelled=lambda: False,
     undo(plan) takes that back when all of the study's files were looked at and
     none could go in.  A study that was stopped keeps its number: should the
     next patient get it as well, two people would become one.
-    run(work, items, is_cancelled) yields (offset, work(batch)) for batches of
-    the items; when it has ended, or been closed, no batch is being worked on.
-    The result has 'skipped' besides: [(plan, series UID, reason, images)]."""
+    run(work, items, is_cancelled, long) yields (offset, work(batch)) for batches
+    of the items; when it has ended, or been closed, no batch is being worked on.
+    long: each of the items takes long (the frames of a clip are compressed).
+    The result has 'skipped' besides: [(plan, series UID, reason, images)], and
+    'review', the ultrasound images that somebody has to look at before they can
+    go in: [{'plan', 'series', 'file' (that of the plan) and _about_review()}].
+    They go in when the plan has 'reviewed': {path: 'keep', 'stamp' and 'black'}.
+    stop_file: exists once is_cancelled() is true, for the workers."""
     res = hvc.new_result()
-    res['skipped'] = []
+    res['skipped'], res['review'] = [], []
     todo = hvc.missing_files(root, plans, res, is_cancelled)
     total = sum(len(files) for _p, files in todo)
     done = 0
@@ -935,7 +1120,7 @@ def anonymize_studies(root, plans, start, undo, run, is_cancelled=lambda: False,
             start(plan)
             job = {'folder': os.path.join(root, plan['dir']), 'study_uid': plan['source_uid'],
                    'code': plan['code'], 'days': plan['days'], 'secret': plan['secret'],
-                   'run': hvc.RUN}
+                   'run': hvc.RUN, 'reviewed': plan.get('reviewed', {}), 'stop': stop_file}
             items = [(f['path'], f['source_sop'], f['series']) for f in files]
             copied, left_out, seen, troubles = 0, {}, 0, []
 
@@ -943,10 +1128,14 @@ def anonymize_studies(root, plans, start, undo, run, is_cancelled=lambda: False,
                 return bool(troubles) or is_cancelled()
             try:
                 with contextlib.closing(run(functools.partial(anonymize_files, job),
-                                            items, stop)) as batches:
+                                            items, stop, 'reviewed' in plan)) as batches:
                     for offset, (outcomes, trouble) in batches:
-                        for (_path, _sop, series), what in zip(items[offset:], outcomes):
-                            if what in SKIPPED:
+                        for k, what in enumerate(outcomes, offset):
+                            series = items[k][2]
+                            if isinstance(what, dict):
+                                res['review'].append({**what, 'plan': plan, 'series': series,
+                                                      'file': files[k]})
+                            elif what in SKIPPED:
                                 left_out[series, what] = left_out.get((series, what), 0) + 1
                             else:
                                 res[what] += 1

@@ -293,7 +293,7 @@ class CollectionPageTests(unittest.TestCase):
         dlg.name.setText('LI-RADS 증례')
         dlg.anonymous.setChecked(True)
         self.assertTrue(dlg.prefix.isVisible() and dlg.no_dates.isVisible())
-        self.assertIn('ultrasound', dlg.about.text())
+        self.assertIn('Ultrasound images are shown to you', dlg.about.text())
         self.assertEqual(dlg.prefix.text(), 'LI')               # from the name ...
         dlg.name.setText('간암')
         self.assertEqual(dlg.prefix.text(), 'CASE')

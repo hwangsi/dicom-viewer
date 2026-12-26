@@ -6,12 +6,14 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from unittest import mock
 
 import pydicom
+from pydicom.uid import generate_uid
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -19,7 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hv_anonymize as hva                                         # noqa: E402
 import hv_collection as hvc                                        # noqa: E402
 from hv_library import Library, NoLinkingKey, anon_prefix, _same_patient   # noqa: E402
-from make_dicom import write_file, write_study                     # noqa: E402
+from make_dicom import region, write_file, write_study, write_us    # noqa: E402
 
 
 def read(path):
@@ -179,6 +181,112 @@ class Copying(Case):
         self.assertEqual(seen[0], (0, 70))
         self.assertEqual(seen[-1], (70, 70))
         self.assertEqual(self.rows(col)[0]['n_images'], 70)
+
+    def screens(self, folder, *images, name='CHOI', pid='555', study=None, series=None):
+        """An ultrasound study: images are arguments for write_us -> its UID."""
+        study, series = study or generate_uid(), series or generate_uid()
+        for k, how in enumerate(images, 1):
+            write_us(os.path.join(self.src, folder, f'{k}.dcm'), study_uid=study, series_uid=series,
+                     instance_number=k, patient_name=name, patient_id=pid, birth_date='19800101',
+                     **{'regions': [region(20, 30, 139, 99)], **how})
+        return study
+
+    def reviewed(self, col, uid, src, res, take=lambda k: True):
+        """The second time round, as the review screen has it done."""
+        plan = self.lib.copy_plan(col, uid, src)
+        looks = {r['file']['path']: {'keep': r['keep'], 'stamp': r['stamp'], 'black': ()}
+                 for k, r in enumerate(res['review']) if take(k) and r['plan']['source_uid'] == uid}
+        plan['files'] = [f for f in plan['files'] if f['path'] in looks]
+        plan['reviewed'] = looks
+        return plan
+
+    def test_ultrasound_goes_in_after_somebody_has_looked_at_it(self):
+        us = self.screens('us', {}, dict(frames=3), dict(regions=[]), {})
+        ct = self.study('ct')
+        src = self.scan()
+        col = self.lib.create_anonymous('HCC', self.home, 'HCC')
+        res = self.add(col, [us, ct], src)
+        self.assertEqual((res['new'], len(res['review'])), (5, 3))
+        self.assertEqual([(why, n) for _p, _s, why, n in res['skipped']], [('regions', 1)])
+        self.assertEqual([r['file']['path'][-5:] for r in res['review']], ['1.dcm', '2.dcm', '4.dcm'])
+        self.assertEqual([r['frames'] for r in res['review']], [1, 3, 1])
+        # Until then the number belongs to nobody.
+        self.assertEqual(self.numbers(col), {'HCC-001': 5})
+        with ProcessPoolExecutor(2) as pool:
+            again = self.lib.copy_into(col, [self.reviewed(col, us, src, res, lambda k: k != 2)],
+                                       get_executor=lambda: pool)
+        self.assertEqual((again['new'], again['failed'], again['review'], again['skipped']), (2, 0, [], []))
+        self.assertEqual(self.numbers(col), {'HCC-001': 5, 'HCC-002': 2})
+        self.lib.scan_root(col)
+        self.assertEqual([r['patient_id'] for r in self.rows(col)], ['HCC-001', 'HCC-002'])
+        third = self.add(col, [us], src)                     # those that are in are not asked about again
+        self.assertEqual((third['old'], [r['file']['path'][-5:] for r in third['review']]), (2, ['4.dcm']))
+        self.assertEqual(self.numbers(col), {'HCC-001': 5, 'HCC-002': 2})
+
+    def test_a_long_clip_can_be_stopped(self):
+        us = self.screens('us', dict(frames=40))
+        src = self.scan()
+        col = self.lib.create_anonymous('HCC', self.home, 'HCC')
+        plan = self.reviewed(col, us, src, self.add(col, [us], src))
+        frames, told, real, work = [], [], hva.erased_frame, hva.anonymize_files
+
+        def noted(job, items):
+            told.append(job['stop'])
+            return work(job, items)
+
+        def slow(args, *rest):
+            frames.append(args[1])
+            end = time.time() + 10
+            while len(frames) == 3 and not os.path.exists(told[0]) and time.time() < end:
+                time.sleep(0.01)
+            return real(args, *rest)
+        with ThreadPoolExecutor(1) as pool, mock.patch.object(hva, 'erased_frame', slow), \
+                mock.patch.object(hva, 'anonymize_files', noted):
+            asked = mock.Mock(return_value=pool)
+            res = self.lib.copy_into(col, [plan], lambda: len(frames) >= 3, None, asked, None)
+        self.assertEqual((res['cancelled'], res['new'], res['failed'], res['error']), (True, 0, 0, None))
+        self.assertEqual(len(frames), 3)
+        self.assertFalse(os.path.exists(os.path.dirname(told[0])))
+        self.assertNotIn('watch-workers', [t.name for t in threading.enumerate()])
+        self.assertEqual([n for _d, _s, names in os.walk(self.lib.root_path(col)) for n in names],
+                         ['collection.json'])
+        # The number stays: what was begun might be there after all.
+        self.assertEqual(self.add(col, [self.study('ct', name='KIM', pid='9')], self.scan())['new'], 5)
+        self.assertEqual(self.numbers(col), {'HCC-002': 5})
+
+    def test_workers_are_not_sent_home_during_a_long_clip(self):
+        us = self.screens('us', {})
+        src = self.scan()
+        col = self.lib.create_anonymous('HCC', self.home, 'HCC')
+        plan = self.reviewed(col, us, src, self.add(col, [us], src))
+        real = hva.anonymize_files
+        with ThreadPoolExecutor(1) as pool:
+            asked = mock.Mock(return_value=pool)
+
+            def slow(job, items):
+                before, end = asked.call_count, time.time() + 10
+                while asked.call_count < before + 2 and time.time() < end:
+                    time.sleep(0.01)
+                self.assertLess(time.time(), end)
+                return real(job, items)
+            with mock.patch.object(hva, 'anonymize_files', slow):
+                self.assertEqual(self.lib.copy_into(col, [plan], get_executor=asked)['new'], 1)
+
+    def test_a_clip_has_a_worker_to_itself(self):
+        us = self.screens('us', *[{}] * 10)
+        src = self.scan()
+        col = self.lib.create_anonymous('HCC', self.home, 'HCC')
+        res = self.add(col, [us], src)
+        sizes, real = [], hva.anonymize_files
+
+        def counted(job, items):
+            sizes.append(len(items))
+            return real(job, items)
+        with ThreadPoolExecutor(2) as pool, mock.patch.object(hva, 'anonymize_files', counted):
+            asked = mock.Mock(return_value=pool)
+            again = self.lib.copy_into(col, [self.reviewed(col, us, src, res)], get_executor=asked)
+        self.assertEqual((again['new'], sizes), (10, [1] * 10))
+        self.assertTrue(asked.called)                        # few files, but not in this process
 
     def test_stopped_and_taken_up_again(self):
         a = self.study('a', series=((1, 'Axial', 20),), size=16)

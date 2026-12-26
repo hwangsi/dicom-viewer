@@ -49,6 +49,7 @@ import hv_anonymize as hva
 import hv_collection as hvc
 import hv_export as hve
 import hv_xlsx
+from hv_review_ui import ReviewDialog
 
 THUMB_PX        = 144
 _THUMB_KEEP     = 6000     # thumbnail files kept on disk
@@ -218,7 +219,7 @@ STRINGS = {
         'lib_an_remove':      "모두 지우기",
         'lib_an_shift_about': "환자마다 다른 일수만큼 옮깁니다. 검사 사이의 간격과 촬영 시각은 그대로입니다.",
         'lib_an_remove_about':"날짜와 시각을 모두 지웁니다. 시기별 촬영 간격이나 PET SUV를 계산할 수 없게 됩니다.",
-        'lib_an_about':       "컬렉션에 넣은 검사는 이름, 등록번호, 병원, 의사 등 누구인지 알 수 있는 정보를 지운 새 파일로 복사됩니다. 원본은 바뀌지 않습니다.\n\n글자가 찍혀 있을 수 있는 영상(초음파, 캡처 화면, 선량 보고서 등)은 빼고 목록으로 알려 드립니다.\n\n어느 번호가 누구인지는 이 라이브러리에만 남고 컬렉션 폴더에는 들어가지 않습니다.",
+        'lib_an_about':       "컬렉션에 넣은 검사는 이름, 등록번호, 병원, 의사 등 누구인지 알 수 있는 정보를 지운 새 파일로 복사됩니다. 원본은 바뀌지 않습니다.\n\n초음파는 영상 바깥의 글자를 지운 결과를 보여 드리고, 확인한 영상만 넣습니다. 그 밖에 글자가 찍혀 있을 수 있는 영상(캡처 화면, 선량 보고서 등)은 빼고 목록으로 알려 드립니다.\n\n어느 번호가 누구인지는 이 라이브러리에만 남고 컬렉션 폴더에는 들어가지 않습니다.",
         'lib_an_mark':        "[익명] {name}",
         'lib_an_from':        "익명화 사본 만들기…",
         'lib_an_from_name':   "{name} 익명",
@@ -249,6 +250,25 @@ STRINGS = {
         'lib_an_r_colour':    "컬러 영상 (글자나 색 막대가 있을 수 있음)",
         'lib_an_r_overlay':   "픽셀 안에 그림이 겹쳐 있음",
         'lib_an_r_no_image':  "영상이 아닌 자료 (리포트, 구조 등)",
+        'lib_an_r_regions':   "초음파: 영상의 위치를 알 수 없음",
+        'lib_an_r_refused':   "확인 화면에서 뺐거나 보지 않은 초음파 영상",
+        'lib_rv_title':      "초음파 영상 확인",
+        'lib_rv_about':      "영상 바깥은 모두 검게 지웠습니다. 이름, 번호, 날짜가 남아 있지 않은지 한 장씩 봐 주세요. 남은 글자는 마우스로 끌어 지우거나 그 영상을 빼면 됩니다. 화면에 한 번 나온 영상만 넣습니다.",
+        'lib_rv_image':      "영상 {n}",
+        'lib_rv_clip':       "영상 {n}  (클립, {frames}장)",
+        'lib_rv_play':       "재생 / 정지 (S)",
+        'lib_rv_refuse':     "이 영상 빼기 (X)",
+        'lib_rv_take':       "다시 넣기 (X)",
+        'lib_rv_undo':       "지운 곳 되돌리기 (Ctrl+Z)",
+        'lib_rv_everywhere': "모든 영상에서 같은 곳 지우기",
+        'lib_rv_everywhere_tip': "여기서 끌어 지운 곳을 크기가 같은 다른 영상에서도 지웁니다.",
+        'lib_rv_count':      "전체 {all}장 · 넣기 {going} · 아직 안 봄 {unseen} · 빼기 {refused}",
+        'lib_rv_ok':         "확인한 {n}장 넣기",
+        'lib_rv_cancel':     "넣지 않기",
+        'lib_rv_loading':    "읽는 중…",
+        'lib_rv_broken':     "읽을 수 없는 영상입니다. 넣지 않습니다.",
+        'lib_rv_careful':    "파일에 화면 전체가 영상이라고 적혀 있어서 지운 곳이 거의 없습니다. 이름이 그대로 있을 수 있으니 잘 봐 주세요.",
+        'lib_rv_really':     "확인한 영상 {n}장을 넣지 않고 닫을까요?",
         'lib_an_carry':       "원본 컬렉션에 적은 내용도 사본에 함께 넣습니다 (대상자 번호, 태그, 메모는 제외). 이름, 번호, 날짜가 든 칸은 옮기지 않고 목록으로 알려 드립니다.",
         'lib_an_carried':     "적어 둔 내용도 옮겼습니다 (검사 {n}개)",
         'lib_an_kept_title':  "옮기지 않은 내용",
@@ -491,7 +511,7 @@ STRINGS = {
         'lib_an_remove':      "Remove",
         'lib_an_shift_about': "Each patient's dates move by a different number of days. The intervals between studies and the times of day stay.",
         'lib_an_remove_about':"All dates and times go. The timing of dynamic phases and PET SUV can then no longer be worked out.",
-        'lib_an_about':       "Studies added to the collection are copied into new files without the name, ID, hospital, physicians and whatever else tells who it is. The originals are not changed.\n\nImages that may have text burned in (ultrasound, screen captures, dose reports) are left out, and you get a list of them.\n\nWhich number is which patient stays in this library only, not in the collection's folder.",
+        'lib_an_about':       "Studies added to the collection are copied into new files without the name, ID, hospital, physicians and whatever else tells who it is. The originals are not changed.\n\nUltrasound images are shown to you with everything around the image erased; those you have looked at go in. Others that may have text burned in (screen captures, dose reports) are left out, and you get a list of them.\n\nWhich number is which patient stays in this library only, not in the collection's folder.",
         'lib_an_mark':        "[De-ID] {name}",
         'lib_an_from':        "Make a de-identified copy…",
         'lib_an_from_name':   "{name} de-identified",
@@ -522,6 +542,25 @@ STRINGS = {
         'lib_an_r_colour':    "Colour image (may have text or a colour bar)",
         'lib_an_r_overlay':   "Has graphics hidden in the pixels",
         'lib_an_r_no_image':  "Not an image (report, structures, …)",
+        'lib_an_r_regions':   "Ultrasound: position of the image unknown",
+        'lib_an_r_refused':   "Ultrasound image that you took out or did not look at",
+        'lib_rv_title':      "Look at the ultrasound images",
+        'lib_rv_about':      "Everything around the image has been blackened. Look at each one: is there a name, a number or a date left? Drag over text to erase it, or take the image out. Only images that have been on the screen go in.",
+        'lib_rv_image':      "Image {n}",
+        'lib_rv_clip':       "Image {n}  (clip, {frames} frames)",
+        'lib_rv_play':       "Play / stop (S)",
+        'lib_rv_refuse':     "Take this image out (X)",
+        'lib_rv_take':       "Put it back in (X)",
+        'lib_rv_undo':       "Undo erasing (Ctrl+Z)",
+        'lib_rv_everywhere': "Erase the same places in all images",
+        'lib_rv_everywhere_tip': "Erases what you dragged over here in all other images of the same size as well.",
+        'lib_rv_count':      "{all} in all · {going} go in · {unseen} not looked at yet · {refused} taken out",
+        'lib_rv_ok':         "Add the {n} you looked at",
+        'lib_rv_cancel':     "Add none",
+        'lib_rv_loading':    "Reading…",
+        'lib_rv_broken':     "This image cannot be read. It does not go in.",
+        'lib_rv_careful':    "According to the file the whole screen is the image, so hardly anything was erased. Look carefully: the name may still be there.",
+        'lib_rv_really':     "Close without adding the {n} images you looked at?",
         'lib_an_carry':       "What was entered in the original collection goes into the copies too, except subject numbers, tags and memos. Fields with a name, a number or a date in them stay behind and are listed.",
         'lib_an_carried':     "with what was entered for {n} of the studies",
         'lib_an_kept_title':  "Text not carried over",
@@ -764,7 +803,7 @@ STRINGS = {
         'lib_an_remove':      "Quitar",
         'lib_an_shift_about': "Las fechas de cada paciente se desplazan un número de días distinto. Se conservan los intervalos entre estudios y las horas.",
         'lib_an_remove_about':"Se quitan todas las fechas y horas. Ya no se podrán calcular los tiempos de las fases dinámicas ni el SUV de PET.",
-        'lib_an_about':       "Los estudios añadidos se copian en archivos nuevos sin nombre, ID, hospital, médicos ni otros datos que identifiquen al paciente. Los originales no se modifican.\n\nLas imágenes que pueden llevar texto grabado (ecografía, capturas de pantalla, informes de dosis) se dejan fuera y se muestran en una lista.\n\nQué número corresponde a cada paciente queda solo en esta biblioteca, no en la carpeta de la colección.",
+        'lib_an_about':       "Los estudios añadidos se copian en archivos nuevos sin nombre, ID, hospital, médicos ni otros datos que identifiquen al paciente. Los originales no se modifican.\n\nLas ecografías se le muestran con todo lo que rodea la imagen borrado; entran las que usted haya revisado. Las demás que pueden llevar texto grabado (capturas de pantalla, informes de dosis) se dejan fuera y se muestran en una lista.\n\nQué número corresponde a cada paciente queda solo en esta biblioteca, no en la carpeta de la colección.",
         'lib_an_mark':        "[Anón.] {name}",
         'lib_an_from':        "Crear una copia anonimizada…",
         'lib_an_from_name':   "{name} anónima",
@@ -795,6 +834,25 @@ STRINGS = {
         'lib_an_r_colour':    "Imagen en color (puede tener texto o barra de color)",
         'lib_an_r_overlay':   "Tiene gráficos ocultos en los píxeles",
         'lib_an_r_no_image':  "No es una imagen (informe, estructuras…)",
+        'lib_an_r_regions':   "Ecografía: no se sabe dónde está la imagen",
+        'lib_an_r_refused':   "Ecografía que usted quitó o no revisó",
+        'lib_rv_title':      "Revisar las ecografías",
+        'lib_rv_about':      "Todo lo que rodea la imagen se ha borrado en negro. Mírelas una por una: ¿queda algún nombre, número o fecha? Arrastre sobre el texto para borrarlo o quite la imagen. Solo entran las imágenes que se hayan mostrado en la pantalla.",
+        'lib_rv_image':      "Imagen {n}",
+        'lib_rv_clip':       "Imagen {n}  (clip, {frames} fotogramas)",
+        'lib_rv_play':       "Reproducir / parar (S)",
+        'lib_rv_refuse':     "Quitar esta imagen (X)",
+        'lib_rv_take':       "Volver a incluirla (X)",
+        'lib_rv_undo':       "Deshacer borrado (Ctrl+Z)",
+        'lib_rv_everywhere': "Borrar lo mismo en todas",
+        'lib_rv_everywhere_tip': "Borra también en las demás imágenes del mismo tamaño las zonas que ha borrado aquí.",
+        'lib_rv_count':      "{all} en total · entran {going} · sin revisar {unseen} · quitadas {refused}",
+        'lib_rv_ok':         "Añadir las {n} revisadas",
+        'lib_rv_cancel':     "No añadir ninguna",
+        'lib_rv_loading':    "Leyendo…",
+        'lib_rv_broken':     "No se puede leer esta imagen. No se incluirá.",
+        'lib_rv_careful':    "Según el archivo, toda la pantalla es la imagen, así que casi no se ha borrado nada. Mire con atención: el nombre puede seguir ahí.",
+        'lib_rv_really':     "¿Cerrar sin añadir las {n} imágenes revisadas?",
         'lib_an_carry':       "Lo escrito en la colección original también pasa a las copias, salvo números de sujeto, etiquetas y notas. Los campos con un nombre, un número o una fecha no se pasan y se muestran en una lista.",
         'lib_an_carried':     "con lo escrito en {n} de los estudios",
         'lib_an_kept_title':  "Texto no trasladado",
@@ -1037,7 +1095,7 @@ STRINGS = {
         'lib_an_remove':      "すべて消す",
         'lib_an_shift_about': "患者ごとに異なる日数だけずらします。検査の間隔と撮影時刻はそのままです。",
         'lib_an_remove_about':"日付と時刻をすべて消します。ダイナミック撮影の時間間隔や PET の SUV は計算できなくなります。",
-        'lib_an_about':       "コレクションに入れた検査は、氏名、ID、病院、医師など、個人がわかる情報を消した新しいファイルとしてコピーされます。元のファイルは変わりません。\n\n文字が写り込んでいる可能性のある画像（超音波、画面キャプチャ、線量レポートなど）は除き、一覧でお知らせします。\n\nどの番号が誰なのかはこのライブラリにだけ残り、コレクションのフォルダには入りません。",
+        'lib_an_about':       "コレクションに入れた検査は、氏名、ID、病院、医師など、個人がわかる情報を消した新しいファイルとしてコピーされます。元のファイルは変わりません。\n\n超音波画像は、画像の外側の文字を消した結果を表示し、確認したものだけを入れます。そのほか文字が写り込んでいる可能性のある画像（画面キャプチャ、線量レポートなど）は除き、一覧でお知らせします。\n\nどの番号が誰なのかはこのライブラリにだけ残り、コレクションのフォルダには入りません。",
         'lib_an_mark':        "[匿名] {name}",
         'lib_an_from':        "匿名化コピーを作成…",
         'lib_an_from_name':   "{name} 匿名",
@@ -1068,6 +1126,25 @@ STRINGS = {
         'lib_an_r_colour':    "カラー画像（文字やカラーバーの可能性）",
         'lib_an_r_overlay':   "画素の中に図形が重ねられている",
         'lib_an_r_no_image':  "画像ではないデータ（レポート、構造など）",
+        'lib_an_r_regions':   "超音波：画像の位置が不明",
+        'lib_an_r_refused':   "確認画面で外した、または見ていない超音波画像",
+        'lib_rv_title':      "超音波画像の確認",
+        'lib_rv_about':      "画像の外側はすべて黒く消しました。氏名、番号、日付が残っていないか、1 枚ずつ確認してください。残った文字はマウスでドラッグして消すか、その画像を外してください。一度画面に表示された画像だけを入れます。",
+        'lib_rv_image':      "画像 {n}",
+        'lib_rv_clip':       "画像 {n}  (動画、{frames} フレーム)",
+        'lib_rv_play':       "再生 / 停止 (S)",
+        'lib_rv_refuse':     "この画像を外す (X)",
+        'lib_rv_take':       "入れ直す (X)",
+        'lib_rv_undo':       "消した所を戻す (Ctrl+Z)",
+        'lib_rv_everywhere': "すべての画像で同じ所を消す",
+        'lib_rv_everywhere_tip': "ここでドラッグして消した所を、同じ大きさのほかの画像でも消します。",
+        'lib_rv_count':      "全 {all} 枚 · 入れる {going} · 未確認 {unseen} · 外す {refused}",
+        'lib_rv_ok':         "確認した {n} 枚を入れる",
+        'lib_rv_cancel':     "入れない",
+        'lib_rv_loading':    "読み込み中…",
+        'lib_rv_broken':     "読み取れない画像です。入れません。",
+        'lib_rv_careful':    "ファイルには画面全体が画像だと書かれているため、ほとんど消していません。氏名がそのまま残っている可能性があるので、よく確認してください。",
+        'lib_rv_really':     "確認した {n} 枚を入れずに閉じますか？",
         'lib_an_carry':       "元のコレクションに入力した内容もコピーに入れます（対象者番号、タグ、メモは除く）。氏名、番号、日付を含む欄は移さず、一覧でお知らせします。",
         'lib_an_carried':     "入力した内容も移しました（検査 {n} 件）",
         'lib_an_kept_title':  "移さなかった内容",
@@ -1310,7 +1387,7 @@ STRINGS = {
         'lib_an_remove':      "全部去除",
         'lib_an_shift_about': "每位患者移动不同的天数。检查之间的间隔和拍摄时间保持不变。",
         'lib_an_remove_about':"去除所有日期和时间。之后无法再计算动态增强各期的时间间隔和 PET SUV。",
-        'lib_an_about':       "加入合集的检查会复制为新文件，其中的姓名、ID、医院、医生等可识别身份的信息均已去除。原文件不会改变。\n\n可能带有烧录文字的图像（超声、屏幕截图、剂量报告等）不会放入，并会列出清单。\n\n哪个编号对应哪位患者只保存在此资料库中，不会写入合集文件夹。",
+        'lib_an_about':       "加入合集的检查会复制为新文件，其中的姓名、ID、医院、医生等可识别身份的信息均已去除。原文件不会改变。\n\n超声图像会先擦除图像区域以外的内容并显示给您，只放入您看过的图像。其他可能带有烧录文字的图像（屏幕截图、剂量报告等）不会放入，并会列出清单。\n\n哪个编号对应哪位患者只保存在此资料库中，不会写入合集文件夹。",
         'lib_an_mark':        "[匿名] {name}",
         'lib_an_from':        "创建匿名副本…",
         'lib_an_from_name':   "{name} 匿名",
@@ -1341,6 +1418,25 @@ STRINGS = {
         'lib_an_r_colour':    "彩色图像（可能有文字或色条）",
         'lib_an_r_overlay':   "像素中叠加了图形",
         'lib_an_r_no_image':  "不是图像（报告、结构等）",
+        'lib_an_r_regions':   "超声：图像位置不明",
+        'lib_an_r_refused':   "在确认窗口中去掉或没有看过的超声图像",
+        'lib_rv_title':      "确认超声图像",
+        'lib_rv_about':      "图像区域以外的内容已全部涂黑。请逐张查看是否还留有姓名、编号或日期。剩下的文字可以用鼠标拖动擦除，也可以去掉该图像。只放入在屏幕上显示过的图像。",
+        'lib_rv_image':      "图像 {n}",
+        'lib_rv_clip':       "图像 {n}  (动态，{frames} 帧)",
+        'lib_rv_play':       "播放 / 停止 (S)",
+        'lib_rv_refuse':     "去掉此图像 (X)",
+        'lib_rv_take':       "重新放入 (X)",
+        'lib_rv_undo':       "撤销擦除 (Ctrl+Z)",
+        'lib_rv_everywhere': "在所有图像中擦除相同位置",
+        'lib_rv_everywhere_tip': "在此处拖动擦除的位置，也会在其他相同大小的图像中擦除。",
+        'lib_rv_count':      "共 {all} 张 · 放入 {going} · 尚未查看 {unseen} · 去掉 {refused}",
+        'lib_rv_ok':         "放入已确认的 {n} 张",
+        'lib_rv_cancel':     "不放入",
+        'lib_rv_loading':    "正在读取…",
+        'lib_rv_broken':     "无法读取此图像，不会放入。",
+        'lib_rv_careful':    "文件写明整个屏幕都是图像，因此几乎没有擦除任何内容。姓名可能仍在，请仔细查看。",
+        'lib_rv_really':     "不放入已确认的 {n} 张图像就关闭吗？",
         'lib_an_carry':       "在原合集中填写的内容也会放入副本（受试者编号、标签和备注除外）。含有姓名、号码或日期的栏目不会移入，并会列出清单。",
         'lib_an_carried':     "填写的内容也已移入（{n} 个检查）",
         'lib_an_kept_title':  "未移入的内容",
@@ -1788,6 +1884,12 @@ class CollectionCopier(QObject):
         self._current = ('', ())
         self._cancel = threading.Event()
 
+    def executor(self):
+        """The worker processes, for what the page itself wants done."""
+        if self._get_executor is None:
+            raise RuntimeError("no workers")
+        return self._get_executor()
+
     def busy(self):
         return self._thread is not None
 
@@ -1800,11 +1902,12 @@ class CollectionCopier(QObject):
         with self._lock:
             return any(job[0] == 'export' for job in (self._current, *self._queue))
 
-    def enqueue(self, root_id, plans):
-        """Copy studies into a collection; plans from Library.copy_plan()."""
+    def enqueue(self, root_id, plans, before=None):
+        """Copy studies into a collection; plans from Library.copy_plan().
+        before: a result to be told together with that of this job."""
         self._add('copy', {root_id}, lambda *how: self._library.copy_into(root_id, plans, *how),
                   partial(self.progress.emit, root_id),
-                  lambda res: self.job_done.emit(root_id, res))
+                  lambda res: self.job_done.emit(root_id, {**res, 'before': before}))
 
     def export(self, kind, folder, plans):
         """Write studies to a folder; plans from Library.export_plan()."""
@@ -4395,6 +4498,7 @@ class LibraryPage(QWidget):
                 self._warn(tr('lib_an_nokey').format(name=self._root_name(rid)))
                 return
             if plan is not None:
+                plan['from'] = uid, source, prefer        # to make it again: _add_reviewed
                 plans.append(plan)
         if offline:
             self.message.emit(tr('lib_msg_offline').format(name=', '.join(dict.fromkeys(offline))))
@@ -4413,8 +4517,9 @@ class LibraryPage(QWidget):
         self._copy_text = ''
         self._show_work()
         carried, held_back = res.get('carried'), res.get('held_back')
-        self._log("[LIBRARY] copy to collection #{}: {} new, {} there, {} failed{}{}{}{}{}".format(
+        self._log("[LIBRARY] copy to collection #{}: {} new, {} there, {} failed{}{}{}{}{}{}".format(
             rid, res['new'], res['old'], res['failed'],
+            f", {len(res['review'])} to look at" if res.get('review') else "",
             f", {sum(n for *_x, n in res['skipped'])} left out" if res.get('skipped') else "",
             f", fields of {carried} studies" if carried else "",
             f", {len(held_back)} fields held back" if held_back else "",
@@ -4422,6 +4527,63 @@ class LibraryPage(QWidget):
             f"  [error: {res['error']}]" if res['error'] else ""))
         if rid not in self._roots:
             return
+        self._after_copy.add(rid)
+        self.rescan([rid])
+        if res.get('review') and not (res['cancelled'] or res['error']):
+            self._review(rid, res)
+        else:
+            self._tell_copied(rid, self._together(res.get('before'), res))
+
+    def _review(self, rid, res):
+        """Show the ultrasound images that somebody has to look at, then add
+        those that were approved.  What became of all is told once, at the end."""
+        dlg = ReviewDialog(self._tr, res['review'], self._who, self.copier.executor, self)
+
+        def done(_result):
+            self._thumb_jobs += dlg.reading()
+            left = {}
+            for about in dlg.left_out():
+                key = id(about['plan']), about['series']
+                left.setdefault(key, [about['plan'], about['series'], 'refused', 0])[3] += 1
+            res['skipped'] += [tuple(x) for x in left.values()]
+            res['failed'] += dlg.unreadable()
+            approved = dlg.approved()
+            dlg.deleteLater()
+            if not self._add_reviewed(rid, approved, res):
+                self._tell_copied(rid, res)
+        dlg.finished.connect(done)
+        dlg.open()
+
+    def _add_reviewed(self, rid, approved, before):
+        """Copy ultrasound images that were looked at -> whether there are any.
+        approved: as from ReviewDialog.  The plans are made again: meanwhile the
+        number of a patient none of whose images were in may have gone to
+        another one."""
+        studies = {}
+        for about, look in approved:
+            studies.setdefault(about['plan']['from'], {})[about['file']['path']] = look
+        plans = []
+        for (uid, source, prefer), looks in studies.items():
+            plan = self._library.copy_plan(rid, uid, source, prefer)
+            if plan is not None:
+                plan['files'] = [f for f in plan['files'] if f['path'] in looks]
+                plan.update({'from': (uid, source, prefer), 'reviewed': looks})
+                plans.append(plan)
+        if plans:
+            self.copier.enqueue(rid, plans, before)
+        return bool(plans)
+
+    @staticmethod
+    def _together(first, second):
+        """The results of the two rounds in which ultrasound images are copied."""
+        if first is None:
+            return second
+        none = {'new': 0, 'old': 0, 'failed': 0, 'carried': 0, 'skipped': [], 'held_back': []}
+        return {**second, **{k: first.get(k, zero) + second.get(k, zero) for k, zero in none.items()}}
+
+    def _tell_copied(self, rid, res):
+        tr, name = self._tr, self._root_name(rid)
+        carried, held_back = res.get('carried'), res.get('held_back')
         new, warn = f"{res['new']:,}", self._warn
         failed = 'lib_an_failed' if self._is_anonymous(rid) else 'lib_cl_msg_failed'
         if res['error'] == 'space':
@@ -4460,8 +4622,6 @@ class LibraryPage(QWidget):
             _LeftOutDialog(parts, self).open()
         if not res.get('skipped') and not (parts and warn == self._warn):
             warn(text)
-        self._after_copy.add(rid)
-        self.rescan([rid])
 
     @staticmethod
     def _who(plan):
