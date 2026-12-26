@@ -58,6 +58,16 @@ def in_the_way(folder, kind):
     return bool([n for n in names if n != 'System Volume Information' and not n.startswith('$')])
 
 
+def unfinished(kind, folder):
+    """What is left in `folder` of an export that did not come to its end -> paths."""
+    if kind == DICOM:                             # the directory is written last
+        images = os.path.join(folder, _IMAGES_DIR)
+        whole = os.path.lexists(os.path.join(folder, _DIRECTORY))
+        return [images] if os.path.isdir(images) and not whole else []
+    return [os.path.join(d, n) for d, _subdirs, names in os.walk(folder)
+            for n in sorted(names) if hvc.is_part(n)]
+
+
 def only(plans, words):
     """The plans with those of their series whose name has one of the words in
     it (comma-separated); studies without any are left out."""

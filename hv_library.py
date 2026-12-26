@@ -68,6 +68,7 @@ STATUS_ACTIVE = 1      # opened, not finished
 STATUS_DONE   = 2
 
 _BATCH          = 32     # files per worker task: short, so a study the user opens is not kept waiting
+_EXPORT_TMP, _ALIVE = 'hv-export-', 'alive'     # its folder in Temp; the file that shows it is at work
 _POOL_MIN_FILES = 64     # fewer changed files than this are read in the scanning thread
 _ANON_BATCH     = 8      # files per worker task when making de-identified copies
 _FLUSH_EVERY    = 400    # rows per write transaction (keeps the write lock short)
@@ -1514,24 +1515,77 @@ class Library:
         # One series can take minutes.  Meanwhile somebody has to tell the
         # workers that the user wants to stop, by a file, and to see to it
         # that they are not taken for idle and sent home.
-        tmp_dir = tempfile.mkdtemp(prefix='hv-export-')
+        tmp_dir = tempfile.mkdtemp(prefix=_EXPORT_TMP)
         stop_file, over = os.path.join(tmp_dir, 'stop'), threading.Event()
 
         def watch():
-            while not over.wait(0.3):
+            while True:
+                try:
+                    open(os.path.join(tmp_dir, _ALIVE), 'w').close()
+                except OSError:
+                    pass
+                if over.wait(0.3):
+                    return
                 if is_cancelled():
                     open(stop_file, 'w').close()
-                    return
-                if get_executor is not None and kind == hve.NIFTI:
+                elif get_executor is not None and kind == hve.NIFTI:
                     get_executor()
         watcher = threading.Thread(target=watch, name="export-watch", daemon=True)
         watcher.start()
+        note = {'kind': kind, 'folder': folder, 'tmp': tmp_dir}
+        self._put_exports([*self._exports(), note])
+        left = True
         try:
-            return hve.export(kind, folder, plans, run, is_cancelled, stop_file, progress)
+            res = hve.export(kind, folder, plans, run, is_cancelled, stop_file, progress)
+            left = res['left']
+            return res
         finally:
             over.set()
             watcher.join()
+            if not left:
+                self._put_exports([x for x in self._exports() if x != note])
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    # Exports under way are written down (in meta), and crossed out when nothing
+    # unfinished is left of them or the user has been told.  What is still there
+    # when the program starts ended with the program: patient images must not
+    # stay somewhere without anybody knowing.
+    def _exports(self):
+        try:
+            notes = json.loads(self.setting('exports', '[]'))
+            return [x for x in notes if x['kind'] in hve.KINDS and x['folder'] and x['tmp']]
+        except (ValueError, TypeError, KeyError):
+            return []
+
+    def _put_exports(self, notes):
+        try:
+            self.set_setting('exports', json.dumps(notes))
+        except sqlite3.OperationalError:          # an index that cannot be written to
+            pass
+
+    def export_told(self, folder):
+        """The user knows what is left of an export to this folder."""
+        self._put_exports([x for x in self._exports() if x['folder'] != folder])
+
+    def unfinished_exports(self):
+        """What exports left behind that ended with the program -> paths.  Each
+        is told once.  One that another window is still at is left alone."""
+        notes, busy, found = self._exports(), [], []
+        for note in notes:
+            tmp = note['tmp']
+            try:
+                if time.time() - os.path.getmtime(os.path.join(tmp, _ALIVE)) < 10:
+                    busy.append(note)
+                    continue
+            except OSError:
+                pass
+            if (os.path.basename(tmp).startswith(_EXPORT_TMP)
+                    and os.path.dirname(tmp) == tempfile.gettempdir()):
+                shutil.rmtree(tmp, ignore_errors=True)
+            found += hve.unfinished(note['kind'], note['folder'])
+        if notes:
+            self._put_exports(busy)
+        return found
 
     def _drop_parts(self, root_id, folder, found):
         """Delete half-written copies in a collection: those a copy job of this

@@ -3,6 +3,7 @@ or as NIfTI volumes.  Made-up studies only."""
 
 import csv
 import errno
+import json
 import os
 import shutil
 import sys
@@ -281,8 +282,8 @@ class FileSets(ExportCase):
         real, copy, tries, copied = shutil.rmtree, hvc.copy_file, [], []
 
         def held(path, **kwargs):
-            tries.append(path)
-            if len(tries) > busy:
+            tries.extend([path] if path.startswith(self.out) else [])
+            if len(tries) > busy or not path.startswith(self.out):
                 real(path, **kwargs)
 
         def refused(*args):
@@ -310,6 +311,52 @@ class FileSets(ExportCase):
                 mock.patch.object(hvc, 'copy_file', side_effect=PermissionError(13, "Access denied")):
             res = self.export(hve.DICOM)
         self.assertEqual((res['left'], os.path.exists(self.out)), ([], False))
+
+    def test_what_ended_with_the_program_is_told_the_next_time(self):
+        images, temp = os.path.join(self.out, 'DICOM'), []
+
+        def write(kind, folder, _plans, _run, _cancelled, stop, _progress):
+            temp.append(os.path.dirname(stop))
+            self.assertEqual(self.lib.unfinished_exports(), [])        # it is at work
+            os.makedirs(images)
+            open(os.path.join(images, 'IMG00001' if kind == hve.DICOM else hvc.part_name('')), 'w').close()
+            if how == 'whole':                                         # just before the end
+                if kind == hve.DICOM:
+                    open(os.path.join(folder, 'DICOMDIR'), 'w').close()
+                else:
+                    shutil.rmtree(images)
+            if how in ('killed', 'whole'):
+                raise KeyboardInterrupt
+            return {**hvc.new_result(), 'left': [images] if how == 'held' else []}
+        for kind in hve.KINDS:
+            for how, told in (('killed', 1), ('held', 1), ('whole', 0), ('done', 0)):
+                with self.subTest(kind=kind, how=how):
+                    with mock.patch.object(hve, 'export', write):
+                        try:
+                            self.export(kind)
+                        except KeyboardInterrupt:
+                            pass
+                    left = self.lib.unfinished_exports()
+                    self.assertEqual(len(left), told)
+                    self.assertTrue(all(p.startswith(images) for p in left))
+                    self.assertEqual(self.lib.unfinished_exports(), [])         # once
+                    shutil.rmtree(self.out)
+        self.assertFalse([t for t in temp if os.path.exists(t)])
+        # Without a chance to tidy up: the folder in Temp goes too, but nothing else would.
+        stale = tempfile.mkdtemp(prefix='hv-export-')
+        self.addCleanup(shutil.rmtree, stale, ignore_errors=True)
+        for tmp in (stale, self.data):
+            self.lib.set_setting('exports', json.dumps([{'kind': 'dicom', 'folder': self.out, 'tmp': tmp}]))
+            self.assertEqual(self.lib.unfinished_exports(), [])
+        self.assertEqual((os.path.exists(stale), os.path.exists(self.data)), (False, True))
+        for text in ('', '{', 'null', '[1]', '[{"kind": "dicom"}]', '{"a": 1}'):
+            self.lib.set_setting('exports', text)
+            self.assertEqual(self.lib.unfinished_exports(), [])
+        # Told while the program ran: not again.
+        self.lib.set_setting('exports', json.dumps([{'kind': 'dicom', 'folder': self.out, 'tmp': 'x'}]))
+        os.makedirs(images)
+        self.lib.export_told(self.out)
+        self.assertEqual(self.lib.unfinished_exports(), [])
 
     def test_no_room(self):
         usage = shutil.disk_usage(self.tmp)

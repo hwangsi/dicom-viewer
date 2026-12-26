@@ -403,21 +403,27 @@ class LibraryPageTests(unittest.TestCase):
                 self.pump(0.03)
             self.assertEqual(page.table.viewport().width(), fixed + room)
             return [hh.sectionSize(c) for c in (hv_library_ui.C_DESC, hv_library_ui.C_MEMO, hv_library_ui.C_LOC)]
-        self.assertEqual(widths(370), [220, 80, 70])
-        self.assertEqual(page.table.horizontalScrollBar().maximum(), 0)
-        self.assertEqual(widths(490), [220, 150, 120])
-        self.assertEqual(widths(900), [510, 220, 170])
+        aside = page.table.horizontalScrollBar()
+        self.assertEqual((widths(380), aside.maximum()), ([240, 76, 64], 0))
+        self.assertEqual((widths(300), aside.maximum()), ([240, 76, 64], 80))
+        self.assertEqual((widths(505), aside.maximum()), ([240, 148, 117], 0))
+        self.assertEqual((widths(900), aside.maximum()), ([510, 220, 170], 0))
         # Back from a collection with columns of its own.
         cid = self.lib.create_collection('Cases', os.path.join(self.tmp, 'home'), purpose='teaching')
         page.reload()
         self.choose(('root', cid))
         self.assertEqual(hh.sectionSize(hv_library_ui.C_MEMO), 220)
         self.choose(('quick', 'all'))
-        self.assertEqual(widths(370), [220, 80, 70])
-        # A width that the user chose stays.
+        self.assertEqual(widths(380), [240, 76, 64])
+        # A width that the user chose stays, and the others make up for it at once.
         hh.resizeSection(hv_library_ui.C_MEMO, 160)
+        self.pump(0.03)
+        self.assertEqual((hh.sectionSize(hv_library_ui.C_DESC), aside.maximum()), (240, 84))
         self.assertEqual(widths(900), [570, 160, 170])
-        self.assertEqual(widths(420)[1:], [160, 90])
+        self.assertEqual((widths(420), aside.maximum()), ([240, 160, 64], 44))
+        hh.resizeSection(hv_library_ui.C_DESC, 300)
+        self.assertEqual(widths(430), [300, 160, 64])
+        self.assertEqual(widths(900), [570, 160, 170])
 
     def test_hangul_typed_on_the_list_searches_from_the_first_letter(self):
         page = self.page

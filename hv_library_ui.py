@@ -72,8 +72,8 @@ _COL_KEYS += tuple(f'lib_f_{f}' for f in _COL_FIELDS.values())
 _DETAIL_WIDTH = 370         # where it stands below the list
 # (least, usual) width of the columns that make room for the description in a
 # narrow window; what is in them is in the details of the study as well.
-_GIVING_WAY = {C_MEMO: (80, 220), C_LOC: (70, 170)}
-_DESC_WIDTH = 220
+_GIVING_WAY = {C_MEMO: (76, 220), C_LOC: (64, 170)}
+_DESC_WIDTH = 240           # never less: then the list scrolls sideways
 # Fields that say the same of many studies, and are entered for all that are selected.
 _FIELDS_FOR_MANY = {'group', 'timepoint', 'decision', 'reason', 'level', 'category'}
 # What gives a teaching case away.  While diagnoses are hidden these are, and
@@ -337,6 +337,7 @@ STRINGS = {
         'lib_ex_done_nifti': "NIfTI 파일 {n}개를 만들었습니다: {path}",
         'lib_ex_stopped':    "내보내기를 중지했습니다.",
         'lib_ex_remains':    "다른 프로그램이 파일을 잡고 있어, 만들다 만 것을 다 지우지 못했습니다. 환자의 영상이 들어 있으니 직접 지워 주세요.\n{path}",
+        'lib_ex_died':       "지난번에 검사를 내보내다 프로그램이 끝나, 만들다 만 것이 남아 있습니다. 환자의 영상이 들어 있으니 확인하고 지워 주세요.\n{path}",
         'lib_ex_stopped_dicom': "내보내기를 중지했습니다. 만들던 폴더는 지웠습니다.",
         'lib_ex_stopped_nifti': "내보내기를 중지했습니다. 그때까지 만든 파일 {n}개는 남아 있습니다: {path}",
         'lib_ex_space':      "디스크 공간이 부족해 내보내기를 마치지 못했습니다.\n\n필요한 공간 {need}, 남은 공간 {free}",
@@ -609,6 +610,7 @@ STRINGS = {
         'lib_ex_done_nifti': "{n} NIfTI file(s) made: {path}",
         'lib_ex_stopped':    "The export was stopped.",
         'lib_ex_remains':    "Unfinished files could not all be deleted: another program is using them. They hold patient images, so please delete them yourself.\n{path}",
+        'lib_ex_died':       "The program ended last time while studies were being exported, and unfinished files are still there. They hold patient images, so please check and delete them.\n{path}",
         'lib_ex_stopped_dicom': "The export was stopped. The unfinished folder was deleted.",
         'lib_ex_stopped_nifti': "The export was stopped. What was made so far, {n} file(s), is still there: {path}",
         'lib_ex_space':      "There is not enough disk space to finish the export.\n\nNeeded {need}, free {free}",
@@ -881,6 +883,7 @@ STRINGS = {
         'lib_ex_done_nifti': "Archivos NIfTI creados: {n}. Carpeta: {path}",
         'lib_ex_stopped':    "Se detuvo la exportación.",
         'lib_ex_remains':    "No se pudo eliminar todo lo que quedó sin terminar: otro programa lo está usando. Contiene imágenes de pacientes; elimínelo usted.\n{path}",
+        'lib_ex_died':       "La última vez el programa terminó mientras exportaba estudios y quedaron archivos sin terminar. Contienen imágenes de pacientes; revíselos y elimínelos.\n{path}",
         'lib_ex_stopped_dicom': "Se detuvo la exportación. La carpeta sin terminar se eliminó.",
         'lib_ex_stopped_nifti': "Se detuvo la exportación. Archivos ya creados, que siguen ahí: {n}. Carpeta: {path}",
         'lib_ex_space':      "No hay espacio suficiente en el disco para terminar la exportación.\n\nNecesario {need}, libre {free}",
@@ -1153,6 +1156,7 @@ STRINGS = {
         'lib_ex_done_nifti': "NIfTI ファイルを {n} 個作成しました: {path}",
         'lib_ex_stopped':    "書き出しを中止しました。",
         'lib_ex_remains':    "ほかのプログラムが使用中のため、作りかけのファイルをすべては削除できませんでした。患者の画像が入っているので、手動で削除してください。\n{path}",
+        'lib_ex_died':       "前回、検査の書き出し中にプログラムが終了したため、作りかけのファイルが残っています。患者の画像が入っているので、確認して削除してください。\n{path}",
         'lib_ex_stopped_dicom': "書き出しを中止しました。作りかけのフォルダは削除しました。",
         'lib_ex_stopped_nifti': "書き出しを中止しました。それまでに作成した {n} 個のファイルは残っています: {path}",
         'lib_ex_space':      "ディスクの空き容量が足りないため、書き出しを完了できませんでした。\n\n必要 {need}、空き {free}",
@@ -1425,6 +1429,7 @@ STRINGS = {
         'lib_ex_done_nifti': "已生成 {n} 个 NIfTI 文件: {path}",
         'lib_ex_stopped':    "已停止导出。",
         'lib_ex_remains':    "其他程序正在使用文件，未完成的内容没有全部删除。其中含有患者图像，请手动删除。\n{path}",
+        'lib_ex_died':       "上次导出检查时程序已结束，留下了未完成的文件。其中含有患者图像，请确认后删除。\n{path}",
         'lib_ex_stopped_dicom': "已停止导出，未完成的文件夹已删除。",
         'lib_ex_stopped_nifti': "已停止导出，已生成的 {n} 个文件仍保留: {path}",
         'lib_ex_space':      "磁盘空间不足，无法完成导出。\n\n需要 {need}，剩余 {free}",
@@ -1567,6 +1572,12 @@ def _fmt_bytes(n):
             return f"{n:.0f} {unit}"
         n /= 1024
     return f"{n:.1f} GB"
+
+
+def _some(paths):
+    """Paths for a message box, which should not outgrow the screen."""
+    more = len(paths) - 5
+    return '\n'.join(paths[:5]) + (f'\n… (+{more:,})' if more > 0 else '')
 
 
 def _field_text(tr, fields, field):
@@ -2887,8 +2898,8 @@ class LibraryPage(QWidget):
         hh.setHighlightSections(False)
         hh.setStretchLastSection(False)
         hh.setMinimumSectionSize(40)
-        for col, width in ((C_STATUS, 58), (C_PATIENT, 170), (C_ID, 120), (C_SEXAGE, 96),
-                           (C_DATE, 108), (C_MOD, 72), (C_COUNTS, 124),
+        for col, width in ((C_STATUS, 58), (C_PATIENT, 170), (C_ID, 112), (C_SEXAGE, 88),
+                           (C_DATE, 108), (C_MOD, 72), (C_COUNTS, 118),
                            *((c, usual) for c, (_least, usual) in _GIVING_WAY.items()), *((c, _FIELD_COLS[p][f]) for c, f in _COL_FIELDS.items()
                                            for p in _FIELD_COLS if f in _FIELD_COLS[p])):
             hh.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
@@ -2898,6 +2909,9 @@ class LibraryPage(QWidget):
             hh.setSectionHidden(col, True)
         hh.setSectionResizeMode(C_DESC, QHeaderView.ResizeMode.Stretch)
         self._given = {c: usual for c, (_least, usual) in _GIVING_WAY.items()}
+        self._fit_timer = QTimer(self, singleShot=True, interval=0)
+        self._fit_timer.timeout.connect(self._fit_table)
+        hh.sectionResized.connect(lambda *_: self._fit_timer.start())     # by the user
         self.table.viewport().installEventFilter(self)
         self.table.sortByColumn(C_DATE, Qt.SortOrder.DescendingOrder)
         self.table.setDragEnabled(True)            # onto a collection
@@ -3402,7 +3416,7 @@ class LibraryPage(QWidget):
         hh.setSectionResizeMode(C_DESC, QHeaderView.ResizeMode.Interactive if purpose
                                 else QHeaderView.ResizeMode.Stretch)
         if purpose:
-            self.table.setColumnWidth(C_DESC, 240)
+            self.table.setColumnWidth(C_DESC, _DESC_WIDTH)
         self._fit_table()
         if hh.isSectionHidden(hh.sortIndicatorSection()):
             self.table.sortByColumn(C_DATE, Qt.SortOrder.DescendingOrder)
@@ -3501,17 +3515,26 @@ class LibraryPage(QWidget):
         """The memo and the location make room for the description, which gets
         what the other columns leave.  Not those the user has given a width."""
         hh = self.table.horizontalHeader()
+        plain = not (self._arranged and self._arranged[0])       # all columns, no fields
+        ours = [c for c in _GIVING_WAY
+                if not hh.isSectionHidden(c) and hh.sectionSize(c) == self._given[c]]
+        room = self.table.viewport().width() - sum(
+            hh.sectionSize(c) for c in range(hh.count()) if c != C_DESC and c not in ours)
+        least, usual = (sum(_GIVING_WAY[c][n] for c in ours) for n in (0, 1))
         part = 1.0
-        if not (self._arranged and self._arranged[0]):
-            room = self.table.viewport().width() - _DESC_WIDTH - sum(
-                hh.sectionSize(c) for c in range(hh.count()) if c != C_DESC and c not in _GIVING_WAY)
-            least, usual = (sum(x) for x in zip(*_GIVING_WAY.values()))
-            part = min(1.0, max(0.0, (room - least) / (usual - least)))
-        for col, (least, usual) in _GIVING_WAY.items():
-            width = int(least + part * (usual - least))
-            if not hh.isSectionHidden(col) and hh.sectionSize(col) == self._given[col] != width:
-                self._given[col] = width
-                hh.resizeSection(col, width)
+        if plain and ours:
+            part = min(1.0, max(0.0, (room - _DESC_WIDTH - least) / (usual - least)))
+        for c in ours:
+            self._given[c] = int(_GIVING_WAY[c][0] + part * (_GIVING_WAY[c][1] - _GIVING_WAY[c][0]))
+            hh.resizeSection(c, self._given[c])
+            room -= self._given[c]
+        if plain:
+            stretch = QHeaderView.ResizeMode.Stretch
+            if room >= _DESC_WIDTH:
+                hh.setSectionResizeMode(C_DESC, stretch)
+            elif hh.sectionResizeMode(C_DESC) == stretch:
+                hh.setSectionResizeMode(C_DESC, QHeaderView.ResizeMode.Interactive)
+                hh.resizeSection(C_DESC, _DESC_WIDTH)
 
     def minimumSizeHint(self):
         size = super().minimumSizeHint()
@@ -4475,7 +4498,8 @@ class LibraryPage(QWidget):
                 failed=f"{res['failed']:,}"))), True
         if res['left']:
             text, trouble = '\n\n'.join((text, tr('lib_ex_remains').format(
-                path='\n'.join(res['left'][:3])))), True
+                path=_some(res['left'])))), True
+            self._library.export_told(folder)
         reveal = None
         if there and (kind == hve.NIFTI or res['left'] or not res['error']):
             reveal = (tr('lib_reveal'),
@@ -4798,8 +4822,15 @@ class LibraryPage(QWidget):
         return bool(self._roots)
 
     def start(self):
-        """Called once after the window is up: refresh every folder's index."""
+        """Called once after the window is up: refresh every folder's index,
+        and tell what an export left behind that ended with the program."""
         self.rescan()
+        left = self._library.unfinished_exports()
+        if left:
+            self._log("[LIBRARY] an export did not end before the program  [unfinished files remain]")
+            self._tell(self._tr('lib_ex_died').format(path=_some(left)), self._tr('lib_ex_title'),
+                       True, (self._tr('lib_reveal'), lambda: QDesktopServices.openUrl(
+                           QUrl.fromLocalFile(os.path.dirname(left[0])))))
 
     def may_close(self):
         """Before the program ends: an export under way would be lost."""
@@ -4812,7 +4843,9 @@ class LibraryPage(QWidget):
         self._select_timer.stop()
         self._flush_edits()
         self.scanner.stop(wait=True, timeout=3.0)
-        self.copier.stop(wait=True, timeout=5.0)      # the file in hand; the rest can be added again
+        # The file in hand; the rest can be added again.  An export also deletes
+        # what it has made, and tries for a while if another program has it open.
+        self.copier.stop(wait=True, timeout=20.0 if self.copier.busy_exporting() else 5.0)
         self._finish_sync(5.0)
         self._thumb_pool.shutdown(wait=False, cancel_futures=True)
 

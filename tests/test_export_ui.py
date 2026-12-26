@@ -1,5 +1,6 @@
 """Tests for exporting studies from the library page.  Runs without a display."""
 
+import json
 import os
 import shutil
 import sys
@@ -284,6 +285,36 @@ class ExportPageTests(unittest.TestCase):
                 self.assertNotIn('was deleted', text)
         self.assertIn('[unfinished files remain]', self.logged[-1])
         self.assertNotIn(self.out, self.logged[-1])
+        many = [f'{held}{n}' for n in range(8)]
+        text = report(hve.NIFTI, left=many, cancelled=True)[0][0]
+        self.assertTrue(text.endswith(f'{held}4\n… (+3)'), text)
+
+    def test_what_is_left_when_the_program_ends(self):
+        """Closing it waits for the unfinished folder to be deleted; if that
+        does not work there is nobody to tell until it starts again."""
+        page = self.page
+        with mock.patch.object(page.copier, 'busy_exporting', return_value=True), \
+                mock.patch.object(page.copier, 'stop') as stop:
+            page.shutdown()
+        self.assertGreater(stop.call_args.kwargs['timeout'], sum(hve._CLEAR_WAITS) + 8)
+        note = {'kind': hve.DICOM, 'folder': self.out, 'tmp': 'gone'}
+        self.lib.set_setting('exports', json.dumps([note]))
+        os.mkdir(os.path.join(self.out, 'DICOM'))
+        page.start()
+        self.wait()
+        (text, trouble, reveal), = self.told
+        self.assertTrue(text.endswith(os.path.join(self.out, 'DICOM')) and trouble and reveal)
+        self.assertIn('ended last time', text)
+        self.assertFalse([x for x in self.logged if self.out in x])
+        self.told.clear()
+        page.start()
+        self.wait()
+        self.assertEqual(self.told, [])
+        # What the user has seen is not told again.
+        self.lib.set_setting('exports', json.dumps([note]))
+        page._on_exported({**hvc.new_result(), 'kind': hve.DICOM, 'folder': self.out, 'skipped': [],
+                           'cancelled': True, 'left': [os.path.join(self.out, 'DICOM')]})
+        self.assertEqual(self.lib.unfinished_exports(), [])
 
     def test_stop_and_what_is_in_use_meanwhile(self):
         """Nothing of a DICOM export stays, and the collection it reads from
