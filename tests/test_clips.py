@@ -333,11 +333,29 @@ class ClipTests(unittest.TestCase):
         panel._reset_pixel_cache()
         with mock.patch.object(dv, '_read_pixel_array', slow):
             panel.player.start()
-            seen = self.watch(panel, 0.6)
+            self.pump_until(lambda: panel.idx > 5)
             panel.player.stop()
             self.pump(0.1)
-        self.assertGreater(len(seen), 5)
-        self.assertEqual(seen, [k % 30 for k in range(len(seen))])
+        # Which frames appear and when, by a clock of our own: on a busy computer
+        # the timer is late, and then frames are left out as they should be.
+        now, player = 1000.0, panel.player
+        first, seen, ticks = panel.idx, [panel.idx], []
+
+        def ready(idx):                 # four at a time, every 50 ms: 80 per second
+            return (idx - first) % 30 - (seen[-1] - first) % 30 + len(seen) - 1 <= int((now - 1000) / 0.05) * 4
+        with mock.patch.object(dv, 'time', mock.Mock(wraps=time, perf_counter=lambda: now)), \
+                mock.patch.object(player, '_timer', mock.Mock(start=ticks.append)), \
+                mock.patch.object(panel, 'is_ready', ready):
+            player.start()
+            while now < 1000.6:
+                now += ticks[-1] / 1000
+                player._tick()
+                if panel.idx != seen[-1]:
+                    seen.append(panel.idx)
+            player.stop()
+        self.assertEqual(seen, [(first + k) % 30 for k in range(len(seen))])
+        self.assertGreater(len(seen), 42)
+        self.assertLess(len(seen), 52)
 
     def test_kinds_that_block_the_program_are_decoded_elsewhere(self):
         self.series(dict(frames=30, compress=RLELossless, tags={'CineRate': 100}), {}, {}, folder='rle')
