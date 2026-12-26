@@ -223,6 +223,27 @@ class Copying(Case):
         self.assertEqual((third['old'], [r['file']['path'][-5:] for r in third['review']]), (2, ['4.dcm']))
         self.assertEqual(self.numbers(col), {'HCC-001': 5, 'HCC-002': 2})
 
+    def test_stopped_during_the_last_batch(self):
+        """All files were looked at then, but nobody wants to go on with them."""
+        for n in (2, 8, 9):
+            with self.subTest(n):
+                us = self.screens(f'us{n}', *[{}] * n)
+                src = self.scan()
+                col = self.lib.create_anonymous(f'HCC{n}', self.home, 'HCC')
+                looked, real = [], hva._one_file
+
+                def one(*args):
+                    looked.append(1)
+                    return real(*args)
+                with mock.patch.object(hva, '_one_file', one):
+                    res = self.add(col, [us], src, is_cancelled=lambda: bool(looked))
+                self.assertEqual((res['cancelled'], res['new'], res['error']), (True, 0, None))
+        ct = self.study('ct')                                # all of it went in: nothing was stopped
+        src, done = self.scan(), []
+        res = self.add(self.lib.create_anonymous('CT', self.home, 'CT'), [ct], src,
+                       progress=lambda n, _t: done.append(n), is_cancelled=lambda: bool(done and done[-1]))
+        self.assertEqual((res['cancelled'], res['new']), (False, 5))
+
     def test_a_long_clip_can_be_stopped(self):
         us = self.screens('us', dict(frames=40))
         src = self.scan()

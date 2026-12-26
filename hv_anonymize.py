@@ -394,14 +394,20 @@ def why_not(ds):
 # ─────────────────────────────────────────────────────────────
 #  Pictures of an ultrasound screen
 # ─────────────────────────────────────────────────────────────
+def _stored(args):
+    """Pixels of one image or frame without the rescale of the header: what is
+    black on the screen is 0 only there.  None if it cannot be read."""
+    path, frame, source = (*args, None, None)[:3]
+    return hvd._read_pixel_array(path, frame, source, (1.0, 0.0))
+
+
 def erased_frame(args, keep, black=()):
     """One image or frame (args: hv_dicom._pixel_args) as it is in the copy:
     uint8, black outside `keep` and inside `black`, both lists of rectangles as
     image_regions() gives them.  None if it cannot be read.
 
     What is looked at in the review and what is written both come from here."""
-    path, frame, source = (*args, None, None)[:3]
-    arr = hvd._read_pixel_array(path, frame, source, (1.0, 0.0))
+    arr = _stored(args)
     if arr is None:
         return None
     arr = arr.astype(np.uint8, copy=False)
@@ -413,10 +419,30 @@ def erased_frame(args, keep, black=()):
     return out
 
 
-def erased_picture(args, keep, black=()):
-    """erased_frame() for the screen, as a worker task: (width, height, bytes)."""
+def erased_picture(args, keep, black=(), white=255):
+    """erased_frame() for the screen, as a worker task: (width, height, bytes).
+    white: see _white.  A grey image that viewers show brighter than it is stored
+    is made brighter here too, or text on it could be overlooked; but never so
+    much that anything is cut off, which would hide text as well."""
     arr = erased_frame(args, keep, black)
-    return None if arr is None else (arr.shape[1], arr.shape[0], arr.tobytes())
+    if arr is None:
+        return None
+    if arr.ndim == 2:
+        white = max(white, int(arr.max()))
+        if white < 255:
+            arr = np.rint(arr * (255.0 / white)).astype(np.uint8)
+    return arr.shape[1], arr.shape[0], arr.tobytes()
+
+
+def _white(ds):
+    """The stored value from which on viewers show white, by the window in the header."""
+    try:
+        center, width = hvd.header_window(ds)
+        slope, intercept = hvd._rescale(ds)
+        value = (center + width / 2 - intercept) / slope
+        return value if 1 <= value < 255 else 255
+    except (TypeError, ZeroDivisionError):
+        return 255
 
 
 def frames_of_file(path):
@@ -436,7 +462,7 @@ def _stamp(path):
 
 def _about_review(ds, path):
     return {'keep': image_regions(ds), 'stamp': _stamp(path), 'frames': hvd.frame_count(ds),
-            'rows': int(ds.Rows), 'columns': int(ds.Columns)}
+            'rows': int(ds.Rows), 'columns': int(ds.Columns), 'white': _white(ds)}
 
 
 class _Stopped(Exception):
@@ -490,7 +516,7 @@ def _is_black(path, look):
     should be?  Of a clip three frames: decoding takes as long as all the rest."""
     images = hvd.images_of(*hvd._read_dicom_header(path))
     for k in sorted({0, len(images) // 2, len(images) - 1}):
-        arr = hvd._read_pixel_array(*hvd._pixel_args(images[k]))
+        arr = _stored(hvd._pixel_args(images[k]))
         if arr is None:
             return False
         out = arr.any(axis=2) if arr.ndim == 3 else arr != 0
@@ -1157,6 +1183,8 @@ def anonymize_studies(root, plans, start, undo, run, is_cancelled=lambda: False,
             if seen < len(items):
                 res['cancelled'] = True
                 return res
+        if res['review'] and is_cancelled():      # during the last batch: there is more to do,
+            res['cancelled'] = True               # but it is not wanted
     except OSError as exc:
         res['error'] = hvc.stop_reason(exc)
     return res

@@ -96,11 +96,12 @@ class ReviewTests(unittest.TestCase):
                      **{'regions': [region(20, 30, 139, 99)], **how})
         return uid
 
-    def add(self, *uids):
+    def add(self, *uids, name='US'):
         """Drop studies on a new collection of de-identified copies -> the dialog, if there is one."""
         self.page.add_folders([self.data])
+        self.page.rescan(list(self.page._roots))            # (when it was there already)
         self.wait()
-        self.col, problem = self.page.new_collection('US', os.path.join(self.tmp, 'home'), ('US', 'shift'))
+        self.col, problem = self.page.new_collection(name, os.path.join(self.tmp, 'home'), ('US', 'shift'))
         self.assertEqual(problem, '')
         return self.again(*uids)
 
@@ -214,6 +215,80 @@ class ReviewTests(unittest.TestCase):
             self.assertIsNone(self.dialog())
         self.assertIn(self.text('lib_cl_msg_stopped').format(name='US', new=3), self.messages)
         self.wait()
+
+    def test_stopped_while_they_are_looked_through(self):
+        """In the first round, with the only batch there is: no window."""
+        uid, real = self.study('us', {}, {}), hva._one_file
+
+        def one(*args):
+            self.page.copier.stop()
+            return real(*args)
+        with mock.patch.object(hva, '_one_file', one):
+            self.assertIsNone(self.add(uid))
+        self.assertIn(self.text('lib_cl_msg_stopped').format(name='US', new=0), self.messages)
+        self.assertEqual(len(self.again(uid).items), 2)
+
+    def test_stopped_while_they_are_copied(self):
+        """In the second round, in the middle of a clip: with and without a list
+        of what was left out, it says that it was stopped."""
+        for taken_out in (0, 1):
+            with self.subTest(taken_out=taken_out):
+                uid = self.study(f'us{taken_out}', {}, dict(frames=30), *[{}] * taken_out)
+                name = f'US{taken_out}'
+                dlg = self.add(uid, name=name)
+                self.shown(dlg)
+                self.down(dlg)
+                real = hva._erase
+
+                def erase(ds, path, look, syntax, stop):
+                    if path.endswith('2.dcm'):
+                        self.page.copier.stop()
+                        end = time.time() + 10
+                        while not os.path.exists(stop) and time.time() < end:
+                            time.sleep(0.01)
+                    return real(ds, path, look, syntax, stop)
+                self.messages.clear()
+                with mock.patch.object(hva, '_erase', erase):
+                    dlg.accept()
+                    self.wait()
+                self.assertEqual(sorted(self.copies()), [1])
+                self.assertEqual(self.left_out(), [('1', self.text('lib_an_r_refused'))] * taken_out)
+                stopped = self.text('lib_cl_msg_stopped').format(name=name, new=1)
+                self.assertEqual((self.messages.count(stopped), self.told.count(stopped)),
+                                 (1 - taken_out, taken_out))
+                self.assertEqual(self.warnings, [])
+
+    def test_originals_that_are_no_longer_there(self):
+        """Moved or gone, and the library has read the folder again meanwhile."""
+        for how, copied in (('gone', []), ('renamed', []), ('one gone', [2])):
+            with self.subTest(how):
+                folder = how.replace(' ', '-')
+                dlg = self.add(self.study(folder, {}, {}), name=folder)
+                self.shown(dlg)
+                self.down(dlg)
+                src = os.path.join(self.data, folder)
+                if how == 'one gone':
+                    os.remove(os.path.join(src, '1.dcm'))
+                elif how == 'gone':
+                    shutil.rmtree(src)
+                else:
+                    shutil.move(src, src + '-2')
+                self.page.rescan(list(self.page._roots))
+                self.wait()
+                self.warnings.clear()
+                with mock.patch.object(self.page.copier, 'enqueue', wraps=self.page.copier.enqueue) as jobs:
+                    dlg.accept()
+                    self.wait()
+                self.assertEqual(sorted(self.copies()), copied)
+                self.assertEqual([len(p['files']) for c in jobs.call_args_list for p in c.args[1]], [1] * len(copied))
+                self.assertEqual(self.warnings, [self.text('lib_an_failed').format(failed=2 - len(copied))])
+
+    def test_a_dim_image_is_shown_brighter(self):
+        dlg = self.add(self.study('us', dict(colour='MONOCHROME2', tags={'WindowCenter': 60, 'WindowWidth': 100})))
+        self.shown(dlg)
+        self.assertEqual(dlg.items[0].about['white'], 110)
+        self.assertEqual(max(dlg.canvas.image.pixelColor(x, y).lightness()
+                             for x in range(20, 140, 3) for y in range(30, 100, 3)), 255)     # 220 as stored
 
     def test_what_happened_in_both_rounds_is_told(self):
         uid = self.study('us', {})
@@ -389,6 +464,44 @@ class ReviewTests(unittest.TestCase):
         self.shown(dlg)
         self.assertEqual((pool.asked, dlg.items[0].broken), (1, False))
 
+    def test_going_through_them_fast_keeps_the_workers(self):
+        """Reads that are called back because nobody wants them any more are no
+        sign that the workers are gone."""
+        dlg = self.add(self.study('us', *[{}] * 8))
+        self.shown(dlg)
+        waiting = []
+
+        class Slow:
+            def submit(self, *_args):
+                waiting.append(Future())
+                return waiting[-1]
+        dlg._get_executor = Slow
+        dlg._pictures.clear()
+        for _ in range(7):
+            QTest.keyClick(dlg.list, Qt.Key.Key_Down)
+        self.pump(0.05)
+        self.assertGreater(sum(f.cancelled() for f in waiting), 3)
+        self.assertIs(dlg._get_executor, Slow)
+        dlg.done(0)
+
+    def test_a_picture_that_is_there_at_once(self):
+        """Ready before anybody could wait for it: it must not come in while the
+        screen is being brought up to date, and be painted over."""
+        class Quick:
+            def submit(self, work, *args):
+                fut = Future()
+                fut.set_result(work(*args))
+                return fut
+        dlg = self.add(self.study('us', {}, dict(frames=4)))
+        self.shown(dlg)
+        dlg._get_executor = Quick
+        dlg._pictures.clear()
+        dlg.canvas.image = None
+        dlg._refresh()
+        self.shown(dlg)
+        self.down(dlg)
+        self.pump_until(lambda: dlg._frame > 1)
+
     def test_reads_that_were_called_back_are_asked_for_again(self):
         waiting = []
 
@@ -445,6 +558,29 @@ class ReviewTests(unittest.TestCase):
             seen = set()
             self.pump_until(lambda: seen.add(dlg._frame) or len(seen) == 30)
             self.assertLessEqual(len(dlg._pictures), 9)
+
+    def test_a_clip_is_played_as_fast_as_it_was_recorded(self):
+        dlg = self.add(self.study('us', dict(frames=3)))
+        self.assertEqual(dlg._timer.timerType(), Qt.TimerType.PreciseTimer)    # on Windows 21 frames/s, not 30
+
+    def test_the_lines_of_the_list_fit(self):
+        about = {'keep': ((20, 30, 140, 100),), 'stamp': None, 'rows': 120, 'columns': 160, 'white': 255, 'series': 's',
+                 'plan': {}, 'file': {'path': os.path.join(self.tmp, 'gone.dcm')}}
+        for lang, strings in hv_library_ui.STRINGS.items():
+            with self.subTest(lang):
+                dlg = ReviewDialog(strings.get, [{**about, 'frames': 1240}] * 28, lambda _plan: 'X' * 90)
+                dlg.show()
+                self.pump(0.02)
+                room = dlg.list.viewport().width()
+                for r in range(1, dlg.list.count()):
+                    self.assertLessEqual(dlg.list.visualItemRect(dlg.list.item(r)).width(), room)
+                    self.assertLessEqual(dlg.list.sizeHintForIndex(dlg.list.model().index(r, 0)).width(), room)
+                self.assertLessEqual(dlg.list.width(), 340)
+                dlg.done(0)
+                dlg.deleteLater()
+        dlg = ReviewDialog(strings.get, [{**about, 'frames': 1}], lambda _plan: 'X' * 90)
+        self.assertEqual(dlg.list.width(), 250)                                # whatever the heading
+        dlg.done(0)
 
     def test_two_studies_have_a_heading_each(self):
         a = self.study('a', {}, {})

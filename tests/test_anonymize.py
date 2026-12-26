@@ -675,6 +675,45 @@ class Ultrasound(Case):
             np.testing.assert_array_equal(np.frombuffer(data, np.uint8).reshape(h, w, 3), written)
         self.assertIsNone(hva.erased_picture((os.path.join(self.dir, 'gone.dcm'),), look['keep']))
 
+    def test_grey_values_with_a_rescale(self):
+        """What is 0 in the file need not be 0 after the rescale of the header."""
+        for frames in (1, 3):
+            for slope, intercept in ((1, -5), (2, 10), (1, 0)):
+                with self.subTest(frames=frames, slope=slope, intercept=intercept):
+                    shutil.rmtree(self.out, ignore_errors=True)
+                    path = self.screen(colour='MONOCHROME2', frames=frames,
+                                       tags={'RescaleSlope': slope, 'RescaleIntercept': intercept})
+                    self.assertEqual(self.go(path, black=((50, 40, 60, 45),))[0], 'new')
+                    ds = pydicom.dcmread(self.written()[0])
+                    self.assertEqual((ds.RescaleSlope, ds.RescaleIntercept), (slope, intercept))
+                    before = pydicom.dcmread(path).pixel_array.reshape(frames, 120, 160)
+                    after = ds.pixel_array.reshape(frames, 120, 160)
+                    expected = np.zeros_like(before)
+                    expected[:, 30:100, 20:140] = before[:, 30:100, 20:140]
+                    expected[:, 40:45, 50:60] = 0
+                    np.testing.assert_array_equal(after, expected)
+
+    def test_a_dim_image_is_looked_at_as_bright_as_viewers_show_it(self):
+        def white(colour='MONOCHROME2', **tags):
+            return self.run_one(self.screen(colour=colour, tags=tags))['white']
+        self.assertEqual(white(), 255)
+        self.assertEqual(white(WindowCenter=127, WindowWidth=255), 254.5)
+        self.assertEqual(white(WindowCenter=60, WindowWidth=100), 110)
+        self.assertEqual(white(WindowCenter=60, WindowWidth=100, RescaleSlope=2, RescaleIntercept=10), 50)
+        self.assertEqual(white(WindowCenter=300, WindowWidth=400), 255)
+        self.assertEqual(white(WindowCenter=60, WindowWidth=100, RescaleSlope=0, RescaleIntercept=0), 255)
+        self.assertEqual(white(WindowCenter=-60, WindowWidth=100), 255)
+        self.assertEqual(white('RGB', WindowCenter=60, WindowWidth=100), 255)       # a window is not for colours
+
+        def shown(values, top):
+            with mock.patch.object(hva, 'erased_frame', lambda *_: np.array([values], np.uint8)):
+                return list(hva.erased_picture(('x',), (), (), top)[2])
+        self.assertEqual(shown([0, 1, 60, 200], 255), [0, 1, 60, 200])
+        self.assertEqual(shown([0, 1, 7, 15], 15), [0, 17, 119, 255])
+        self.assertEqual(shown([0, 7, 15], 60), [0, 30, 64])
+        self.assertEqual(shown([0, 7, 15, 102], 15), [0, 18, 38, 255])      # brighter than white: nothing is cut off
+        self.assertEqual(shown([0, 0], 15), [0, 0])
+
     def test_regions(self):
         def regions(*items, **size):
             ds = Dataset()

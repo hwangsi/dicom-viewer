@@ -4558,16 +4558,18 @@ class LibraryPage(QWidget):
         """Copy ultrasound images that were looked at -> whether there are any.
         approved: as from ReviewDialog.  The plans are made again: meanwhile the
         number of a patient none of whose images were in may have gone to
-        another one."""
+        another one.  Images that the library no longer has where they were (a
+        folder was moved, and read again) count as failed."""
         studies = {}
         for about, look in approved:
             studies.setdefault(about['plan']['from'], {})[about['file']['path']] = look
         plans = []
         for (uid, source, prefer), looks in studies.items():
-            plan = self._library.copy_plan(rid, uid, source, prefer)
-            if plan is not None:
-                plan['files'] = [f for f in plan['files'] if f['path'] in looks]
-                plan.update({'from': (uid, source, prefer), 'reviewed': looks})
+            plan = self._library.copy_plan(rid, uid, source, prefer) or {'files': ()}
+            files = [f for f in plan['files'] if f['path'] in looks]
+            before['failed'] += len(looks) - len(files)
+            if files:
+                plan.update({'files': files, 'from': (uid, source, prefer), 'reviewed': looks})
                 plans.append(plan)
         if plans:
             self.copier.enqueue(rid, plans, before)
@@ -4616,11 +4618,12 @@ class LibraryPage(QWidget):
                 [(plan['code'], self._who(plan), tr(f'lib_f_{field}'),
                   ',  '.join(words) or tr('lib_an_kept_unread'))
                  for plan, field, words in held_back], tr('lib_an_look_text')))
+        in_window = parts and (warn == self._warn or res['cancelled'])
+        if in_window:
+            parts[0][1].insert(0, text)
         if parts:
-            if warn == self._warn:
-                parts[0][1].insert(0, text)
             _LeftOutDialog(parts, self).open()
-        if not res.get('skipped') and not (parts and warn == self._warn):
+        if not res.get('skipped') and not in_window:
             warn(text)
 
     @staticmethod

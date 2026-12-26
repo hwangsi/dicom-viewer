@@ -180,13 +180,13 @@ class ReviewDialog(QDialog):
         self.setWindowTitle(tr('lib_rv_title'))
         self.setWindowModality(Qt.WindowModality.WindowModal)
         self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)     # else a third too slow on Windows
         self._timer.timeout.connect(self._play_on)
 
         about = QLabel(tr('lib_rv_about'))
         about.setWordWrap(True)
         self.list = QListWidget()
         self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.list.setFixedWidth(250)
         self.list.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._rows = []                                # list row -> item or None (a heading)
@@ -257,7 +257,8 @@ class ReviewDialog(QDialog):
         box.addLayout(middle, 1)
         box.addLayout(bottom)
 
-        self._loaded.connect(self._on_loaded)
+        # Queued always: a result that is there at once would come in the middle of _refresh.
+        self._loaded.connect(self._on_loaded, Qt.ConnectionType.QueuedConnection)
         self.list.currentRowChanged.connect(self._on_row)
         self.canvas.dragged.connect(self._blacken)
         self.canvas.turned.connect(self._turn)
@@ -276,6 +277,7 @@ class ReviewDialog(QDialog):
                 QShortcut(QKeySequence(key), self, activated=what)
         self.list.setCurrentRow(next(r for r, item in enumerate(self._rows) if item is not None))
         self.list.setFocus()
+        self._fit_list()
         size = parent.window().size() if parent is not None else QSize(1200, 860)
         self.resize(int(size.width() * 0.92), int(size.height() * 0.92))
 
@@ -304,6 +306,14 @@ class ReviewDialog(QDialog):
             kind = 'lib_rv_clip' if item.frames > 1 else 'lib_rv_image'
             texts.append(self._tr(kind).format(n=n, frames=item.frames))
         return texts, heads
+
+    def _fit_list(self):
+        """As wide as the longest line; the headings, which can be long, have tooltips."""
+        self.list.ensurePolished()
+        wide = max(self.list.sizeHintForIndex(self.list.model().index(r, 0)).width()
+                   for r, item in enumerate(self._rows) if item is not None)
+        bar = self.list.verticalScrollBar().sizeHint().width()
+        self.list.setFixedWidth(max(250, min(wide + bar + 2 * self.list.frameWidth() + 12, 340)))
 
     @property
     def item(self):
@@ -399,7 +409,7 @@ class ReviewDialog(QDialog):
                 self._ask(i, None, hva.frames_of_file, i.path)
             else:
                 args = (i.path, f, i.source) if i.frames > 1 else (i.path,)
-                self._ask(i, f, hva.erased_picture, args, i.keep)
+                self._ask(i, f, hva.erased_picture, args, i.keep, (), i.about['white'])
 
     def _ask(self, item, frame, work, *args):
         key = id(item), frame
