@@ -19,6 +19,7 @@ import gzip
 import os
 import re
 import struct
+import time
 import warnings
 
 import numpy as np
@@ -475,7 +476,7 @@ class _Reader:
         return data
 
 
-def _write(path, volumes, step, stop, run):
+def _write(path, volumes, step, stop, run, tell=lambda: None):
     """Write one file.  Raises OSError for trouble with it, ValueError or
     whatever pydicom has for trouble with the images."""
     code, kind, slope, inter = _number_type(volumes)
@@ -490,6 +491,7 @@ def _write(path, volumes, step, stop, run):
                 for im in volume:
                     if stop and os.path.exists(stop):
                         raise Stopped
+                    tell()
                     try:
                         data = read(im)
                     except OSError as exc:          # the source's trouble, not the copy's
@@ -570,10 +572,34 @@ def _describe(ds, name, volumes, step):
     return row
 
 
+def _teller(job, n_files):
+    """A series can take a minute.  -> tell(images=None), to be called for each
+    header read and again for each image written: now and then it writes down
+    how many of the files that amounts to, for whoever shows the progress."""
+    done, whole, last = 0, 2 * n_files, time.monotonic()
+
+    def tell(images=None):
+        nonlocal done, whole, last
+        if images is not None:                # known when the headers have been read
+            whole = n_files + images
+            return
+        done += 1
+        if job.get('pace') and time.monotonic() - last > 0.25:
+            last = time.monotonic()
+            try:
+                with open(f"{job['pace']}{os.getpid()}", 'w') as f:
+                    f.write(str(n_files * done // whole))
+            except OSError:
+                pass
+    return tell
+
+
 def convert_series(job, items):
     """One worker task.  items: series, as (paths, where its files go without
     '.nii.gz').  job: 'stop' (a file that exists once the user wants to stop),
-    'run' (hv_collection.RUN of the program).
+    'run' (hv_collection.RUN of the program),
+    'pace' (optional: a path; this process writes to it, with its number at the
+    end, how many files of the series under way are done).
 
     -> ([(rows for the table, [(reason, number of images)]) per series], None
     or (errno, text) of the trouble with the destination that ended it early).
@@ -589,17 +615,22 @@ def convert_series(job, items):
                 return out, None
             except OSError as exc:
                 return out, (exc.errno, exc.strerror or type(exc).__name__)
+            finally:
+                if job.get('pace'):
+                    hvc.remove_quietly(f"{job['pace']}{os.getpid()}")
     return out, None
 
 
 def _one_series(paths, base, job):
     images, left, head = [], {}, None
+    tell = _teller(job, len(paths))
 
     def leave(reason, n):
         left[reason] = left.get(reason, 0) + n
     for path in paths:
         if job['stop'] and os.path.exists(job['stop']):
             raise Stopped
+        tell()
         try:
             ds = pydicom.dcmread(path, stop_before_pixels=True, force=True)
             images += _images_of(path, ds)
@@ -612,6 +643,7 @@ def _one_series(paths, base, job):
         head = ds if head is None else head
     if not images:
         return [], list(left.items())
+    tell(len(images))
     silent = str(head.get('Manufacturer', '')).upper().startswith(('TOSHIBA', 'CANON'))
     if silent and any(im.b for im in images):
         for im in images:                     # they do not mention that b is 0
@@ -636,7 +668,8 @@ def _one_series(paths, base, job):
             n += 1
         names.add(name)
         try:
-            _write(os.path.join(folder, name + '.nii.gz'), volumes, step, job['stop'], job['run'])
+            _write(os.path.join(folder, name + '.nii.gz'), volumes, step, job['stop'], job['run'],
+                   tell)
             _write_gradients(os.path.join(folder, name), volumes)
         except (OSError, Stopped):
             for name in names:
