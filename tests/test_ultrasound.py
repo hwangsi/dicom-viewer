@@ -13,6 +13,7 @@ from unittest import mock
 
 import numpy as np
 import pydicom
+from pydicom.data import get_testdata_file
 from pydicom.dataset import Dataset
 from pydicom.sequence import Sequence
 from pydicom.uid import (
@@ -356,6 +357,7 @@ class Distances(unittest.TestCase):
 
     def scale(self, p1, p2, *regions, **tags):
         ds = Dataset()
+        ds.Rows, ds.Columns = 450, 900
         if regions:
             ds.SequenceOfUltrasoundRegions = Sequence(regions)
         for name, value in tags.items():
@@ -415,6 +417,19 @@ class Distances(unittest.TestCase):
         broken = self.B_MODE()
         del broken.RegionLocationMaxX1
         self.assertEqual(self.scale((60, 110), (400, 480), broken), self.NONE)
+
+    def test_regions_of_the_image_before_it_was_made_smaller(self):
+        points = (60, 110), (200, 300)
+        bar = region(850, 50, 899, 449, form=5, units=(0, 0))
+        self.assertNotEqual(self.scale(*points, self.B_MODE(), bar), self.NONE)
+        for size in (dict(Rows=225, Columns=450), dict(Rows=448), dict(Columns=498)):
+            self.assertEqual(self.scale(*points, self.B_MODE(), **size), self.NONE, size)
+        self.assertEqual(self.scale(*points, self.B_MODE(), bar, Columns=800), self.NONE)   # another one tells
+        # Some devices write the first pixel that is not in it.
+        self.assertNotEqual(self.scale(*points, region(100, 50, 900, 450), bar), self.NONE)
+        sample = get_testdata_file('examples_ybr_color.dcm', read=True, download=False)
+        if sample is not None:                       # 320 x 240, with the regions of 640 x 480
+            self.assertEqual(hd.scale_between(sample, (100, 100), (100, 200)), self.NONE)
 
     def test_without_regions_as_before(self):
         self.assertEqual(self.scale((0, 0), (5, 5), PixelSpacing=[0.8, 0.9]), (0.8, 0.9))

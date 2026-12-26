@@ -421,7 +421,7 @@ def scale_between(ds, p1, p2):
     of an image, or (None, None) if that is not certain."""
     regions = ds.get('SequenceOfUltrasoundRegions')
     if regions:
-        return _ultrasound_scale(regions, p1, p2)
+        return _ultrasound_scale(regions, p1, p2, _number(ds.get('Rows')), _number(ds.get('Columns')))
     spacing = ds.get('PixelSpacing')
     if spacing is not None and not isinstance(spacing, (str, bytes)) and hasattr(spacing, '__len__') \
             and len(spacing) == 2:
@@ -431,18 +431,22 @@ def scale_between(ds, p1, p2):
     return None, None
 
 
-def _ultrasound_scale(regions, p1, p2):
+def _ultrasound_scale(regions, p1, p2, rows, columns):
     """An ultrasound image is a screen: the picture, a colour bar, perhaps a
     second picture or a spectrum, each in a region with a scale of its own.
     There is a distance only between two points of one two-dimensional region
     in centimetres.  Where regions overlap, the pixels are those of the regions
-    with priority; these have to agree."""
+    with priority; these have to agree.  Regions that reach out of the image are
+    those of a larger one: it was made smaller or cut when it was sent on, and
+    nobody changed them."""
     touched = {False: [], True: []}                # by "low priority"
     for r in regions:
         box = [_number(r.get(f'RegionLocation{k}')) for k in ('MinX0', 'MinY0', 'MaxX1', 'MaxY1')]
         if None in box:
             continue
         x0, y0, x1, y1 = box
+        if not (rows and columns and x1 <= columns and y1 <= rows):
+            return None, None
         inside = [y0 <= row <= y1 + 1 and x0 <= col <= x1 + 1 for row, col in (p1, p2)]
         if not any(inside):
             continue

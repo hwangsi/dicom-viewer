@@ -38,7 +38,7 @@ v4.8.0 (2026-12-26) — 컬러 영상, 다중 프레임과 클립 재생, 초음
 1단계(헤더 스캔)가 성공한 뒤에야 들어갈 탭을 정하고 화면을 바꾼다 — 그때까지 사용자는 보던 화면을 그대로 본다. `source`가 이미 열린 탭과 같고 파일 수도 같으면 다시 읽지 않고 그 탭으로 간다.
 라이브러리에서 스터디를 열 때는 색인이 준 파일 목록으로 `_load_candidates`를 바로 부른다 (0단계 없음).
 
-### 0단계 — 후보 파일 수집 (`_collect_dicom_candidates`, hv_dicom.py:482)
+### 0단계 — 후보 파일 수집 (`_collect_dicom_candidates`, hv_dicom.py:486)
 - `os.walk` 한 번으로 수집, 확장자는 대소문자 무시 비교
   - 예전 `rglob("*.dcm") + rglob("*.DCM")`는 Windows(대소문자 무시 glob)에서 모든 파일을 두 번 잡았음 → 스캔 2배 + 슬라이스 중복
 - `.dcm`이 있으면 `.dcm`만, 없으면 `_NON_DICOM_EXTS`/`_NON_DICOM_NAMES`(exe, dll, inf, html, DICOMDIR 등)를 뺀 전체
@@ -105,6 +105,7 @@ v4.8.0 (2026-12-26) — 컬러 영상, 다중 프레임과 클립 재생, 초음
 
 ### 거리 (`scale_between`)
 - 두 점마다 축척을 묻는다. `SequenceOfUltrasoundRegions`가 있으면 `PixelSpacing`은 보지 않는다. 두 점이 단위가 cm인 같은 2D 영역(RegionSpatialFormat 1) 안에 있어야 하고, 겹친 영역은 우선순위 비트로 고르며, 같은 우선순위끼리 축척이 다르면 모르는 것으로 한다
+- 영역이 하나라도 영상 밖으로 나가면(끝 좌표가 행·열 수보다 크면) 모두 믿지 않는다: 보낼 때 줄이거나 자른 영상에 원래 크기의 좌표가 남은 것이다. pydicom의 공개 견본 `examples_ybr_color.dcm`(320×240에 640×480의 영역)이 그렇다. 줄였는데도 영역이 영상 안에 드는 파일은 알아볼 방법이 없다
 - `(None, None)`이면 화면은 px다. **확실하지 않을 때 mm를 내주는 쪽으로 고치지 말 것**
 
 ## 사용자 데이터 경로 (`_app_data_dir`, line 168)
@@ -178,8 +179,8 @@ v4.8.0 (2026-12-26) — 컬러 영상, 다중 프레임과 클립 재생, 초음
 | `images_of()` / `_frames_of()` / `image_starts()` / `image_key()` | hv_dicom.py:191 / 200 / 222 / 227 | 파일 하나를 넘겨 볼 항목들로 / 프레임별 헤더 / 영상이 시작하는 자리 / 영상 하나를 가리키는 키 |
 | `_read_frame()` / `windowed()` | hv_dicom.py:287 / 379 | 프레임 하나만 읽기 / W/L을 적용한 화면 값 |
 | `scale_between()` | hv_dicom.py:419 | 두 점 사이에서 통하는 mm/화소, 모르면 (None, None) |
-| `_collect_dicom_candidates()` | hv_dicom.py:482 | 후보 파일 수집 |
-| `_tag()` / `_fmt_date()` | hv_dicom.py:551 / 575 | 태그 값 → 표시용 문자열 (한글 인코딩 처리) |
+| `_collect_dicom_candidates()` | hv_dicom.py:486 | 후보 파일 수집 |
+| `_tag()` / `_fmt_date()` | hv_dicom.py:555 / 579 | 태그 값 → 표시용 문자열 (한글 인코딩 처리) |
 | `_get_pool()` / `_ensure_pool_warm()` / `_trim_idle_pool()` | 83~ | 워커 풀 생성 / 미리 띄우기 / 유휴 종료 |
 | `_discard_pool_if()` | 135 | 라이브러리 스캐너가 쓰던 풀이 깨졌을 때만 버림 |
 | `_app_data_dir()` / `_local_data_dir()` | 168 / 179 | 설정·로그 폴더 / 색인·썸네일 폴더 |
