@@ -9,9 +9,10 @@ import pickle
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from unittest import mock
@@ -30,6 +31,7 @@ try:
 except ImportError:
     HAVE_QT = False
 
+import numpy as np                                                       # noqa: E402
 import hv_dicom as hd                                                    # noqa: E402
 from make_dicom import QUARTERS, region, us_frame, write_file, write_us  # noqa: E402
 from test_jpeg import jpeg                                              # noqa: E402
@@ -344,7 +346,7 @@ class ClipTests(unittest.TestCase):
         self.addCleanup(elsewhere.shutdown)
         workers = mock.Mock(submit=mock.Mock(side_effect=lambda f, *args: elsewhere.submit(
             f, *pickle.loads(pickle.dumps(args)))))
-        with mock.patch.object(dv, '_POOL', workers):
+        with mock.patch.object(dv, '_POOL', workers), mock.patch.object(dv, '_ensure_pool_warm'):
             panel = self.open('rle')[0]
             panel._navigate_slice(-9, images=True)
             workers.submit.reset_mock()
@@ -372,15 +374,49 @@ class ClipTests(unittest.TestCase):
                 workers.submit.assert_not_called()
 
     def test_the_workers_are_called_for_a_slow_clip(self):
-        with mock.patch.object(dv, '_ensure_pool_warm') as warm:
+        """Whenever something is to be read: they go home after a few idle minutes."""
+        with mock.patch.object(dv, '_ensure_pool_warm') as warm, mock.patch.object(dv, '_POOL', None):
             for how, called in (({}, False), (dict(compress=RLELossless), True)):
+                def was_called():
+                    self.pump(0.02)
+                    self.assertEqual(warm.called, called)
+                    warm.reset_mock()
+                    panel._reset_pixel_cache()
+                panel = self.clip(folder='slow' if called else 'us', frames=60, **how)
+                was_called()                                    # opened
+                panel._navigate_slice(1)
+                was_called()                                    # paged with the wheel
+                panel.player.start()
+                was_called()
+                self.win._show_library(True)
+                self.pump(0.05)
+                panel._reset_pixel_cache()
                 warm.reset_mock()
-                panel = self.clip(folder='slow' if called else 'us', **how)
-                self.assertEqual(warm.called, called)
+                self.win._show_library(False)                   # back again: it goes on playing
+                was_called()
+                panel.player.stop()
+                for k in range(60):
+                    panel._pixel_cache[k] = panel._get_pixel(0)
                 warm.reset_mock()
                 panel.player.start()
-                self.assertEqual(warm.called, called)
+                self.pump(0.05)
+                warm.assert_not_called()                        # nothing to read
                 panel.player.stop()
+
+    def test_paging_does_not_wait_for_workers_that_are_starting(self):
+        for how, waits in ((dict(compress=RLELossless), False), ({}, True)):
+            panel = self.clip(folder='us' if waits else 'slow', **how)
+            panel._reset_pixel_cache()
+            late = Future()
+            late.set_running_or_notify_cancel()
+            timer = threading.Timer(0.8, late.set_result, [np.zeros((4, 4), np.float32)])
+            timer.start()
+            self.addCleanup(timer.join)
+            panel._prefetch[5] = late
+            begin = time.perf_counter()
+            arr = panel._get_pixel(5)
+            self.assertEqual(time.perf_counter() - begin > 0.75, waits)     # a disk that takes long is waited for
+            self.assertEqual(arr.shape == (4, 4), waits)
 
     def test_the_viewer_decodes_jpeg_with_qt(self):
         self.assertEqual(get_decoder(JPEGBaseline8Bit).available_plugins, ('hv_jpeg',))

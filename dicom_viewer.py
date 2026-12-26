@@ -1508,8 +1508,6 @@ class _ClipPlayer(QObject):
         if clip is None or self.panel._raw_pix is None:
             return False
         self.on = True
-        if is_slow(self.panel._get_ds()):
-            _ensure_pool_warm()         # (should they have gone home meanwhile)
         self._holds.discard('seek')     # (should the end of a drag have been missed)
         self._go_on()
         self.panel._clip_bar.update()
@@ -1760,8 +1758,6 @@ class DicomPanel(QWidget):
         self.player.stop()
         self.series        = file_header_pairs
         self._index_images()
-        if any(is_clip(self.series[i][1]) and is_slow(self.series[i][1]) for i in self._starts):
-            _ensure_pool_warm()    # they will be needed: see _read_ahead
         self._reset_pixel_cache()
         if start_idx is not None:
             self.idx = max(0, min(len(file_header_pairs) - 1, start_idx))
@@ -1877,8 +1873,10 @@ class DicomPanel(QWidget):
         arr = None
         fut = self._prefetch.pop(idx, None)
         if fut is not None and not fut.cancel():   # already running or done
+            # (Workers that are just being started may take seconds to begin.)
+            ds = self.series[idx][1]
             try:
-                arr = fut.result()
+                arr = fut.result(timeout=0.4 if is_clip(ds) and is_slow(ds) else None)
             except Exception:
                 arr = None
         if arr is None:
@@ -1962,13 +1960,17 @@ class DicomPanel(QWidget):
 
         RLE and the kinds of JPEG that Qt does not know take long to decode and
         keep the whole program waiting (a frame of JPEG 2000 a quarter of a
-        second): in a clip that is work for the worker processes."""
+        second): in a clip that is work for the worker processes.  They are
+        called here and nowhere else, as they go home after a while: a clip may
+        go on playing long after it was opened, when its tab comes back."""
         args = _pixel_args(self.series[idx])
-        if self.clip_range() is not None and is_slow(self.series[idx][1]) and _pool_running():
-            try:
-                return _get_pool().submit(_read_pixel_array, *args)
-            except RuntimeError:             # a worker has died
-                _discard_pool()
+        if self.clip_range() is not None and is_slow(self.series[idx][1]):
+            _ensure_pool_warm()
+            if _pool_running():
+                try:
+                    return _get_pool().submit(_read_pixel_array, *args)
+                except RuntimeError:         # a worker has died
+                    _discard_pool()
         return _prefetch_pool().submit(_read_pixel_array, *args)
 
     def _schedule_prefetch(self):
