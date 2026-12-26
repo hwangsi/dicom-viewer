@@ -667,7 +667,7 @@ class CollectionPageTests(unittest.TestCase):
             tries.append(path)
             return not any(p.startswith(path + os.sep) for p in reading) and self.trash(path)
         self.page._trash = trash
-        with mock.patch.object(hv_library_ui, '_thumbnail_gray8', slow_thumbnail):
+        with mock.patch.object(hv_library_ui, '_thumbnail', slow_thumbnail):
             for moved_on in (False, True):      # still selected; another one selected since
                 shutil.rmtree(os.path.join(self.tmp, 'thumbs'), ignore_errors=True)
                 del read[:], tries[:]

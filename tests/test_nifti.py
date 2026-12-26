@@ -9,6 +9,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 
@@ -497,6 +498,24 @@ class Job(NiftiCase):
                 self.job, [(first, os.path.join(self.out, 'a')), (second, os.path.join(self.out, 'b'))])
         self.assertEqual((len(results), trouble), (1, None))
         self.assertEqual(os.listdir(self.out), ['a.nii.gz'])
+
+    def test_says_how_far_it_is(self):
+        self.job['pace'] = os.path.join(self.tmp, 'pace-')
+        read, said = hv_nifti._Reader.__call__, []
+
+        def slowly(reader, im):
+            time.sleep(0.1)
+            for name in os.listdir(self.tmp):
+                if name.startswith('pace-'):
+                    with open(os.path.join(self.tmp, name)) as f:
+                        said.append(int(f.read()))
+            return read(reader, im)
+        with unittest.mock.patch.object(hv_nifti._Reader, '__call__', slowly):
+            self.convert(stack(8))
+        self.assertGreater(len(set(said)), 1)
+        self.assertEqual(said, sorted(said))
+        self.assertLessEqual(said[-1], 8)
+        self.assertFalse([n for n in os.listdir(self.tmp) if n.startswith('pace-')])   # it is finished
 
     def test_trouble_with_the_destination(self):
         """Told apart from trouble with the images, without the path."""

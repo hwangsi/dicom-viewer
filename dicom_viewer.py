@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Hwang Viewer for Radiologic Presentation v4.7.0
+Hwang Viewer for Radiologic Presentation v4.8.0
 ==========================================
 ?ㅼ튂: pip install pydicom pyqt6 numpy pylibjpeg
 
@@ -24,6 +24,7 @@ import time
 import math
 import multiprocessing
 import threading
+from bisect import bisect_right
 import traceback
 import numpy as np
 from pathlib import Path
@@ -38,7 +39,7 @@ except ImportError:
     PYDICOM_OK = False
 
 APP_NAME    = "HwangViewer"
-APP_VERSION = "4.7.0"
+APP_VERSION = "4.8.0"
 
 
 # ─────────────────────────────────────────────────────────────
@@ -47,9 +48,10 @@ APP_VERSION = "4.7.0"
 #  the pool workers and prefetch threads use are unchanged.
 # ─────────────────────────────────────────────────────────────
 from hv_dicom import (
-    _read_dicom_header, _read_dicom_headers, _read_pixel_array,
-    _thumbnail_gray8, _collect_dicom_candidates, _tag, _fmt_date,
-    _end_with_parent,
+    _read_dicom_header, _read_dicom_headers, _read_pixel_array, _pixel_args,
+    _thumbnail, _collect_dicom_candidates, _tag, _fmt_date,
+    _end_with_parent, images_of, image_starts, image_key, is_clip, is_colour, is_slow, is_video,
+    header_window, windowed, luminance, scale_between, AS_STORED,
 )
 
 
@@ -139,8 +141,8 @@ def _discard_pool_if(pool):
         _discard_pool()
 
 
-# Pixel prefetch for smooth scrolling.  Threads are enough here: the pixel
-# decoders (openjpeg, libjpeg, numpy) release the GIL while they work.
+# Pixel prefetch for smooth scrolling.  Threads do for most images; some
+# decoders do not release the GIL, which matters for clips: see _read_ahead.
 _PREFETCH_POOL = None
 _prefetch_reads = set()     # futures not finished yet, also those no panel wants any more
 
@@ -304,7 +306,7 @@ try:
         QFont, QFontMetrics, QPalette, QAction, QKeySequence, QCursor, QIcon
     )
     from hv_library import Library, PORTABLE_NAME, _person_name
-    from hv_library_ui import LibraryPage, STRINGS as _LIBRARY_STRINGS
+    from hv_library_ui import LibraryPage, as_image, STRINGS as _LIBRARY_STRINGS
     PYQT_OK = True
 except ImportError:
     PYQT_OK = False
@@ -364,6 +366,8 @@ _SHORTCUTS_HTML = {
 <tr><td><b>Ctrl+3</b></td><td>3 × 3</td></tr>
 <tr><td colspan='2' style='color:#888;'>그 외 1×2, 1×3, 2×1, 2×3, 3×1, 3×2 — View → Layout 메뉴</td></tr>
 <tr><td><b>Space</b></td><td>활성 패널 1×1 ↔ 직전 multi 토글</td></tr>
+<tr><td><b>S</b></td><td>클립(다중 프레임 영상) 재생 / 정지</td></tr>
+<tr><td><b>PgUp / PgDn</b></td><td>이전 / 다음 영상 (클립은 하나로 셈)</td></tr>
 </table>
 <h3>🖼️ Display</h3>
 <table cellpadding='4'>
@@ -438,6 +442,8 @@ Smooth: 1px per 4px mouse</span></td></tr>
 <tr><td><b>Ctrl+3</b></td><td>3 × 3</td></tr>
 <tr><td colspan='2' style='color:#888;'>Others: 1×2, 1×3, 2×1, 2×3, 3×1, 3×2 — View → Layout</td></tr>
 <tr><td><b>Space</b></td><td>Toggle active panel 1×1 ↔ multi</td></tr>
+<tr><td><b>S</b></td><td>Play / stop a clip (multi-frame image)</td></tr>
+<tr><td><b>PgUp / PgDn</b></td><td>Previous / next image (a clip counts as one)</td></tr>
 </table>
 <h3>🖼️ Display</h3>
 <table cellpadding='4'>
@@ -502,6 +508,8 @@ Suave: 1px por cada 4px de ratón</span></td></tr>
 <tr><td><b>Ctrl+3</b></td><td>3 × 3</td></tr>
 <tr><td colspan='2' style='color:#888;'>Otros: 1×2, 1×3, 2×1, 2×3, 3×1, 3×2 — View → Layout</td></tr>
 <tr><td><b>Space</b></td><td>Alternar panel activo 1×1 ↔ multi</td></tr>
+<tr><td><b>S</b></td><td>Reproducir / detener un clip (imagen multicuadro)</td></tr>
+<tr><td><b>PgUp / PgDn</b></td><td>Imagen anterior / siguiente (un clip cuenta como una)</td></tr>
 </table>
 <h3>🖼️ Display</h3>
 <table cellpadding='4'>
@@ -568,6 +576,8 @@ Suave: 1px por cada 4px de ratón</span></td></tr>
 <tr><td><b>Ctrl+3</b></td><td>3 × 3</td></tr>
 <tr><td colspan='2' style='color:#888;'>その他: 1×2, 1×3, 2×1, 2×3, 3×1, 3×2 — View → Layout</td></tr>
 <tr><td><b>Space</b></td><td>アクティブパネル 1×1 ↔ マルチ 切替</td></tr>
+<tr><td><b>S</b></td><td>クリップ（マルチフレーム画像）の再生 / 停止</td></tr>
+<tr><td><b>PgUp / PgDn</b></td><td>前 / 次の画像（クリップは 1 枚と数える）</td></tr>
 </table>
 <h3>🖼️ Display</h3>
 <table cellpadding='4'>
@@ -634,6 +644,8 @@ Suave: 1px por cada 4px de ratón</span></td></tr>
 <tr><td><b>Ctrl+3</b></td><td>3 × 3</td></tr>
 <tr><td colspan='2' style='color:#888;'>其他: 1×2, 1×3, 2×1, 2×3, 3×1, 3×2 — View → Layout</td></tr>
 <tr><td><b>Space</b></td><td>切换活动面板 1×1 ↔ 多面板</td></tr>
+<tr><td><b>S</b></td><td>播放 / 停止片段（多帧图像）</td></tr>
+<tr><td><b>PgUp / PgDn</b></td><td>上一幅 / 下一幅图像（片段算作一幅）</td></tr>
 </table>
 <h3>🖼️ Display</h3>
 <table cellpadding='4'>
@@ -669,6 +681,10 @@ Suave: 1px por cada 4px de ratón</span></td></tr>
 _TRANSLATIONS = {
     'ko': {
         'panel_placeholder':    "시리즈 목록에서 더블클릭\n또는 파일/폴더를 여기에 드롭",
+        'panel_video':          "동영상 압축(MPEG·H.264)으로 저장된 영상이라\n이 뷰어에서 열 수 없습니다",
+        'panel_unreadable':     "이 영상은 읽을 수 없습니다",
+        'clip_tip':             "재생 / 정지 (S), 끌어서 이동",
+        'status_no_clip':       "활성 패널에 재생할 클립이 없습니다",
         'area_select_hint':     "✂️  영역을 좌클릭 드래그로 선택하세요  (Esc 취소)",
         'sidebar_tip':          "  더블클릭 → 활성 패널 로드  |  ▲ ▼ 휠로 스크롤",
         'status_initial':       "File 메뉴 또는 드래그&드롭으로 DICOM 폴더 열기  |  T: 태그  R: 리셋  Ctrl+C: 복사",
@@ -731,6 +747,10 @@ _TRANSLATIONS = {
     },
     'en': {
         'panel_placeholder':    "Double-click in series list\nor drop file / folder here",
+        'panel_video':          "This image is stored as compressed video (MPEG, H.264),\nwhich this viewer cannot open",
+        'panel_unreadable':     "This image cannot be read",
+        'clip_tip':             "Play / stop (S), drag to move",
+        'status_no_clip':       "No clip to play in the active panel",
         'area_select_hint':     "✂️  Click and drag to select area  (Esc to cancel)",
         'sidebar_tip':          "  Double-click → load to active panel  |  ▲ ▼ scroll",
         'status_initial':       "Open DICOM folder via File menu or drag & drop  |  T: Tags  R: Reset  Ctrl+C: Copy",
@@ -793,6 +813,10 @@ _TRANSLATIONS = {
     },
     'es': {
         'panel_placeholder':    "Doble clic en la lista de series\no arrastre archivo/carpeta aquí",
+        'panel_video':          "Esta imagen está guardada como vídeo comprimido (MPEG, H.264)\ny este visor no puede abrirla",
+        'panel_unreadable':     "No se puede leer esta imagen",
+        'clip_tip':             "Reproducir / detener (S), arrastrar para mover",
+        'status_no_clip':       "No hay ningún clip en el panel activo",
         'area_select_hint':     "✂️  Arrastre para seleccionar área  (Esc para cancelar)",
         'sidebar_tip':          "  Doble clic → cargar en panel activo  |  ▲ ▼ desplazar",
         'status_initial':       "Abrir carpeta DICOM desde menú Archivo o arrastrar y soltar  |  T: Etiquetas  R: Reset  Ctrl+C: Copiar",
@@ -855,6 +879,10 @@ _TRANSLATIONS = {
     },
     'ja': {
         'panel_placeholder':    "シリーズ一覧でダブルクリック\nまたはファイル/フォルダをドロップ",
+        'panel_video':          "動画圧縮（MPEG・H.264）で保存された画像のため\nこのビューアでは開けません",
+        'panel_unreadable':     "この画像は読み込めません",
+        'clip_tip':             "再生 / 停止 (S)、ドラッグで移動",
+        'status_no_clip':       "アクティブパネルに再生できるクリップがありません",
         'area_select_hint':     "✂️  ドラッグで領域を選択  (Esc でキャンセル)",
         'sidebar_tip':          "  ダブルクリック → アクティブパネルに読み込む  |  ▲ ▼ スクロール",
         'status_initial':       "Fileメニューまたはドラッグ&ドロップでDICOMフォルダを開く  |  T: タグ  R: リセット  Ctrl+C: コピー",
@@ -917,6 +945,10 @@ _TRANSLATIONS = {
     },
     'zh': {
         'panel_placeholder':    "双击系列列表\n或将文件/文件夹拖放至此",
+        'panel_video':          "此图像以视频压缩格式（MPEG、H.264）存储，\n本查看器无法打开",
+        'panel_unreadable':     "无法读取此图像",
+        'clip_tip':             "播放 / 停止 (S)，拖动可移动",
+        'status_no_clip':       "活动面板中没有可播放的片段",
         'area_select_hint':     "✂️  拖动鼠标选择区域  (Esc 取消)",
         'sidebar_tip':          "  双击 → 加载到活动面板  |  ▲ ▼ 滚动",
         'status_initial':       "通过File菜单或拖放方式打开DICOM文件夹  |  T: 标签  R: 重置  Ctrl+C: 复制",
@@ -1083,6 +1115,9 @@ def build_overlay(ds, idx, total, hiding=False):
 
     # ?섎떒 醫????щ씪?댁뒪
     bot_left = [f"Img {idx+1} / {total}"]
+    if is_clip(ds):
+        rate = f"   {ds.rate:.3g} fps" if ds.rate else ''
+        bot_left.append(f"Frame {ds.frame+1} / {ds.frames}{rate}")
     sl = _tag(ds, 'SliceLocation', '')
     if sl:
         bot_left.append(f"Loc {float(sl):.1f} mm")
@@ -1090,8 +1125,9 @@ def build_overlay(ds, idx, total, hiding=False):
     if st:
         bot_left.append(f"Thick {st} mm")
     try:
-        sp = ds.PixelSpacing
-        bot_left.append(f"Pixel {float(sp[0]):.2f} x {float(sp[1]):.2f} mm")
+        if not ds.get('SequenceOfUltrasoundRegions'):     # (each region has a scale of its own)
+            sp = ds.PixelSpacing
+            bot_left.append(f"Pixel {float(sp[0]):.2f} x {float(sp[1]):.2f} mm")
     except Exception:
         pass
     r = _tag(ds, 'Rows', ''); c = _tag(ds, 'Columns', '')
@@ -1165,6 +1201,19 @@ def _find_best_slice(pairs, world):
         except Exception:
             continue
     return best_i
+
+
+def _of_each(series, look_up):
+    """[look_up(header), ...] for a series.  The frames of a clip share the
+    answer: there can be thousands of them."""
+    out, clip, value = [], None, None
+    for _path, ds in series:
+        if not is_clip(ds):
+            value = look_up(ds)
+        elif ds.ds is not clip:
+            clip, value = ds.ds, look_up(ds)
+        out.append(value)
+    return out
 
 
 def _get_bvalue(ds):
@@ -1308,10 +1357,12 @@ class GroupSyncManager:
 
     # ?? broadcast methods ????????????????????????????????????
 
-    def broadcast_scroll(self, src, delta=0):
+    def broadcast_scroll(self, src, delta=0, images=False):
+        """images: delta counts images (a clip is one), not slices and frames."""
         if not self.is_active or self._propagating or src not in self._sync_set:
             return
-        world = self._src_world(src)
+        # The frames of a clip are all in one place: go by the number of steps.
+        world = None if is_clip(src._get_ds()) else self._src_world(src)
         src_normal = src._series_normal
         self._propagating = True
         try:
@@ -1326,7 +1377,7 @@ class GroupSyncManager:
                 if same_plane and world is not None:
                     p.sync_scroll_to_world(world)
                 elif delta:
-                    p.sync_scroll_delta(delta)
+                    p.sync_scroll_delta(delta, images)
         finally:
             self._propagating = False
 
@@ -1428,6 +1479,201 @@ class AutoSizeLabel(QLabel):
             self._refreshing = False
 
 
+# ─────────────────────────────────────────────────────────────
+#  Playing a clip (multi-frame image)
+# ─────────────────────────────────────────────────────────────
+class _ClipPlayer(QObject):
+    """Plays the clip a panel shows, round and round, at the recorded rate.
+
+    Only decoded frames are shown, so the window never waits for one.  If
+    drawing cannot keep up, frames are left out and the speed is kept; if
+    decoding cannot keep up, it plays more slowly and shows every frame."""
+
+    DEFAULT_RATE = 15.0         # for files that do not say
+
+    def __init__(self, panel):
+        super().__init__(panel)
+        self.panel = panel
+        self.on = False         # the user has started it (it may be on hold)
+        self._holds = set()
+        self._due = 0.0         # when the next frame is to be shown
+        self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._tick)
+
+    def start(self):
+        """-> whether there is something to play."""
+        clip = self.panel.clip_range()
+        if clip is None or self.panel._raw_pix is None:
+            return False
+        self.on = True
+        self._holds.discard('seek')     # (should the end of a drag have been missed)
+        self._go_on()
+        self.panel._clip_bar.update()
+        return True
+
+    def stop(self):
+        if self.on:
+            self.on = False
+            self._timer.stop()
+            self.panel._clip_bar.update()
+
+    def toggle(self):
+        if self.on:
+            self.stop()
+        else:
+            self.start()
+
+    def hold(self, why):
+        """Stand still until release(why)."""
+        self._holds.add(why)
+        self._timer.stop()
+
+    def release(self, why):
+        self._holds.discard(why)
+        self._go_on()
+
+    def _rate(self):
+        return getattr(self.panel._get_ds(), 'rate', None) or self.DEFAULT_RATE
+
+    def _go_on(self):
+        if self.on and not self._holds:
+            self.panel._schedule_prefetch()
+            self._due = time.perf_counter() + 1.0 / self._rate()
+            self._wait()
+
+    def _wait(self):
+        # At least a few ms: mouse and keyboard get their turn on a slow computer too.
+        self._timer.start(max(4, math.ceil((self._due - time.perf_counter()) * 1000)))
+
+    def _tick(self):
+        panel = self.panel
+        clip = panel.clip_range()
+        if clip is None:
+            self.stop()
+            return
+        first, end = clip
+        now, rate = time.perf_counter(), self._rate()
+        late = max(0, int((now - self._due) * rate))        # frames whose time has passed as well
+        for step in range(min(1 + late, end - first - 1), 0, -1):
+            idx = first + (panel.idx - first + step) % (end - first)
+            if panel.is_ready(idx):
+                self._due += step / rate
+                if self._due < now:
+                    self._due = now
+                panel.show_frame(idx)
+                break
+        else:
+            panel._schedule_prefetch()
+            self._due = now                                 # not decoded yet: look again soon
+        self._wait()
+
+
+class _ClipBar(QWidget):
+    """Play button and position, at the bottom of a clip."""
+    _H = 22
+
+    def __init__(self, panel):
+        super().__init__(panel)
+        self.panel = panel
+        self._captured = False      # not in pictures that are copied or saved
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.hide()
+
+    def capture(self, on):
+        """A picture of the panel is about to be taken / has been taken."""
+        self._captured = on
+        if on:
+            self.panel.player.hold('capture')
+        else:
+            self.panel.player.release('capture')
+        self.place()
+
+    def place(self):
+        box = self.panel.letterbox()
+        if (box is None or box.width() < 140 or self._captured or not self.panel.show_tags
+                or self.panel.clip_range() is None):
+            self.hide()
+            return
+        # In the middle; in a small panel beside the text in the corners, or above it.
+        w = max(110, min(340, int(box.width() * 0.4)))
+        left, right, height = self.panel.bottom_text(box.width())
+        x, y = (box.width() - w) // 2, box.height() - self._H - 7
+        room = box.width() - left - right - 16
+        if room >= 90:
+            w = min(w, room)
+            x = max(left + 8, min(x, box.width() - right - 8 - w))
+        else:
+            y = max(0, y - height)
+        self.setGeometry(box.x() + x, box.y() + y, w, self._H)
+        self.setToolTip(tr('clip_tip'))
+        self.show()
+        self.raise_()
+        self.update()
+
+    def _track(self):
+        return self._H + 2, self.width() - self._H - 12         # x, width
+
+    def _seek(self, x):
+        clip = self.panel.clip_range()
+        if clip is not None:
+            left, width = self._track()
+            part = max(0.0, min(1.0, (x - left) / max(1, width)))
+            self.panel.show_frame(clip[0] + round(part * (clip[1] - clip[0] - 1)))
+
+    def mousePressEvent(self, event):
+        event.accept()
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        grid = self.panel.parentWidget()
+        if hasattr(grid, '_activate'):
+            grid._activate(self.panel)
+        if event.position().x() < self._H:
+            self.panel.player.toggle()
+        else:
+            self.panel.player.hold('seek')
+            self._seek(event.position().x())
+
+    def mouseMoveEvent(self, event):
+        event.accept()
+        if 'seek' in self.panel.player._holds:
+            self._seek(event.position().x())
+
+    def mouseReleaseEvent(self, event):
+        event.accept()
+        self.panel.player.release('seek')
+
+    def mouseDoubleClickEvent(self, event):
+        self.mousePressEvent(event)         # not the panel's 1x1 toggle
+
+    def paintEvent(self, event):
+        ds = self.panel._get_ds()
+        if not is_clip(ds):
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, 130))
+        p.drawRoundedRect(self.rect(), 10, 10)
+        p.setBrush(QColor(235, 235, 235))
+        c = self._H // 2
+        if self.panel.player.on:
+            p.drawRect(c - 4, c - 5, 3, 10)
+            p.drawRect(c + 2, c - 5, 3, 10)
+        else:
+            p.drawPolygon([QPoint(c - 3, c - 6), QPoint(c - 3, c + 6), QPoint(c + 6, c)])
+        left, width = self._track()
+        p.setBrush(QColor(110, 110, 110))
+        p.drawRoundedRect(left, c - 1, width, 3, 1, 1)
+        done = int(width * ds.frame / max(1, ds.frames - 1))
+        p.setBrush(QColor(10, 132, 255))
+        p.drawRoundedRect(left, c - 1, done, 3, 1, 1)
+        p.setBrush(QColor(235, 235, 235))
+        p.drawEllipse(QPoint(left + done, c), 5, 5)
+        p.end()
+
+
 # ?????????????????????????????????????????????????????????????
 #  ?⑥씪 DICOM ?⑤꼸
 # ?????????????????????????????????????????????????????????????
@@ -1480,10 +1726,16 @@ class DicomPanel(QWidget):
         # ?ъ슜??Panning offset (P 紐⑤뱶?먯꽌 醫뚰겢由??쒕옒洹몃줈 ?꾩쟻)
         self._pan_offset_x = 0
         self._pan_offset_y = 0
+        self._pan_wanted   = None      # during a drag: without the pull of the edges nearby
         self._annotations = []
         self._ann_drag = None
         self._ann_label_drag = None
         self._ann_item_drag = None
+        self._starts   = []        # where each image of the series begins (a clip is one image)
+        self._grey_idx = None      # first image with more than 256 shades of grey: W/L is for these
+        self.player    = _ClipPlayer(self)
+        self._clip_bar = _ClipBar(self)
+        self._bottom_text = None, None      # see bottom_text()
 
         self.setMinimumSize(200, 200)
         # 諛곌꼍 transparent ??letterbox ?곸뿭??ViewerGrid??寃?뺤씠 鍮꾩튂怨?
@@ -1503,12 +1755,14 @@ class DicomPanel(QWidget):
         file_header_pairs: [(Path, header_ds), ...]
         header_ds ??stop_before_pixels=True 濡??쎌? ?ㅻ뜑 ?꾩슜 ds.
         """
+        self.player.stop()
         self.series        = file_header_pairs
+        self._index_images()
         self._reset_pixel_cache()
         if start_idx is not None:
             self.idx = max(0, min(len(file_header_pairs) - 1, start_idx))
         else:
-            self.idx = max(0, len(file_header_pairs) // 2)
+            self.idx = self._starts[len(self._starts) // 2] if self._starts else 0
         self.zoom = 1.0
         self._auto_wl()
         self.initial_wl = self.wl   # freeze load-time W/L for reset
@@ -1523,8 +1777,54 @@ class DicomPanel(QWidget):
         self._ann_item_drag = None
         self._render()
 
+    def adopt(self, series, idx, wl, ww, zoom, initial_wl, initial_ww, annotations, playing=False):
+        """Go on showing what another panel showed (Space: 1x1 <-> layout)."""
+        self.player.stop()
+        self.series, self.idx = series, idx
+        self.wl, self.ww, self.zoom = wl, ww, zoom
+        self.initial_wl, self.initial_ww = initial_wl, initial_ww
+        self._annotations = annotations[:]
+        self._index_images()
+        self._reset_pixel_cache()
+        self._active_bval_filter = None
+        self._build_dwi_info()
+        self._build_position_cache()
+        self._setup_bvalue_overlay()
+        self._render()
+        if playing:
+            self.player.start()
+
+    def _index_images(self):
+        """Call when self.series changes."""
+        self._starts = image_starts(self.series)
+        self._grey_idx = next((i for i in self._starts if not is_colour(self.series[i][1])
+                               and self.series[i][1].get('BitsStored') != 8), None)
+
+    def _image_no(self, idx=None):
+        """Which image of the series this is, from 0; a clip counts as one."""
+        return bisect_right(self._starts, self.idx if idx is None else idx) - 1
+
+    def clip_range(self):
+        """(first, last + 1) of the frames of the clip on screen, or None."""
+        if not self.series or not is_clip(self._get_ds()):
+            return None
+        first = self.idx - self._get_ds().frame
+        return first, first + self._get_ds().frames
+
+    def show_frame(self, idx):
+        if idx != self.idx:
+            self.idx = idx
+            self._render()
+
+    def is_ready(self, idx):
+        """Whether showing this one will not have to wait for the disk or the decoder."""
+        fut = self._prefetch.get(idx)
+        return idx in self._pixel_cache or (fut is not None and fut.done())
+
     def clear(self):
+        self.player.stop()
         self.series        = []
+        self._index_images()
         self._reset_pixel_cache()
         self._raw_pix = self._disp_pix = None
         self.initial_wl          = None
@@ -1539,6 +1839,7 @@ class DicomPanel(QWidget):
         self._ann_label_drag     = None
         self._ann_item_drag      = None
         self._teardown_bvalue_overlay()
+        self._clip_bar.place()
         self.update()
 
     def _get_ds(self):
@@ -1553,6 +1854,7 @@ class DicomPanel(QWidget):
     _CACHE_MAX_BYTES  = 192 * 1024 * 1024
     _PREFETCH_AHEAD   = 4
     _PREFETCH_BEHIND  = 2
+    _PREFETCH_PLAYING = 8
 
     def _reset_pixel_cache(self):
         """Drop cached pixels and pending prefetches (call when self.series changes)."""
@@ -1571,30 +1873,52 @@ class DicomPanel(QWidget):
         arr = None
         fut = self._prefetch.pop(idx, None)
         if fut is not None and not fut.cancel():   # already running or done
+            # (Workers that are just being started may take seconds to begin.)
+            ds = self.series[idx][1]
             try:
-                arr = fut.result()
+                arr = fut.result(timeout=0.4 if is_clip(ds) and is_slow(ds) else None)
             except Exception:
                 arr = None
         if arr is None:
-            arr = _read_pixel_array(str(self.series[idx][0]))
+            arr = _read_pixel_array(*_pixel_args(self.series[idx]))
         if arr is None:
             return None
         self._cache_put(idx, arr)
         return arr
 
     def _cache_put(self, idx, arr):
-        """Insert, then evict the slices farthest from the current one."""
+        self._pixel_cache[idx] = arr
+        self._trim_cache(idx)
+
+    def _trim_cache(self, keep):
+        """Evict the slices farthest from the current one; while a clip plays,
+        the frames whose turn comes last.  Then the limit includes what is read
+        ahead: there is always some."""
         cache = self._pixel_cache
-        cache[idx] = arr
+        clip = self.clip_range() if self.player.on else None
+        ahead = sum(1 for i in self._prefetch_targets() if i not in cache) if clip else 0
+
+        def distance(k):
+            if clip is None:
+                return abs(k - self.idx)
+            first, end = clip
+            return (k - self.idx) % (end - first) if first <= k < end else len(self.series)
+
         total = sum(a.nbytes for a in cache.values())
-        while len(cache) > 1 and (len(cache) > self._CACHE_MAX_SLICES
+        if ahead:
+            total += ahead * max(a.nbytes for a in cache.values())
+        while len(cache) > 1 and (len(cache) + ahead > self._CACHE_MAX_SLICES
                                   or total > self._CACHE_MAX_BYTES):
-            far = max((k for k in cache if k != idx),
-                      key=lambda k: abs(k - self.idx))
+            far = max((k for k in cache if k != keep), key=distance)
             total -= cache.pop(far).nbytes
 
     def _prefetch_targets(self):
         """Slice indices to read ahead, in navigation order (honours the b-value filter)."""
+        clip = self.clip_range() if self.player.on else None
+        if clip is not None:                       # playing: what comes next, round the end
+            first, end = clip
+            return [first + (self.idx - first + k) % (end - first)
+                    for k in range(1, min(self._PREFETCH_PLAYING, end - first - 1) + 1)]
         last = self._last_render_idx
         direction = -1 if (last is not None and self.idx < last) else 1
         seq = None
@@ -1631,22 +1955,41 @@ class DicomPanel(QWidget):
         self._prefetch_queued = False
         self._schedule_prefetch()
 
+    def _read_ahead(self, idx):
+        """-> Future of the pixels.
+
+        RLE and the kinds of JPEG that Qt does not know take long to decode and
+        keep the whole program waiting (a frame of JPEG 2000 a quarter of a
+        second): in a clip that is work for the worker processes.  They are
+        called here and nowhere else, as they go home after a while: a clip may
+        go on playing long after it was opened, when its tab comes back."""
+        args = _pixel_args(self.series[idx])
+        if self.clip_range() is not None and is_slow(self.series[idx][1]):
+            _ensure_pool_warm()
+            if _pool_running():
+                try:
+                    return _get_pool().submit(_read_pixel_array, *args)
+                except RuntimeError:         # a worker has died
+                    _discard_pool()
+        return _prefetch_pool().submit(_read_pixel_array, *args)
+
     def _schedule_prefetch(self):
-        """Read neighbouring slices in background threads so the next scroll
-        step comes from memory instead of disk + decoder."""
+        """Read neighbouring slices in the background so the next scroll step
+        comes from memory instead of disk + decoder."""
         if not self.series or not self.isVisible():
             return                 # nothing to read ahead for a tab in the background
+        if self.player.on and self._pixel_cache:
+            self._trim_cache(self.idx)
         wanted = self._prefetch_targets()
         self._last_render_idx = self.idx
         keep = set(wanted)
         for i in [i for i in self._prefetch if i not in keep]:
             self._prefetch.pop(i).cancel()   # a running read just finishes unused
         try:
-            pool = _prefetch_pool()
             for i in wanted:
                 if i in self._pixel_cache or i in self._prefetch:
                     continue
-                fut = pool.submit(_read_pixel_array, str(self.series[i][0]))
+                fut = self._read_ahead(i)
                 self._prefetch[i] = fut
                 _prefetch_reads.add(fut)
                 fut.add_done_callback(_prefetch_reads.discard)
@@ -1654,86 +1997,67 @@ class DicomPanel(QWidget):
             pass
 
     def _auto_wl(self):
+        """The window to begin with.  In a series that has both, it is that of the
+        CT or MR images: the colour ones are shown as they are."""
         if not self.series:
             return
-        ds = self._get_ds()
-        if ds is None:
-            return
-        try:
-            wc = ds.WindowCenter
-            ww = ds.WindowWidth
-            if hasattr(wc, '__iter__'):
-                wc, ww = wc[0], ww[0]
-            self.wl = float(wc)
-            self.ww = float(ww)
-            return
-        except Exception:
-            pass
-        arr = self._get_pixel(self.idx)
-        if arr is not None:
+        idx = self.idx
+        if self._grey_idx is not None and is_colour(self.series[idx][1]):
+            idx = self._grey_idx
+        window = header_window(self.series[idx][1])
+        if window is None:
+            arr = self._get_pixel(idx)
+            if arr is None:
+                return
             p5, p95 = np.percentile(arr, [5, 95])
-            self.wl  = float((p5 + p95) / 2)
-            self.ww  = max(1.0, float(p95 - p5))
+            window = float((p5 + p95) / 2), max(1.0, float(p95 - p5))
+        self.wl, self.ww = window
 
     def _get_array(self):
         return self._get_pixel(self.idx)
 
-    def _apply_wl(self, arr):
-        lo = self.wl - self.ww / 2
-        hi = self.wl + self.ww / 2
-        return ((np.clip(arr, lo, hi) - lo) / (hi - lo) * 255).astype(np.uint8)
+    def _window_applies(self):
+        return self._grey_idx is None or not is_colour(self._get_ds())
 
-    # ?? ?뚮뜑留????????????????????????????????????????????????
+    # ── Rendering ─────────────────────────────────────────────
     def _render(self):
         try:
             arr = self._get_array()
             if arr is None:
-                self._raw_pix = self._disp_pix = None
-                self.update()
+                self._blank()
                 return
-
-            # ?ㅼ콈??/ ?ㅽ봽?덉엫 泥섎━ ??_apply_wl ?꾩뿉 2D濡?異뺤냼
-            # 1) 3D?몃뜲 (frames, H, W) ?먮뒗 (H, W, channels) ?뺥깭?????덉쓬
-            if arr.ndim == 3:
-                # (H, W, 3 or 4) ??洹몃젅?댁뒪耳??(luminance)
-                if arr.shape[2] in (3, 4):
-                    # RGB/RGBA ???쒖? luminance
-                    arr = (arr[..., 0] * 0.299
-                           + arr[..., 1] * 0.587
-                           + arr[..., 2] * 0.114)
-                else:
-                    # (frames, H, W) ??泥??꾨젅?꾨쭔 ?ъ슜
-                    arr = arr[0]
-            elif arr.ndim == 4:
-                # (frames, H, W, channels)
-                f0 = arr[0]
-                if f0.ndim == 3 and f0.shape[2] in (3, 4):
-                    arr = (f0[..., 0] * 0.299
-                           + f0[..., 1] * 0.587
-                           + f0[..., 2] * 0.114)
-                else:
-                    arr = f0[0] if f0.ndim == 3 else f0
-            elif arr.ndim != 2:
-                # ?????녿뒗 ?뺥깭 ???덉쟾?섍쾶 鍮??붾㈃
-                self._raw_pix = self._disp_pix = None
-                self.update()
-                return
-
-            arr8  = self._apply_wl(arr)
-            if arr8.ndim != 2:
-                self._raw_pix = self._disp_pix = None
-                self.update()
-                return
-            h, w  = arr8.shape
-            qimg  = QImage(arr8.tobytes(), w, h, w, QImage.Format.Format_Grayscale8)
-            self._raw_pix = QPixmap.fromImage(qimg)
+            arr8 = windowed(arr, *((self.wl, self.ww) if self._window_applies() else AS_STORED))
+            self._raw_pix = QPixmap.fromImage(as_image(
+                (arr8.shape[1], arr8.shape[0], arr8.tobytes())))
             self._make_display()
             self._request_prefetch()
-        except Exception as e:
-            # ???⑤꼸???뚮뜑 ?ㅽ뙣媛 ?꾩껜 ?섏씠吏 濡쒕뱶瑜?源⑦듃由ъ? ?딅룄濡?
-            import traceback; traceback.print_exc()
-            self._raw_pix = self._disp_pix = None
-            self.update()
+        except Exception:
+            # one panel that cannot be drawn must not stop the others from loading
+            traceback.print_exc()
+            self._blank()
+
+    def _blank(self):
+        """Nothing to show, or nothing that can be shown: paintEvent says which."""
+        self._raw_pix = self._disp_pix = None
+        self._place_overlays()
+        self.update()
+
+    def _place_overlays(self):
+        if self._bval_overlay is not None:
+            self._update_bvalue_overlay()
+        if self._sync_badge is not None:
+            self._update_sync_badge()
+        self._clip_bar.place()
+
+    def letterbox(self):
+        """QRect the image takes at zoom 1, inside the panel, or None."""
+        if self._disp_pix is None or not self.series:
+            return None
+        zoom = max(0.001, float(self.zoom))
+        w = int(round(self._disp_pix.width() / zoom))
+        h = int(round(self._disp_pix.height() / zoom))
+        return QRect((self.width() - w) // 2 + self._paint_offset_x,
+                     (self.height() - h) // 2 + self._paint_offset_y, w, h)
 
     def _make_display(self):
         if self._raw_pix is None:
@@ -1773,18 +2097,15 @@ class DicomPanel(QWidget):
             painter.drawEllipse(ch_x - 6, ch_y - 6, 12, 12)
             painter.end()
 
+        old = self._disp_pix
         self._disp_pix = result
         self.update()
-        # _disp_pix ?ш린 蹂寃???letterbox ?ш린 蹂寃???ViewerGrid媛 paint offset ?ш퀎?고빐??
+        # Another size means other margins, from which the grid works out where
+        # the images go.  (Not for every frame of a clip: it repaints all panels.)
         par = self.parent()
-        if par is not None and hasattr(par, '_relayout_panels'):
+        if (old is None or old.size() != result.size()) and hasattr(par, '_relayout_panels'):
             par._relayout_panels()
-        if self._bval_overlay is not None:
-            self._update_bvalue_overlay()
-        if self._sync_badge is not None:
-            self._update_sync_badge()
-
-    # _make_display ???꾩튂 留덉빱 ???띿뒪???뚮몢由щ뒗 paintEvent?먯꽌 洹몃┝
+        self._place_overlays()
 
     def set_active(self, v):
         self._active = v
@@ -1810,6 +2131,7 @@ class DicomPanel(QWidget):
                 self._update_sync_badge()
             else:
                 self._sync_badge.hide()
+        self._clip_bar.place()
         self._make_display() if self._raw_pix else self.update()
 
     def resizeEvent(self, event):
@@ -1852,20 +2174,48 @@ class DicomPanel(QWidget):
             _pf   = QFont("Arial")
             _pf.setPixelSize(_fpx)
             p.setFont(_pf)
-            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
-                       f"Panel {self.panel_id + 1}\n\n{tr('panel_placeholder')}")
+            text = f"Panel {self.panel_id + 1}\n\n{tr('panel_placeholder')}"
+            if self.series:
+                p.setPen(QColor(150, 150, 150))
+                text = (f"Img {self._image_no() + 1} / {len(self._starts)}\n\n"
+                        + tr('panel_video' if is_video(self._get_ds()) else 'panel_unreadable'))
+            p.drawText(self.rect().adjusted(8, 8, -8, -8),
+                       Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, text)
             if self._active:
                 p.setPen(QPen(QColor(0, 160, 255), 3))
                 p.drawRect(1, 1, self.width() - 2, self.height() - 2)
 
+    @staticmethod
+    def _overlay_font(width):
+        """-> (font, line height) for the text on an image of this width."""
+        font = QFont("Consolas")
+        size = max(8, min(13, round(width * 0.011)))
+        font.setPixelSize(size)
+        return font, size + 5
+
+    def _window_text(self):
+        zoom = f"{self.zoom:.1f}x"
+        return f"WL {self.wl:.0f}  WW {self.ww:.0f}   {zoom}" if self._window_applies() else zoom
+
+    def bottom_text(self, width):
+        """(width on the left, width on the right, height) of the text in the
+        lower corners of a clip; that of its last frame, which has the longest."""
+        last = self.series[self.clip_range()[1] - 1][1]
+        key = (id(last), width, self._window_text(), len(self.series))
+        if self._bottom_text[0] != key:
+            _tl, _tr, left, right = build_overlay(last, *self._virtual_idx_total(), self.hiding)
+            font, line = self._overlay_font(width)
+            measure = QFontMetrics(font).horizontalAdvance
+            self._bottom_text = key, (5 + max(map(measure, left + [key[2]])),
+                                      5 + max(map(measure, right)) if right else 0,
+                                      line * (1 + max(len(left), len(right))))
+        return self._bottom_text[1]
+
     def _paint_overlay(self, painter, cx, cy, cw, ch):
         """letterbox ?곸뿭 (cx,cy,cw,ch) ?꾩뿉 DICOM ?쒓렇 ?띿뒪??+ ?쒖꽦 ?뚮몢由?洹몃━湲?
         zoom???곹뼢??諛쏆? ?딆븘 ??긽 letterbox 媛?μ옄由ъ뿉 ?꾩튂."""
-        _fpx = max(8, min(13, round(cw * 0.011)))
-        FONT = QFont("Consolas")
-        FONT.setPixelSize(_fpx)
+        FONT, LH = self._overlay_font(cw)
         painter.setFont(FONT)
-        LH = _fpx + 5
         M  = 5
 
         def draw_text(x_local, y_local, text, right=False):
@@ -1892,8 +2242,7 @@ class DicomPanel(QWidget):
 
         # WL / WW / Zoom (T ?좉? ???
         if self.show_tags:
-            wl_str = f"WL {self.wl:.0f}  WW {self.ww:.0f}   {self.zoom:.1f}x"
-            draw_text(M, ch - 6, wl_str)
+            draw_text(M, ch - 6, self._window_text())
 
         # DICOM ?쒓렇 4-corner ?ㅻ쾭?덉씠
         if self.show_tags and self.series:
@@ -1931,10 +2280,7 @@ class DicomPanel(QWidget):
     def _slice_key(self):
         if not self.series or self.idx < 0 or self.idx >= len(self.series):
             return None
-        try:
-            return str(self.series[self.idx][0])
-        except Exception:
-            return str(self.idx)
+        return image_key(self.series[self.idx])
 
     def _image_to_screen(self, row_f, col_f):
         if self._raw_pix is None or self._disp_pix is None:
@@ -1949,31 +2295,6 @@ class DicomPanel(QWidget):
         oy = (self.height() - dh) // 2 + self._paint_offset_y + self._pan_offset_y
         return (ox + col_f * dw / iw, oy + row_f * dh / ih)
 
-    def _pixel_spacing(self):
-        ds = self._get_ds()
-        try:
-            ps = [float(x) for x in ds.PixelSpacing]
-            return ps[0], ps[1]
-        except Exception:
-            return None, None
-
-    def _current_2d_array(self):
-        arr = self._get_array()
-        if arr is None:
-            return None
-        if arr.ndim == 2:
-            return arr
-        if arr.ndim == 3:
-            if arr.shape[2] in (3, 4):
-                return (arr[..., 0] * 0.299 + arr[..., 1] * 0.587 + arr[..., 2] * 0.114)
-            return arr[0]
-        if arr.ndim == 4:
-            f0 = arr[0]
-            if f0.ndim == 3 and f0.shape[2] in (3, 4):
-                return (f0[..., 0] * 0.299 + f0[..., 1] * 0.587 + f0[..., 2] * 0.114)
-            return f0[0] if f0.ndim == 3 else f0
-        return None
-
     def _annotation_unit(self):
         ds = self._get_ds()
         modality = str(getattr(ds, 'Modality', '') or '').upper() if ds else ''
@@ -1982,14 +2303,14 @@ class DicomPanel(QWidget):
     def _format_length(self, p1, p2):
         r1, c1 = p1
         r2, c2 = p2
-        row_sp, col_sp = self._pixel_spacing()
+        row_sp, col_sp = scale_between(self._get_ds(), p1, p2)
         if row_sp is not None and col_sp is not None:
             mm = math.hypot((r2 - r1) * row_sp, (c2 - c1) * col_sp)
             return f"{mm:.1f} mm"
         return f"{math.hypot(r2 - r1, c2 - c1):.1f} px"
 
     def _roi_stats(self, p1, p2):
-        arr = self._current_2d_array()
+        arr = luminance(self._get_array())
         if arr is None:
             return None
         h, w = arr.shape[:2]
@@ -2010,7 +2331,7 @@ class DicomPanel(QWidget):
         vals = arr[rmin:rmax + 1, cmin:cmax + 1][mask]
         if vals.size == 0:
             return None
-        row_sp, col_sp = self._pixel_spacing()
+        row_sp, col_sp = scale_between(self._get_ds(), p1, p2)
         area = (f"{vals.size * row_sp * col_sp:.1f} mm2"
                 if row_sp is not None and col_sp is not None
                 else f"{vals.size} px2")
@@ -2039,9 +2360,7 @@ class DicomPanel(QWidget):
             if panel is self or not panel.series:
                 continue
             # DWI 패널은 현재 b-value를 유지하는 슬라이스 찾기 (set_crosshair_from_world 동일 방식)
-            best_i = (panel._find_dwi_slice(p1_w)
-                      if panel.dwi_info is not None
-                      else _find_best_slice(panel.series, p1_w))
+            best_i = panel._nearest_slice(p1_w)
             ds_tgt = panel.series[best_i][1]
             if not _has_position_tags(ds_tgt):
                 continue
@@ -2051,7 +2370,7 @@ class DicomPanel(QWidget):
                 continue
             saved_wl, saved_ww = panel.wl, panel.ww   # WL/WW 절대 변경 금지
             panel.idx = best_i
-            key = str(panel.series[best_i][0])
+            key = image_key(panel.series[best_i])
             tgt_item = {'type': 'roi', 'slice': key, 'p1': tgt_p1, 'p2': tgt_p2}
             stats = panel._roi_stats(tgt_p1, tgt_p2)
             if stats is not None:
@@ -2078,7 +2397,7 @@ class DicomPanel(QWidget):
             tgt_idx = di['table'].get((src_pidx, bv))
             if tgt_idx is None:
                 continue
-            key = str(self.series[tgt_idx][0])
+            key = image_key(self.series[tgt_idx])
             tgt_item = {
                 'type': 'roi',
                 'slice': key,
@@ -2346,6 +2665,7 @@ class DicomPanel(QWidget):
         self.update()
 
     def _annotation_press(self, pos):
+        self.player.stop()              # what is drawn belongs to one frame
         try:
             tool = self._annotation_tool()
             item, anchor, rect = self._annotation_label_at(pos)
@@ -2538,6 +2858,7 @@ class DicomPanel(QWidget):
             if item is not None:
                 if vg is not None and hasattr(vg, '_activate'):
                     vg._activate(real)
+                real.player.stop()
                 menu = QMenu(real)
                 delete_action = menu.addAction("Delete?")
                 chosen = menu.exec(event.globalPosition().toPoint())
@@ -2579,6 +2900,7 @@ class DicomPanel(QWidget):
             # ?쒖꽦 ?⑤꼸 ?꾪솚 + ?쒕옒洹??숈븞??醫뚰몴 異붿쟻? real???대떦
             vg._activate(real)
             real._last_pos   = QPoint(gx - real.x(), gy - real.y())
+            real._pan_wanted = None
             real._drag_accum = 0
             real._drag_moved = False
             real._gap_accum_x   = 0
@@ -2594,6 +2916,7 @@ class DicomPanel(QWidget):
             return
 
         self._last_pos   = event.pos()
+        self._pan_wanted = None
         self._drag_accum = 0
         self._drag_moved = False
         # Shift+?쒕옒洹??꾩쟻/lock 由ъ뀑 (???쒕옒洹??몄뀡 ?쒖옉)
@@ -2694,9 +3017,7 @@ class DicomPanel(QWidget):
         if not self.series:
             return
         _wl, _ww = self.wl, self.ww          # guard: cross-link must never change W/L
-        best_i = (self._find_dwi_slice(world)
-                  if self.dwi_info is not None
-                  else _find_best_slice(self.series, world))
+        best_i = self._nearest_slice(world)
         self.idx = best_i
         ds = self.series[best_i][1]
         self._crosshair = _world_to_pixel(ds, world) if _has_position_tags(ds) else None
@@ -2715,12 +3036,11 @@ class DicomPanel(QWidget):
         self.dwi_info = None
         if not self.series:
             return
-        slice_bvals = [_get_bvalue(ds)      for _, ds in self.series]
-        slice_pos   = [_slice_pos_key(ds)   for _, ds in self.series]
-
+        slice_bvals = _of_each(self.series, _get_bvalue)
         unique_bvals = sorted({b for b in slice_bvals if b is not None})
         if len(unique_bvals) < 2:
             return  # not multi-b-value DWI
+        slice_pos   = _of_each(self.series, _slice_pos_key)
 
         # Map rounded position ??sequential position index
         pos_keys  : list  = []
@@ -2773,9 +3093,9 @@ class DicomPanel(QWidget):
             return
         # Determine series normal from the first slice that has IOP
         normal = None
-        for _, ds in self.series:
+        for i in self._starts:
             try:
-                iop  = np.array([float(x) for x in ds.ImageOrientationPatient],
+                iop  = np.array([float(x) for x in self.series[i][1].ImageOrientationPatient],
                                 dtype=np.float64)
                 n    = np.cross(iop[:3], iop[3:])
                 nlen = float(np.linalg.norm(n))
@@ -2791,7 +3111,7 @@ class DicomPanel(QWidget):
         # Center = IPP + half-FOV offset along row/col directions.
         # dot(IPP, normal) suffices for receiver lookup because all points on
         # the same plane share the same projection along the plane's own normal.
-        for _, ds in self.series:
+        def centre(ds):
             try:
                 ipp = np.array([float(x) for x in ds.ImagePositionPatient],
                                dtype=np.float64)
@@ -2800,14 +3120,25 @@ class DicomPanel(QWidget):
                 ps   = [float(x) for x in ds.PixelSpacing]
                 rows = int(ds.Rows)
                 cols = int(ds.Columns)
-                center = (ipp
-                          + (cols - 1) / 2.0 * ps[1] * iop[:3]
-                          + (rows - 1) / 2.0 * ps[0] * iop[3:])
-                self._slice_centers.append(center)
-                self._slice_projections.append(float(np.dot(ipp, normal)))
+                return (ipp
+                        + (cols - 1) / 2.0 * ps[1] * iop[:3]
+                        + (rows - 1) / 2.0 * ps[0] * iop[3:]), float(np.dot(ipp, normal))
             except Exception:
-                self._slice_centers.append(None)
-                self._slice_projections.append(None)
+                return None, None
+
+        for center, projection in _of_each(self.series, centre):
+            self._slice_centers.append(center)
+            self._slice_projections.append(projection)
+
+    def _nearest_slice(self, world):
+        """Index of the image closest to a point; of a clip, the frame that is on screen."""
+        i = (self._find_dwi_slice(world) if self.dwi_info is not None
+             else _find_best_slice(self.series, world))
+        return self._stay_in_clip(i)
+
+    def _stay_in_clip(self, i):
+        same = is_clip(self.series[i][1]) and self._image_no(i) == self._image_no()
+        return self.idx if same else i
 
     def _find_dwi_slice(self, world):
         """For DWI: find anatomically closest slice while preserving the current b-value.
@@ -2900,32 +3231,33 @@ class DicomPanel(QWidget):
 
     # ?? slice navigation (respects active b-value filter pool) ??
 
-    def _navigate_slice(self, step):
-        """Move self.idx by step within the active filter pool (or the full series)."""
+    def _navigate_slice(self, step, images=False):
+        """Go step slices or frames on, within the b-value that is shown if one
+        is.  images: whole images, a clip being one; it goes on playing."""
         if not self.series:
             return
-        if self._active_bval_filter is not None and self.dwi_info:
-            pool = self.dwi_info['b_value_slices'].get(self._active_bval_filter, [])
-            if pool:
-                try:
-                    cur_pos = pool.index(self.idx)
-                except ValueError:
-                    cur_pos = 0
-                new_pos = max(0, min(len(pool) - 1, cur_pos + step))
-                new_idx = pool[new_pos]
-                if new_idx != self.idx:
-                    self.idx = new_idx
-                    self._render()
-                    if self.sync_manager:
-                        self.sync_manager.broadcast_scroll(self, delta=step)
-                return
-        # no filter ??navigate within full series
-        new_idx = max(0, min(len(self.series) - 1, self.idx + step))
+        playing = self.player.on
+        self.player.stop()
+        new_idx = self._index_after(step, images)
         if new_idx != self.idx:
             self.idx = new_idx
             self._render()
             if self.sync_manager:
-                self.sync_manager.broadcast_scroll(self, delta=step)
+                self.sync_manager.broadcast_scroll(self, delta=step, images=images)
+        if playing and images:
+            self.player.start()
+
+    def _index_after(self, step, images=False):
+        if self._active_bval_filter is not None and self.dwi_info:
+            pool = self.dwi_info['b_value_slices'].get(self._active_bval_filter, [])
+            if pool:
+                cur_pos = pool.index(self.idx) if self.idx in pool else 0
+                return pool[max(0, min(len(pool) - 1, cur_pos + step))]
+        if images:
+            now = self._image_no()
+            to = max(0, min(len(self._starts) - 1, now + step))
+            return self.idx if to == now else self._starts[to]
+        return max(0, min(len(self.series) - 1, self.idx + step))
 
     def _virtual_idx_total(self):
         """Return (display_idx, display_total) for the Img counter.
@@ -2938,7 +3270,7 @@ class DicomPanel(QWidget):
                 except ValueError:
                     vi = 0
                 return vi, len(pool)
-        return self.idx, len(self.series)
+        return self._image_no(), len(self._starts)
 
     # ?? 洹몃９ ?숆린????????????????????????????????????????????
 
@@ -2972,11 +3304,13 @@ class DicomPanel(QWidget):
         badge.show()
         badge.raise_()
 
-    def sync_scroll_delta(self, delta):
+    def sync_scroll_delta(self, delta, images=False):
         """Receive cross-plane broadcast: step by delta (used when planes are perpendicular)."""
         if not self.series:
             return
-        new_idx = max(0, min(len(self.series) - 1, self.idx + delta))
+        self.player.stop()
+        new_idx = (self._index_after(delta, True) if images
+                   else max(0, min(len(self.series) - 1, self.idx + delta)))
         if new_idx != self.idx:
             self.idx = new_idx
             self._render()
@@ -3001,7 +3335,7 @@ class DicomPanel(QWidget):
             idx = best_i
         else:
             idx = _find_best_slice(self.series, world)
-        idx = max(0, min(len(self.series) - 1, idx))
+        idx = self._stay_in_clip(max(0, min(len(self.series) - 1, idx)))
         if idx != self.idx:
             self.idx = idx
             self._render()
@@ -3080,8 +3414,9 @@ class DicomPanel(QWidget):
             win = self.window()
             if getattr(win, '_pan_mode', False):
                 old_pan_x, old_pan_y = self._pan_offset_x, self._pan_offset_y
-                new_x = old_pan_x + dx
-                new_y = old_pan_y + dy
+                # Where the mouse has dragged it: an edge that has caught it lets go again.
+                new_x, new_y = self._pan_wanted or (old_pan_x, old_pan_y)
+                new_x, new_y = self._pan_wanted = new_x + dx, new_y + dy
 
                 # ?먯꽍 ?④낵: ?몄젒 ?⑤꼸???대?吏 媛?μ옄由ъ뿉 8px ?대궡濡?媛源뚯썙吏硫??뺥솗??留욎땄
                 vg = self.parentWidget()
@@ -3169,6 +3504,8 @@ class DicomPanel(QWidget):
             self._navigate_slice(-1)
         elif key in (Qt.Key.Key_Down, Qt.Key.Key_Right):
             self._navigate_slice(1)
+        elif key in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
+            self._navigate_slice(-1 if key == Qt.Key.Key_PageUp else 1, images=True)
         elif key == Qt.Key.Key_T:
             self.window()._toggle_tags()
         elif key == Qt.Key.Key_R:
@@ -3187,6 +3524,14 @@ class DicomPanel(QWidget):
                 super().keyPressEvent(event)
         else:
             super().keyPressEvent(event)
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self.player.hold('hidden')      # another tab, the library, a minimised window
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.player.release('hidden')
 
     # ?? ?쒕옒洹??쒕∼ ??????????????????????????????????????????
     def dragEnterEvent(self, event):
@@ -3421,9 +3766,7 @@ class ViewerGrid(QWidget):
 
             if n_panels > 1 and all_same and single_series:
                 # 媛숈? ?쒕━利덈? N媛??⑤꼸??洹좊벑 遺꾨같
-                total = len(single_series)
-                idx   = int(total * (i + 1) / (n_panels + 1))
-                p.load_series(single_series, start_idx=idx)
+                p.load_series(single_series, start_idx=self._spread(single_series, i, n_panels))
             elif i < len(old_series) and old_series[i]:
                 p.load_series(old_series[i])
                 if i < len(old_annotations):
@@ -3506,6 +3849,7 @@ class ViewerGrid(QWidget):
             x = c * cell_w + sx * widget_x
             y = r * cell_h + sy * widget_y
             p.setGeometry(int(x), int(y), int(cell_w), int(cell_h))
+            p._place_overlays()
             p.update()
 
     # ?? ?대?吏 ?대룞 (PPT 罹≪쿂??媛?議곗젅) ?????????????????????
@@ -3642,6 +3986,14 @@ class ViewerGrid(QWidget):
         if self.active_panel:
             self.active_panel.load_series(datasets)
 
+    @staticmethod
+    def _spread(series, i, n):
+        """Where panel i of n starts when they share one series: evenly over its
+        images, or over the frames if it is a single clip."""
+        starts = image_starts(series)
+        at = starts if len(starts) > 1 else range(len(series))
+        return at[int(len(at) * (i + 1) / (n + 1))] if at else 0
+
     def load_multi_series(self, series_list):
         """
         series_list: [(label, datasets), ...]
@@ -3657,10 +4009,8 @@ class ViewerGrid(QWidget):
         if len(series_list) == 1 and n_panels > 1:
             # ?⑥씪 ?쒕━利덈? 紐⑤뱺 ?⑤꼸??洹좊벑 遺꾨같
             dss   = series_list[0][1]
-            total = len(dss)
             for i, p in enumerate(self.panels):
-                idx = int(total * (i + 1) / (n_panels + 1))
-                p.load_series(dss, start_idx=idx)
+                p.load_series(dss, start_idx=self._spread(dss, i, n_panels))
         else:
             for i in range(n):
                 self.panels[i].load_series(series_list[i][1])
@@ -3678,7 +4028,7 @@ class ViewerGrid(QWidget):
         """?꾩옱 multi-panel ?곹깭(layout + ?⑤꼸蹂?series, idx, wl, ww, zoom + active) ???"""
         self._saved_multi = [
             (p.series[:], p.idx, p.wl, p.ww, p.zoom, p.initial_wl, p.initial_ww,
-             getattr(p, '_annotations', [])[:], p.show_tags, p.show_annotations)
+             getattr(p, '_annotations', [])[:], p.show_tags, p.show_annotations, p.player.on)
             for p in self.panels
         ]
         self._saved_multi_mode = self._mode
@@ -3700,28 +4050,11 @@ class ViewerGrid(QWidget):
             if i >= len(self.panels):
                 break
             p = self.panels[i]
-            series, idx, wl, ww, zoom = saved[:5]
-            initial_wl = saved[5] if len(saved) > 5 else wl
-            initial_ww = saved[6] if len(saved) > 6 else ww
-            annotations = saved[7] if len(saved) > 7 else []
-            show_tags = saved[8] if len(saved) > 8 else True
-            show_annotations = saved[9] if len(saved) > 9 else True
+            (series, idx, wl, ww, zoom, initial_wl, initial_ww,
+             annotations, show_tags, show_annotations, playing) = saved
             if series:
-                p.series               = series
-                p.idx                  = idx
-                p.wl                   = wl
-                p.ww                   = ww
-                p.initial_wl           = initial_wl
-                p.initial_ww           = initial_ww
-                p.zoom                 = zoom
-                p._annotations         = annotations[:]
-                p.show_tags            = show_tags
-                p.show_annotations     = show_annotations
-                p._reset_pixel_cache()
-                p._active_bval_filter  = None
-                p._build_dwi_info()
-                p._setup_bvalue_overlay()
-                p._render()
+                p.show_tags, p.show_annotations = show_tags, show_annotations
+                p.adopt(series, idx, wl, ww, zoom, initial_wl, initial_ww, annotations, playing)
         active_i = getattr(self, '_saved_multi_active', 0)
         active_i = min(max(active_i, 0), len(self.panels) - 1)
         self._activate(self.panels[active_i])
@@ -3850,6 +4183,7 @@ class ViewerGrid(QWidget):
         ap = self.active_panel
         # 罹≪쿂 ???뚮? ?뚮몢由?+ cross-hair ?쒓굅
         ap._active = False
+        ap._clip_bar.capture(True)
         ch_backup = ap._crosshair
         if ch_backup is not None:
             ap._crosshair = None
@@ -3862,6 +4196,7 @@ class ViewerGrid(QWidget):
         finally:
             # 蹂듭썝
             ap._active = True
+            ap._clip_bar.capture(False)
             if ch_backup is not None:
                 ap._crosshair = ch_backup
                 if ap._raw_pix:
@@ -3881,6 +4216,7 @@ class ViewerGrid(QWidget):
         # 紐⑤뱺 ?⑤꼸??crosshair ?좎떆 ?꾧린 + 諛깆뾽
         ch_backup = []
         for p in self.panels:
+            p._clip_bar.capture(True)
             ch_backup.append((p, p._crosshair))
             if p._crosshair is not None:
                 p._crosshair = None
@@ -3898,6 +4234,7 @@ class ViewerGrid(QWidget):
                 ap._active = True
                 ap.update()
             for p, ch in ch_backup:
+                p._clip_bar.capture(False)
                 if ch is not None:
                     p._crosshair = ch
                     if p._raw_pix:
@@ -4225,7 +4562,9 @@ class SeriesSidebar(QWidget):
             desc = _tag(ds0, 'SeriesDescription', f'Series {num}')
             mod  = _tag(ds0, 'Modality',           '')
             first_lines.append(f"[{num}] {desc}")
-            items_data.append((label, num, desc, mod, len(pairs)))
+            starts = image_starts(pairs)
+            clips  = sum(1 for i in starts if is_clip(pairs[i][1]))
+            items_data.append((label, num, desc, mod, len(starts), clips))
 
         # 2?④퀎: 紐⑤뱺 泥?以꾩씠 ??以꾩뿉 ?ㅼ뼱?ㅻ뒗 理쒕? ?고듃 ?ш린 怨꾩궛
         font_px = _fit_font_px(first_lines, avail_w, "Consolas", min_px=11, max_px=18)
@@ -4250,8 +4589,9 @@ class SeriesSidebar(QWidget):
         """)
 
         # 5?④퀎: ??ぉ 異붽?
-        for i, (label, num, desc, mod, count) in enumerate(items_data):
-            item = QListWidgetItem(f"[{num}] {desc}\n      {count} images  {mod}")
+        for i, (label, num, desc, mod, count, clips) in enumerate(items_data):
+            item = QListWidgetItem(f"[{num}] {desc}\n      {count} image{'s' * (count != 1)}  {mod}"
+                                   + (f"\n      {clips} clip{'s' * (clips > 1)}" if clips else ''))
             item.setToolTip(label)
             if thumbnails and i < len(thumbnails) and thumbnails[i] is not None:
                 item.setIcon(QIcon(thumbnails[i]))
@@ -4489,6 +4829,11 @@ class DicomViewer(QMainWindow):
         super().__init__()
         self._loading_window = loading_window or LoadingWindow()
         self._loading_show("Starting Hwang Viewer", 5, 100)
+        try:
+            import hv_jpeg
+            hv_jpeg.install()
+        except Exception:
+            traceback.print_exc()       # (JPEG is slower without)
         self.setWindowTitle(f"Hwang Viewer for Radiologic Presentation v{APP_VERSION}")
         self.setAcceptDrops(True)
         self._pan_mode    = False
@@ -4506,6 +4851,9 @@ class DicomViewer(QMainWindow):
         self._pool_idle_timer = QTimer(self)
         self._pool_idle_timer.timeout.connect(_trim_idle_pool)
         self._pool_idle_timer.start(30_000)
+        # (Maximised from a size that is too small for the page, Windows keeps the
+        # window at the smallest one that will do, at a scale of 200 %.)
+        self.resize(self.screen().availableGeometry().size() * 0.8)
         self.showMaximized()       # ???쒖옉遺???꾩껜?붾㈃
         self._loading_show("Ready", 100, 100)
         self._loading_hide()
@@ -4652,6 +5000,7 @@ class DicomViewer(QMainWindow):
         self._act(vm, "Tag / Annotation Display",  "T",      self._toggle_tags)
         self._act(vm, "Reset W/L",                 "R",      self._reset_active)
         self._act(vm, "Toggle 1x1 / Multi",        "Space",  self._toggle_panel_zoom)
+        self._act(vm, "Play / Stop Clip",          "S",      self._toggle_play)
         self._act(vm, "Cross-reference ON/OFF",    "X",      self._toggle_cross_link)
         self._act(vm, "Panning ON/OFF",            "P",      self._toggle_pan_mode)
         vm.addSeparator()
@@ -4932,38 +5281,39 @@ class DicomViewer(QMainWindow):
 
         Decoding runs in the worker pool (in parallel); only the cheap QPixmap
         conversion happens here on the GUI thread."""
-        mids = [str(pairs[len(pairs) // 2][0]) if pairs else None
-                for _label, pairs in series_list]
+        def middle(pairs):              # the middle image; of a clip, its middle frame
+            starts = image_starts(pairs)
+            i = starts[len(starts) // 2]
+            return pairs[i + pairs[i][1].frames // 2 if is_clip(pairs[i][1]) else i]
+
+        mids = [_pixel_args(middle(pairs)) if pairs else None for _label, pairs in series_list]
         n = len(mids)
         raw = [None] * n
         if n > 1 and _pool_running():
             try:
                 pool = _get_pool()
-                futures = {pool.submit(_thumbnail_gray8, m): i
+                futures = {pool.submit(_thumbnail, *m): i
                            for i, m in enumerate(mids) if m}
                 for done, fut in enumerate(as_completed(futures), 1):
                     raw[futures[fut]] = fut.result()
                     self._progress_show("Thumbnails", done, n)
-                return [self._gray8_to_pixmap(r, size) for r in raw]
+                return [self._thumb_pixmap(r, size) for r in raw]
             except Exception:
                 traceback.print_exc()
                 _discard_pool()
                 raw = [None] * n
         for i, m in enumerate(mids):
             if m:
-                raw[i] = _thumbnail_gray8(m)
+                raw[i] = _thumbnail(*m)
             self._progress_show("Thumbnails", i + 1, n)
-        return [self._gray8_to_pixmap(r, size) for r in raw]
+        return [self._thumb_pixmap(r, size) for r in raw]
 
     @staticmethod
-    def _gray8_to_pixmap(raw, size=144):
-        """(w, h, Grayscale8 bytes) -> size x size QPixmap (aspect kept), or None."""
+    def _thumb_pixmap(raw, size=144):
+        """(w, h, bytes) -> QPixmap of at most size x size (aspect kept), or None."""
         if raw is None:
             return None
-        w, h, data = raw
-        qimg = QImage(data, w, h, w, QImage.Format.Format_Grayscale8)
-        pix  = QPixmap.fromImage(qimg.copy())   # copy: detach from the bytes buffer
-        return pix.scaled(
+        return QPixmap.fromImage(as_image(raw)).scaled(
             size, size,
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation
@@ -5502,10 +5852,11 @@ class DicomViewer(QMainWindow):
         self._series_list = []
         for uid, pairs in series_dict.items():
             pairs.sort(key=inst_sort)
+            pairs = [image for fpath, ds in pairs for image in images_of(fpath, ds)]
             ds0   = pairs[0][1]
             num   = _tag(ds0, 'SeriesNumber',      '999')
             desc  = _tag(ds0, 'SeriesDescription', uid[:8])
-            label = f"[{num}] {desc} ({len(pairs)})"
+            label = f"[{num}] {desc} ({len(image_starts(pairs))})"
             self._series_list.append((label, pairs))   # pairs = [(Path, hdr_ds), ...]
 
         self._series_list.sort(
@@ -5664,7 +6015,7 @@ class DicomViewer(QMainWindow):
         else:
             session.title = ' · '.join(x for x in (name, mods, date) if x)
             head = '  '.join(x for x in (name, pid) if x)
-        n_images = sum(len(pairs) for _label, pairs in session.series_list)
+        n_images = sum(len(image_starts(pairs)) for _label, pairs in session.series_list)
         session.tip = '\n'.join(x for x in (
             head,
             '  '.join(x for x in (date, mods, '' if session.grid.hiding else
@@ -6002,6 +6353,19 @@ class DicomViewer(QMainWindow):
         self.statusBar().showMessage(tr('status_layout').format(
             mode=mode, shown=len(used_idx), total=len(self._series_list)))
 
+    def _toggle_play(self):
+        """S: play or stop the clip of the active panel, and those of the panels
+        it is synchronised with."""
+        active, sync = self.viewer_grid.active_panel, self.sync_manager
+        panels = [active] if active is not None else []
+        if sync.is_active and active in sync._sync_set:
+            panels += [p for p in self.viewer_grid.panels if p in sync._sync_set and p is not active]
+        if any(p.player.on for p in panels):
+            for p in panels:
+                p.player.stop()
+        elif not any([p.player.start() for p in panels]):
+            self.statusBar().showMessage(tr('status_no_clip'), 5000)
+
     def _toggle_cross_link(self):
         new_state = not self.viewer_grid.cross_link_state()
         self.viewer_grid.set_cross_link(new_state)
@@ -6088,25 +6452,11 @@ class DicomViewer(QMainWindow):
             active = self.viewer_grid.active_panel
             if active and active.series:
                 self.viewer_grid.save_multi_state()        # ???곹깭 ???
-                saved       = active.series[:]
-                saved_idx   = active.idx
-                saved_wl    = active.wl
-                saved_ww    = active.ww
-                saved_zoom  = active.zoom
-                saved_ann   = getattr(active, '_annotations', [])[:]
+                state = (active.series[:], active.idx, active.wl, active.ww, active.zoom,
+                         active.initial_wl, active.initial_ww, active._annotations[:],
+                         active.player.on)
                 self.viewer_grid.set_layout('1x1')
-                p = self.viewer_grid.panels[0]
-                p.series              = saved
-                p.idx                 = saved_idx
-                p.wl                  = saved_wl
-                p.ww                  = saved_ww
-                p.zoom                = saved_zoom
-                p._annotations        = saved_ann
-                p._reset_pixel_cache()
-                p._active_bval_filter = None
-                p._build_dwi_info()
-                p._setup_bvalue_overlay()
-                p._render()
+                self.viewer_grid.panels[0].adopt(*state)
                 self.statusBar().showMessage(tr('status_zoom_1x1'))
 
     def _reset_active(self):
@@ -6201,6 +6551,7 @@ class DicomViewer(QMainWindow):
 
         crosshair_backup = []
         for p in self.viewer_grid.panels:
+            p._clip_bar.capture(True)
             crosshair_backup.append((p, p._crosshair))
             if p._crosshair is not None:
                 p._crosshair = None
@@ -6234,6 +6585,7 @@ class DicomViewer(QMainWindow):
                     active._active = True
                     active.update()
                 for p, ch in crosshair_backup:
+                    p._clip_bar.capture(False)
                     if ch is not None:
                         p._crosshair = ch
                         if p._raw_pix:

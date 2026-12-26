@@ -659,6 +659,28 @@ def _same_patient(a, b):
     return same_name or same_birth or not (name_a and name_b or born_a and born_b)
 
 
+class _Progress:
+    """How far an export is: the images of the series that are finished and, from
+    another thread, those done of the series under way.  It never goes back."""
+
+    def __init__(self, tell):
+        self._tell = tell or (lambda *_: None)
+        self._lock = threading.Lock()
+        self._finished = self._total = 0
+        self._told = (-1, 0)
+
+    def __call__(self, finished, total):
+        self._finished, self._total = finished, total
+        self.with_unfinished(0)
+
+    def with_unfinished(self, n):
+        with self._lock:
+            now = min(self._finished + n, self._total), self._total
+            if now[0] > self._told[0] and self._total:
+                self._told = now
+                self._tell(*now)
+
+
 class Library:
     def __init__(self, db_path, set_aside=True):
         """set_aside=False: a file that is not a usable index raises instead
@@ -1517,6 +1539,7 @@ class Library:
         # that they are not taken for idle and sent home.
         tmp_dir = tempfile.mkdtemp(prefix=_EXPORT_TMP)
         stop_file, over = os.path.join(tmp_dir, 'stop'), threading.Event()
+        so_far = _Progress(progress)
 
         def at_work():
             try:
@@ -1527,6 +1550,8 @@ class Library:
         def watch():
             while not over.wait(0.3):
                 at_work()
+                if kind == hve.NIFTI:
+                    so_far.with_unfinished(hve.under_way(stop_file))
                 if is_cancelled():
                     open(stop_file, 'w').close()
                 elif get_executor is not None and kind == hve.NIFTI:
@@ -1538,7 +1563,7 @@ class Library:
         self._put_exports([*self._exports(), note])
         left = True
         try:
-            res = hve.export(kind, folder, plans, run, is_cancelled, stop_file, progress)
+            res = hve.export(kind, folder, plans, run, is_cancelled, stop_file, so_far)
             left = res['left']
             return res
         finally:

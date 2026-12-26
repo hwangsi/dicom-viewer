@@ -14,6 +14,7 @@ A plan is one study, from Library.export_plan():
 
 import csv
 import functools
+import glob
 import io
 import os
 import re
@@ -480,6 +481,23 @@ def volume_names(plans):
     return out
 
 
+def pace_files(stop):
+    """Beginning of the paths where workers write how far they are in a series."""
+    return os.path.join(os.path.dirname(stop), 'pace-')
+
+
+def under_way(stop):
+    """How many files of the series that are not finished are done."""
+    n = 0
+    for path in glob.glob(glob.escape(pace_files(stop)) + '*'):
+        try:
+            with open(path) as f:
+                n += int(f.read() or 0)
+        except (OSError, ValueError):
+            pass
+    return n
+
+
 def _export_nifti(folder, plans, run, is_cancelled, stop, progress, res):
     items, where = [], []
     for plan, name, stems in volume_names(plans):
@@ -489,7 +507,7 @@ def _export_nifti(folder, plans, run, is_cancelled, stop, progress, res):
                           os.path.join(folder, name, stem)))
             where.append((plan, name, s))
     total = sum(len(paths) for paths, _base in items)
-    job = {'stop': stop, 'run': hvc.RUN}
+    job = {'stop': stop, 'run': hvc.RUN, 'pace': pace_files(stop) if stop else ''}
     done = images = 0
     table = []
     progress(0, total)

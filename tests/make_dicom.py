@@ -11,7 +11,8 @@ import sys
 import numpy as np
 import pydicom
 from pydicom.dataset import Dataset, FileMetaDataset
-from pydicom.uid import ExplicitVRLittleEndian, generate_uid
+from pydicom.encaps import encapsulate
+from pydicom.uid import ExplicitVRLittleEndian, JPEGBaseline8Bit, generate_uid
 
 _SOP_CLASS = {
     'CT': '1.2.840.10008.5.1.4.1.1.2',
@@ -19,6 +20,11 @@ _SOP_CLASS = {
     'US': '1.2.840.10008.5.1.4.1.1.6.1',
     'CR': '1.2.840.10008.5.1.4.1.1.1',
 }
+_US_CLIP = '1.2.840.10008.5.1.4.1.1.3.1'
+
+# What an ultrasound image made here shows in its four quarters (RGB).
+QUARTERS = {'top left': (220, 40, 20), 'top right': (20, 60, 230),
+            'bottom left': (30, 200, 60), 'bottom right': (128, 128, 128)}
 
 
 def _pixels(size, k, n):
@@ -87,6 +93,96 @@ def write_file(path, *, study_uid, series_uid, sop_uid=None, modality='CT',
     except TypeError:
         ds.save_as(path, write_like_original=False)      # pydicom 2
     return sop_uid
+
+
+def us_frame(k, rows=120, columns=160):
+    """The picture in frame k as RGB: four colours, and a white bar of 4 columns
+    that is k columns further to the right in each frame."""
+    img = np.zeros((rows, columns, 3), np.uint8)
+    h, w = rows // 2, columns // 2
+    for (ys, xs), colour in zip(((slice(0, h), slice(0, w)), (slice(0, h), slice(w, None)),
+                                 (slice(h, None), slice(0, w)), (slice(h, None), slice(w, None))),
+                                QUARTERS.values()):
+        img[ys, xs] = colour
+    x = k % (columns - 4)
+    img[h - 10:h + 10, x:x + 4] = 255
+    return img
+
+
+def _to_ybr(rgb):
+    rgb = rgb.astype(np.float64)
+    m = np.array([[0.299, 0.587, 0.114], [-0.168736, -0.331264, 0.5], [0.5, -0.418688, -0.081312]])
+    return np.clip(np.rint(rgb @ m.T + [0, 128, 128]), 0, 255).astype(np.uint8)
+
+
+def region(x0, y0, x1, y1, dx=0.05, dy=0.05, *, form=1, units=(3, 3), low_priority=False):
+    """An item of the Sequence of Ultrasound Regions; dx, dy: cm per pixel."""
+    item = Dataset()
+    item.RegionSpatialFormat = form                 # 1: 2D, 2: M-mode, 3: spectral
+    item.RegionDataType = 1
+    item.RegionFlags = int(low_priority)
+    item.RegionLocationMinX0, item.RegionLocationMinY0 = x0, y0
+    item.RegionLocationMaxX1, item.RegionLocationMaxY1 = x1, y1
+    item.PhysicalUnitsXDirection, item.PhysicalUnitsYDirection = units      # 3: cm, 4: seconds
+    item.PhysicalDeltaX, item.PhysicalDeltaY = dx, dy
+    return item
+
+
+def write_us(path, *, colour='RGB', frames=1, compress=None, rows=120, columns=160, regions=None,
+             planar=0, tags=None, **ids):
+    """One ultrasound file.  colour: its Photometric Interpretation; compress: a
+    transfer syntax pydicom can write, or a function (RGB frame) -> JPEG bytes;
+    tags: further attributes; ids: as for write_file."""
+    study_uid = ids.pop('study_uid', None) or generate_uid()
+    write_file(path, study_uid=study_uid, series_uid=ids.pop('series_uid', None) or generate_uid(),
+               modality='US', size=8, **ids)
+    ds = pydicom.dcmread(path)
+    for name in ('ImagePositionPatient', 'ImageOrientationPatient', 'PixelSpacing', 'SliceThickness',
+                 'RescaleIntercept', 'RescaleSlope'):
+        delattr(ds, name)
+    ds.Rows, ds.Columns = rows, columns
+    ds.BitsAllocated = ds.BitsStored = 8
+    ds.HighBit = 7
+    ds.PhotometricInterpretation = colour
+    pictures = [us_frame(k, rows, columns) for k in range(frames)]
+    if colour == 'PALETTE COLOR':
+        table = np.array(list(QUARTERS.values()) + [(255, 255, 255)], np.uint8)
+        pictures = [np.argmax((p[:, :, None] == table).all(-1), axis=-1).astype(np.uint8) for p in pictures]
+        wide = np.resize(table, (256, 3)).astype(np.uint16) * 256 + 90       # (90: not to be seen)
+        for name, k in (('Red', 0), ('Green', 1), ('Blue', 2)):
+            ds.add_new(f'{name}PaletteColorLookupTableDescriptor', 'US', [256, 0, 16])
+            ds.add_new(f'{name}PaletteColorLookupTableData', 'OW', wide[:, k].tobytes())
+    elif colour == 'MONOCHROME2':
+        pictures = [p[..., 0] for p in pictures]
+    else:
+        ds.SamplesPerPixel = 3
+        ds.PlanarConfiguration = planar
+        if colour.startswith('YBR') and not callable(compress):
+            pictures = [_to_ybr(p) for p in pictures]
+        if colour == 'YBR_FULL_422' and not callable(compress):       # Y Y B R, B and R of every other
+            pictures = [np.stack([p[:, 0::2, 0], p[:, 1::2, 0], p[:, 0::2, 1], p[:, 0::2, 2]], -1)
+                        for p in pictures]
+        elif planar:
+            pictures = [p.transpose(2, 0, 1) for p in pictures]
+    if frames > 1:
+        ds.NumberOfFrames = frames
+        ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = _US_CLIP
+    if regions is not None:
+        ds.SequenceOfUltrasoundRegions = regions
+    for name, value in (tags or {}).items():
+        setattr(ds, name, value)
+    if callable(compress):
+        ds.PixelData = encapsulate([compress(us_frame(k, rows, columns)) for k in range(frames)])
+        ds['PixelData'].VR = 'OB'
+        ds['PixelData'].is_undefined_length = True
+        ds.file_meta.TransferSyntaxUID = JPEGBaseline8Bit
+    else:
+        ds.PixelData = b''.join(p.tobytes() for p in pictures)
+        ds['PixelData'].VR = 'OB'
+        if compress:
+            ds.compress(compress, generate_instance_uid=False)
+    ds.save_as(path)
+    return study_uid
 
 
 def write_study(folder, *, series=((1, 'Axial', 4),), ext='.dcm', study_uid=None, **tags):

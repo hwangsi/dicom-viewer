@@ -448,6 +448,21 @@ class Volumes(ExportCase):
         self.assertEqual(files_in(self.out), ['P_1_20261201/0002_T2.nii.gz', 'series.csv'])
         self.assertEqual([r['file'] for r in self.table()], ['0002_T2.nii.gz'])
 
+    def test_progress_within_one_long_series(self):
+        folder, told = os.path.join(self.data, 'long'), []
+        uid, _ = write_study(folder, series=[(1, 'Thin', 12)], patient_id='L1')
+        self.lib.scan_root(self.root)
+        read = hv_nifti._Reader.__call__
+
+        def slowly(reader, im):
+            time.sleep(0.1)
+            return read(reader, im)
+        with mock.patch.object(hv_nifti._Reader, '__call__', slowly):
+            res = self.export(hve.NIFTI, self.plans(uid), progress=lambda *x: told.append(x))
+        self.assertEqual((res['new'], told[0], told[-1]), (1, (0, 12), (12, 12)))
+        self.assertGreater(len(told), 3)
+        self.assertEqual(told, sorted(set(told)))                  # never back, nothing twice
+
     def test_stopped_before_anything_was_made(self):
         plans = hve.only(self.plans(self.lee), 'scout') + self.plans(self.kim)
         stop = threading.Event()
