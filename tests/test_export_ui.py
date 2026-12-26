@@ -128,11 +128,11 @@ class ExportPageTests(unittest.TestCase):
     def test_what_the_dialog_says(self):
         def look(dlg):
             self.assertEqual(dlg.kind(), hve.DICOM)
-            self.assertRegex(dlg.total.text(), r'^2 studies, 4 series, 13 images \(\d+ KB\)$')
+            self.assertRegex(dlg.total.text(), r'^Studies: 2, series: 4, images: 13 \(\d+ KB\)$')
             self.assertEqual(dlg.folder(), os.path.join(self.out, f'HwangViewer_DICOM_{TODAY}'))
             self.assertIn('Patient names and IDs', dlg.about_names.text())
             QTest.keyClicks(dlg.only, 'lung, ART')
-            self.assertTrue(dlg.total.text().startswith('2 studies, 2 series, 9 images'))
+            self.assertTrue(dlg.total.text().startswith('Studies: 2, series: 2, images: 9'))
             dlg.kinds[hve.NIFTI].click()
             self.assertEqual(dlg.name.text(), f'HwangViewer_NIfTI_{TODAY}')
             self.assertIn('3D Slicer', dlg.about.text())
@@ -148,12 +148,13 @@ class ExportPageTests(unittest.TestCase):
     def test_where_it_may_not_go(self):
         rid = self.collection(self.kim)
         folder = self.lib.root_path(rid)
+        study = next(e.path for e in os.scandir(folder) if e.is_dir())
 
         def look(dlg):
             for home, name, problem in (
                     (folder, '', 'into the folder of a collection'),
                     (folder, 'new', 'into the folder of a collection'),
-                    (os.path.join(folder, os.listdir(folder)[0]), 'x', 'into the folder of a collection'),
+                    (study, 'x', 'into the folder of a collection'),
                     (os.path.join(self.tmp, 'gone'), 'x', 'cannot be found'),
                     (self.out, 'used', 'holds other files'),
                     (self.out, '..', ''), (os.path.dirname(folder), 'HCC 2', ''), (self.out, '', '')):
@@ -208,7 +209,7 @@ class ExportPageTests(unittest.TestCase):
         self.ask([self.kim, self.lee])
         folder = os.path.join(self.out, f'HwangViewer_DICOM_{TODAY}')
         (text, trouble, reveal), = self.told
-        self.assertEqual((text, trouble), (f'13 images exported: {folder}', False))
+        self.assertEqual((text, trouble), (f'13 image(s) exported: {folder}', False))
         with mock.patch.object(QDesktopServices, 'openUrl', lambda url: opened.append(url.toLocalFile())):
             reveal[1]()
         self.assertEqual([os.path.normpath(p) for p in opened], [folder])
@@ -227,7 +228,7 @@ class ExportPageTests(unittest.TestCase):
         self.ask([self.kim, self.lee], do=choose)
         folder = os.path.join(self.out, f'HwangViewer_NIfTI_{TODAY}')
         texts, rows, dlg = self.left_out()
-        self.assertEqual(texts, [f'3 NIfTI files made: {folder}', 'These 1 image(s) were not exported:',
+        self.assertEqual(texts, [f'3 NIfTI file(s) made: {folder}', 'These 1 image(s) were not exported:',
                                  'What was left out, and why, is in series.csv as well.'])
         self.assertEqual(rows, [['이철수  (P2)  2026-12-11', '1  Scout', '1',
                                  'Only one image: not a volume']])
@@ -267,11 +268,22 @@ class ExportPageTests(unittest.TestCase):
         self.assertTrue(report(hve.NIFTI, error='x', new=5)[0][2])         # those are still there
         self.assertEqual(report(cancelled=True, new=5), [
             'The export was stopped. The unfinished folder was deleted.'])
-        self.assertIn('The 5 files made so far', report(hve.NIFTI, cancelled=True, new=5)[0])
-        self.assertNotIn('0 files', report(hve.NIFTI, cancelled=True)[0])
+        self.assertIn('made so far, 5 file(s),', report(hve.NIFTI, cancelled=True, new=5)[0])
+        self.assertNotIn('0 file', report(hve.NIFTI, cancelled=True)[0])
         self.assertEqual(report()[0], ('There was no image that could be exported.', True, False))
         text, trouble, _reveal = report(new=1234, failed=2)[0]
-        self.assertTrue(text.startswith('1,234 images exported') and '2 file(s)' in text and trouble)
+        self.assertTrue(text.startswith('1,234 image(s) exported') and '2 file(s)' in text and trouble)
+        # What another program did not let go is said, and where it is.
+        held = os.path.join(self.out, 'DICOM')
+        for how in ({'error': 'Access denied'}, {'cancelled': True}):
+            for kind in hve.KINDS:
+                (text, *rest), = report(kind, left=[held], failed=1, skipped=[(None, '', 'color', 1)], **how)
+                self.assertEqual(rest, [True, True])
+                self.assertIn('could not all be deleted', text)
+                self.assertTrue(text.endswith(held))
+                self.assertNotIn('was deleted', text)
+        self.assertIn('[unfinished files remain]', self.logged[-1])
+        self.assertNotIn(self.out, self.logged[-1])
 
     def test_stop_and_what_is_in_use_meanwhile(self):
         """Nothing of a DICOM export stays, and the collection it reads from
@@ -322,14 +334,14 @@ class ExportPageTests(unittest.TestCase):
         os.rename(self.data, self.data + '-gone')
 
         def look(dlg):
-            self.assertIn('1 of the selected studies are left out', dlg.problem.text())
-            self.assertTrue(dlg.total.text().startswith('1 studies, 2 series'))
+            self.assertIn('drive is not connected: 1', dlg.problem.text())
+            self.assertTrue(dlg.total.text().startswith('Studies: 1, series: 2'))
             dlg.only.setText('nothing like it')
             self.assertEqual(len(dlg.problem.text().split('\n')), 2)
             dlg.only.clear()
             return True
         self.ask([self.kim, self.lee], do=look)
-        self.assertTrue(self.told[-1][0].startswith('7 images exported'))
+        self.assertTrue(self.told[-1][0].startswith('7 image(s) exported'))
 
     def test_drive_that_is_not_there(self):
         os.rename(self.data, self.data + '-gone')

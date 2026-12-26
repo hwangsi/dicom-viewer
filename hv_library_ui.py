@@ -70,6 +70,10 @@ _FIELD_COLS = {
 _COL_FIELDS = dict(enumerate((f for cols in _FIELD_COLS.values() for f in cols), len(_COL_KEYS)))
 _COL_KEYS += tuple(f'lib_f_{f}' for f in _COL_FIELDS.values())
 _DETAIL_WIDTH = 370         # where it stands below the list
+# (least, usual) width of the columns that make room for the description in a
+# narrow window; what is in them is in the details of the study as well.
+_GIVING_WAY = {C_MEMO: (80, 220), C_LOC: (70, 170)}
+_DESC_WIDTH = 220
 # Fields that say the same of many studies, and are entered for all that are selected.
 _FIELDS_FOR_MANY = {'group', 'timepoint', 'decision', 'reason', 'level', 'category'}
 # What gives a teaching case away.  While diagnoses are hidden these are, and
@@ -331,6 +335,8 @@ STRINGS = {
         'lib_ex_working':    "내보내는 중: 영상 {done} / {total}",
         'lib_ex_done_dicom': "영상 {n}장을 내보냈습니다: {path}",
         'lib_ex_done_nifti': "NIfTI 파일 {n}개를 만들었습니다: {path}",
+        'lib_ex_stopped':    "내보내기를 중지했습니다.",
+        'lib_ex_remains':    "다른 프로그램이 파일을 잡고 있어, 만들다 만 것을 다 지우지 못했습니다. 환자의 영상이 들어 있으니 직접 지워 주세요.\n{path}",
         'lib_ex_stopped_dicom': "내보내기를 중지했습니다. 만들던 폴더는 지웠습니다.",
         'lib_ex_stopped_nifti': "내보내기를 중지했습니다. 그때까지 만든 파일 {n}개는 남아 있습니다: {path}",
         'lib_ex_space':      "디스크 공간이 부족해 내보내기를 마치지 못했습니다.\n\n필요한 공간 {need}, 남은 공간 {free}",
@@ -580,7 +586,7 @@ STRINGS = {
         'lib_ex_series':     "Export this series only…",
         'lib_ex_title':      "Export studies",
         'lib_ex_what':       "Contents",
-        'lib_ex_total':      "{studies} studies, {series} series, {images} images ({size})",
+        'lib_ex_total':      "Studies: {studies}, series: {series}, images: {images} ({size})",
         'lib_ex_kind':       "Format",
         'lib_ex_dicom':      "DICOM (DICOMDIR)",
         'lib_ex_nifti':      "NIfTI (.nii.gz)",
@@ -593,16 +599,18 @@ STRINGS = {
         'lib_ex_folder':     "Folder name",
         'lib_ex_folder_ph':  "Empty: directly in that place (the top of a USB stick)",
         'lib_ex_go':         "Export",
-        'lib_ex_missing':    "{n} of the selected studies are left out: their drive is not connected.",
+        'lib_ex_missing':    "Selected studies left out because their drive is not connected: {n}",
         'lib_ex_none':       "No series has this in its name.",
         'lib_ex_taken':      "That folder already holds other files. Choose another name.",
         'lib_ex_inside':     "Studies cannot be exported into the folder of a collection. Choose another place.",
         'lib_ex_gone':       "That place cannot be found. Choose another one.",
         'lib_ex_working':    "Exporting: {done} / {total} images",
-        'lib_ex_done_dicom': "{n} images exported: {path}",
-        'lib_ex_done_nifti': "{n} NIfTI files made: {path}",
+        'lib_ex_done_dicom': "{n} image(s) exported: {path}",
+        'lib_ex_done_nifti': "{n} NIfTI file(s) made: {path}",
+        'lib_ex_stopped':    "The export was stopped.",
+        'lib_ex_remains':    "Unfinished files could not all be deleted: another program is using them. They hold patient images, so please delete them yourself.\n{path}",
         'lib_ex_stopped_dicom': "The export was stopped. The unfinished folder was deleted.",
-        'lib_ex_stopped_nifti': "The export was stopped. The {n} files made so far are still there: {path}",
+        'lib_ex_stopped_nifti': "The export was stopped. What was made so far, {n} file(s), is still there: {path}",
         'lib_ex_space':      "There is not enough disk space to finish the export.\n\nNeeded {need}, free {free}",
         'lib_ex_error':      "The export stopped: that place cannot be written to ({error})",
         'lib_ex_failed':     "{failed} file(s) could not be read and are missing. Check the drive they are on.",
@@ -850,7 +858,7 @@ STRINGS = {
         'lib_ex_series':     "Exportar solo esta serie…",
         'lib_ex_title':      "Exportar estudios",
         'lib_ex_what':       "Contenido",
-        'lib_ex_total':      "{studies} estudios, {series} series, {images} imágenes ({size})",
+        'lib_ex_total':      "Estudios: {studies}, series: {series}, imágenes: {images} ({size})",
         'lib_ex_kind':       "Formato",
         'lib_ex_dicom':      "DICOM (DICOMDIR)",
         'lib_ex_nifti':      "NIfTI (.nii.gz)",
@@ -859,27 +867,29 @@ STRINGS = {
         'lib_ex_dicom_names': "Los archivos conservan el nombre y el ID del paciente. Para investigación o docencia, exporte una copia anonimizada.",
         'lib_ex_nifti_names': "Los archivos no contienen el nombre del paciente, pero las carpetas llevan el número de sujeto o el ID del paciente. Para ocultar el ID, exporte una copia anonimizada.",
         'lib_ex_only':       "Series",
-        'lib_ex_only_ph':    "Palabras del nombre de la serie (separadas por comas; vacío = todas)",
+        'lib_ex_only_ph':    "Palabras del nombre, con comas (vacío = todas)",
         'lib_ex_folder':     "Nombre de carpeta",
         'lib_ex_folder_ph':  "Vacío: directamente en esa ubicación (raíz de un USB)",
         'lib_ex_go':         "Exportar",
-        'lib_ex_missing':    "{n} de los estudios elegidos se omiten: su unidad no está conectada.",
+        'lib_ex_missing':    "Estudios omitidos porque su unidad no está conectada: {n}",
         'lib_ex_none':       "Ninguna serie tiene esto en el nombre.",
         'lib_ex_taken':      "Esa carpeta ya contiene otros archivos. Elija otro nombre.",
         'lib_ex_inside':     "No se puede exportar dentro de la carpeta de una colección. Elija otra ubicación.",
         'lib_ex_gone':       "No se encuentra esa ubicación. Elija otra.",
         'lib_ex_working':    "Exportando: {done} / {total} imágenes",
-        'lib_ex_done_dicom': "{n} imágenes exportadas: {path}",
-        'lib_ex_done_nifti': "{n} archivos NIfTI creados: {path}",
+        'lib_ex_done_dicom': "Imágenes exportadas: {n}. Carpeta: {path}",
+        'lib_ex_done_nifti': "Archivos NIfTI creados: {n}. Carpeta: {path}",
+        'lib_ex_stopped':    "Se detuvo la exportación.",
+        'lib_ex_remains':    "No se pudo eliminar todo lo que quedó sin terminar: otro programa lo está usando. Contiene imágenes de pacientes; elimínelo usted.\n{path}",
         'lib_ex_stopped_dicom': "Se detuvo la exportación. La carpeta sin terminar se eliminó.",
-        'lib_ex_stopped_nifti': "Se detuvo la exportación. Los {n} archivos ya creados siguen ahí: {path}",
+        'lib_ex_stopped_nifti': "Se detuvo la exportación. Archivos ya creados, que siguen ahí: {n}. Carpeta: {path}",
         'lib_ex_space':      "No hay espacio suficiente en el disco para terminar la exportación.\n\nNecesario {need}, libre {free}",
         'lib_ex_error':      "La exportación se detuvo: no se puede escribir en esa ubicación ({error})",
-        'lib_ex_failed':     "No se pudieron leer {failed} archivos y faltan. Compruebe la unidad de origen.",
+        'lib_ex_failed':     "Archivos que no se pudieron leer y faltan: {failed}. Compruebe la unidad de origen.",
         'lib_ex_nothing':    "No había ninguna imagen que se pudiera exportar.",
         'lib_ex_quit':       "Se están exportando estudios. Si cierra el programa ahora, se detendrá. ¿Cerrarlo de todos modos?",
         'lib_ex_left_title': "Imágenes no exportadas",
-        'lib_ex_left':       "Estas {n} imágenes no se exportaron:",
+        'lib_ex_left':       "Imágenes que no se exportaron: {n}",
         'lib_ex_look_dicom': "Un DICOMDIR solo puede incluir archivos que cumplen el estándar.",
         'lib_ex_look_nifti': "Lo omitido y el motivo también están en series.csv.",
         'lib_ex_r_unreadable': "No se pudo leer la imagen",
@@ -1141,6 +1151,8 @@ STRINGS = {
         'lib_ex_working':    "書き出し中: 画像 {done} / {total}",
         'lib_ex_done_dicom': "画像 {n} 枚を書き出しました: {path}",
         'lib_ex_done_nifti': "NIfTI ファイルを {n} 個作成しました: {path}",
+        'lib_ex_stopped':    "書き出しを中止しました。",
+        'lib_ex_remains':    "ほかのプログラムが使用中のため、作りかけのファイルをすべては削除できませんでした。患者の画像が入っているので、手動で削除してください。\n{path}",
         'lib_ex_stopped_dicom': "書き出しを中止しました。作りかけのフォルダは削除しました。",
         'lib_ex_stopped_nifti': "書き出しを中止しました。それまでに作成した {n} 個のファイルは残っています: {path}",
         'lib_ex_space':      "ディスクの空き容量が足りないため、書き出しを完了できませんでした。\n\n必要 {need}、空き {free}",
@@ -1411,6 +1423,8 @@ STRINGS = {
         'lib_ex_working':    "正在导出: 图像 {done} / {total}",
         'lib_ex_done_dicom': "已导出 {n} 张图像: {path}",
         'lib_ex_done_nifti': "已生成 {n} 个 NIfTI 文件: {path}",
+        'lib_ex_stopped':    "已停止导出。",
+        'lib_ex_remains':    "其他程序正在使用文件，未完成的内容没有全部删除。其中含有患者图像，请手动删除。\n{path}",
         'lib_ex_stopped_dicom': "已停止导出，未完成的文件夹已删除。",
         'lib_ex_stopped_nifti': "已停止导出，已生成的 {n} 个文件仍保留: {path}",
         'lib_ex_space':      "磁盘空间不足，无法完成导出。\n\n需要 {need}，剩余 {free}",
@@ -2874,8 +2888,8 @@ class LibraryPage(QWidget):
         hh.setStretchLastSection(False)
         hh.setMinimumSectionSize(40)
         for col, width in ((C_STATUS, 58), (C_PATIENT, 170), (C_ID, 120), (C_SEXAGE, 96),
-                           (C_DATE, 116), (C_MOD, 76), (C_COUNTS, 124), (C_MEMO, 220),
-                           (C_LOC, 170), *((c, _FIELD_COLS[p][f]) for c, f in _COL_FIELDS.items()
+                           (C_DATE, 108), (C_MOD, 72), (C_COUNTS, 124),
+                           *((c, usual) for c, (_least, usual) in _GIVING_WAY.items()), *((c, _FIELD_COLS[p][f]) for c, f in _COL_FIELDS.items()
                                            for p in _FIELD_COLS if f in _FIELD_COLS[p])):
             hh.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self.table.setColumnWidth(col, width)
@@ -2883,6 +2897,8 @@ class LibraryPage(QWidget):
             hh.moveSection(hh.visualIndex(col), C_PATIENT + 1 + n)
             hh.setSectionHidden(col, True)
         hh.setSectionResizeMode(C_DESC, QHeaderView.ResizeMode.Stretch)
+        self._given = {c: usual for c, (_least, usual) in _GIVING_WAY.items()}
+        self.table.viewport().installEventFilter(self)
         self.table.sortByColumn(C_DATE, Qt.SortOrder.DescendingOrder)
         self.table.setDragEnabled(True)            # onto a collection
         self.table.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
@@ -3387,6 +3403,7 @@ class LibraryPage(QWidget):
                                 else QHeaderView.ResizeMode.Stretch)
         if purpose:
             self.table.setColumnWidth(C_DESC, 240)
+        self._fit_table()
         if hh.isSectionHidden(hh.sortIndicatorSection()):
             self.table.sortByColumn(C_DATE, Qt.SortOrder.DescendingOrder)
         for w in (self.l_loc, self.d_loc):
@@ -3479,6 +3496,22 @@ class LibraryPage(QWidget):
                          (self.detail, right if typed else detail)):
             if w.minimumWidth() != width or w.maximumWidth() != width:
                 w.setFixedWidth(width)
+
+    def _fit_table(self):
+        """The memo and the location make room for the description, which gets
+        what the other columns leave.  Not those the user has given a width."""
+        hh = self.table.horizontalHeader()
+        part = 1.0
+        if not (self._arranged and self._arranged[0]):
+            room = self.table.viewport().width() - _DESC_WIDTH - sum(
+                hh.sectionSize(c) for c in range(hh.count()) if c != C_DESC and c not in _GIVING_WAY)
+            least, usual = (sum(x) for x in zip(*_GIVING_WAY.values()))
+            part = min(1.0, max(0.0, (room - least) / (usual - least)))
+        for col, (least, usual) in _GIVING_WAY.items():
+            width = int(least + part * (usual - least))
+            if not hh.isSectionHidden(col) and hh.sectionSize(col) == self._given[col] != width:
+                self._given[col] = width
+                hh.resizeSection(col, width)
 
     def minimumSizeHint(self):
         size = super().minimumSizeHint()
@@ -4411,11 +4444,12 @@ class LibraryPage(QWidget):
         self._show_work()
         left = sum(n for *_x, n in res['skipped'])
         # Counts only: series names and paths can say who the patient is.
-        self._log("[LIBRARY] export as {}: {} written, {} failed, {} left out{}{}".format(
+        self._log("[LIBRARY] export as {}: {} written, {} failed, {} left out{}{}{}".format(
             kind, res['new'], res['failed'], left, "  [stopped]" if res['cancelled'] else "",
-            f"  [error: {res['error']}]" if res['error'] else ""))
+            f"  [error: {res['error']}]" if res['error'] else "",
+            "  [unfinished files remain]" if res['left'] else ""))
         n = f"{res['new']:,}"
-        there = bool(res['new'] or kind == hve.NIFTI) and os.path.isdir(folder)
+        there = bool(res['new'] or kind == hve.NIFTI or res['left']) and os.path.isdir(folder)
         trouble = True
         if res['error'] == 'space':
             text = tr('lib_ex_space').format(need=_fmt_bytes(res['need']),
@@ -4425,21 +4459,28 @@ class LibraryPage(QWidget):
         elif res['error']:
             text = tr('lib_ex_error').format(error=res['error'])
         elif res['cancelled']:
-            self.message.emit(tr('lib_ex_stopped_nifti' if kind == hve.NIFTI and res['new']
-                                 else 'lib_ex_stopped_dicom').format(n=n, path=folder))
-            return
+            text = tr('lib_ex_stopped_nifti' if kind == hve.NIFTI and res['new']
+                      else 'lib_ex_stopped' if res['left']
+                      else 'lib_ex_stopped_dicom').format(n=n, path=folder)
+            if not res['left']:
+                self.message.emit(text)
+                return
         elif not res['new']:
             text = tr('lib_ex_nothing')
         else:
             text, trouble = tr(f'lib_ex_done_{kind}').format(n=n, path=folder), False
-        if res['failed'] and not res['error']:
+        early = res['error'] or res['cancelled']
+        if res['failed'] and not early:
             text, trouble = '\n\n'.join((text, tr('lib_ex_failed').format(
                 failed=f"{res['failed']:,}"))), True
+        if res['left']:
+            text, trouble = '\n\n'.join((text, tr('lib_ex_remains').format(
+                path='\n'.join(res['left'][:3])))), True
         reveal = None
-        if there and (kind == hve.NIFTI or not res['error']):
+        if there and (kind == hve.NIFTI or res['left'] or not res['error']):
             reveal = (tr('lib_reveal'),
                       lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(folder)))
-        if left and not res['error']:
+        if left and not early:
             _LeftOutDialog([(
                 tr('lib_ex_left_title'), [text, tr('lib_ex_left').format(n=f"{left:,}")],
                 tr('lib_an_left_head').split('|'), (290, 220, 80),
@@ -5098,6 +5139,10 @@ class LibraryPage(QWidget):
         return QRect(self.table.mapFromGlobal(self.search.mapToGlobal(r.topLeft())), r.size())
 
     def eventFilter(self, obj, ev):
+        if obj is self.table.viewport():
+            if ev.type() == QEvent.Type.Resize:
+                self._fit_table()
+            return False
         if obj is self.table:
             # A list with nothing to edit switches the input method off, so
             # the first Hangul key arrived as a Latin letter ("c" for "ㅊ").

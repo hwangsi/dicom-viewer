@@ -276,6 +276,41 @@ class FileSets(ExportCase):
         self.assertEqual(res['error'], "Access denied")
         self.assertFalse(os.path.exists(self.out))
 
+    def test_what_cannot_be_deleted_is_reported(self):
+        """On Windows, a file that another program holds open for long."""
+        real, copy, tries, copied = shutil.rmtree, hvc.copy_file, [], []
+
+        def held(path, **kwargs):
+            tries.append(path)
+            if len(tries) > busy:
+                real(path, **kwargs)
+
+        def refused(*args):
+            copied.append(args)
+            if len(copied) > 5:
+                raise PermissionError(13, "Access denied")
+            return copy(*args)
+        for busy, left in ((3, []), (1000, [os.path.join(self.out, 'DICOM')])):
+            for how in ('error', 'cancelled'):
+                with self.subTest(busy=busy, how=how):
+                    tries.clear(), copied.clear()
+                    stop = iter([False] * 3 + [True] * 1000)
+                    with mock.patch.object(shutil, 'rmtree', held), \
+                            mock.patch.object(hve.time, 'sleep'), \
+                            mock.patch.object(hvc, 'copy_file', refused if how == 'error' else copy):
+                        res = self.export(hve.DICOM, is_cancelled=(
+                            lambda: next(stop)) if how == 'cancelled' else lambda: False)
+                    self.assertTrue(res[how])
+                    self.assertEqual(res['left'], left)
+                    self.assertEqual(os.path.exists(self.out), bool(left))
+                    shutil.rmtree(self.out, ignore_errors=True)
+        # Nothing but empty folders: these go, and there is nothing to say.
+        tries.clear()
+        with mock.patch.object(shutil, 'rmtree', held), mock.patch.object(hve.time, 'sleep'), \
+                mock.patch.object(hvc, 'copy_file', side_effect=PermissionError(13, "Access denied")):
+            res = self.export(hve.DICOM)
+        self.assertEqual((res['left'], os.path.exists(self.out)), ([], False))
+
     def test_no_room(self):
         usage = shutil.disk_usage(self.tmp)
         with mock.patch.object(shutil, 'disk_usage', return_value=usage._replace(free=1000)):

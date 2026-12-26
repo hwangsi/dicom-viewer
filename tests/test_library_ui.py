@@ -391,6 +391,34 @@ class LibraryPageTests(unittest.TestCase):
         self.pump(0.05)
         self.assertEqual(page.minimumSizeHint().width(), least)
 
+    def test_the_description_has_room_in_a_narrow_window(self):
+        page, hh = self.page, self.page.table.horizontalHeader()
+
+        def widths(room):
+            """with a list that is so much wider than the columns with a fixed width"""
+            fixed = sum(hh.sectionSize(c) for c in range(hh.count())
+                        if c not in (hv_library_ui.C_DESC, hv_library_ui.C_MEMO, hv_library_ui.C_LOC))
+            for _ in range(3):
+                page.resize(page.width() + fixed + room - page.table.viewport().width(), page.height())
+                self.pump(0.03)
+            self.assertEqual(page.table.viewport().width(), fixed + room)
+            return [hh.sectionSize(c) for c in (hv_library_ui.C_DESC, hv_library_ui.C_MEMO, hv_library_ui.C_LOC)]
+        self.assertEqual(widths(370), [220, 80, 70])
+        self.assertEqual(page.table.horizontalScrollBar().maximum(), 0)
+        self.assertEqual(widths(490), [220, 150, 120])
+        self.assertEqual(widths(900), [510, 220, 170])
+        # Back from a collection with columns of its own.
+        cid = self.lib.create_collection('Cases', os.path.join(self.tmp, 'home'), purpose='teaching')
+        page.reload()
+        self.choose(('root', cid))
+        self.assertEqual(hh.sectionSize(hv_library_ui.C_MEMO), 220)
+        self.choose(('quick', 'all'))
+        self.assertEqual(widths(370), [220, 80, 70])
+        # A width that the user chose stays.
+        hh.resizeSection(hv_library_ui.C_MEMO, 160)
+        self.assertEqual(widths(900), [570, 160, 170])
+        self.assertEqual(widths(420)[1:], [160, 90])
+
     def test_hangul_typed_on_the_list_searches_from_the_first_letter(self):
         page = self.page
         page.window().activateWindow()

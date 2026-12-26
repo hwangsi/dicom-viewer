@@ -123,16 +123,16 @@ v4.7.0 (2026-12-26) — 검사 내보내기(DICOMDIR, NIfTI)와 저장된 필터
 |--------|------|------|
 | `Library` | hv_library.py:661 | SQLite 색인: 폴더 등록, 스캔, 스터디·시리즈 조회, 상태/메모/태그 |
 | `_SyntheticIds` | hv_library.py:403 | UID 없는 파일의 스터디·시리즈 ID (폴더 내용 기반) |
-| `LibraryScanner` | hv_library_ui.py:1646 | 백그라운드 스캔 스레드 (등록 폴더를 차례로 색인, Qt 시그널로 진행 보고) |
-| `CollectionCopier` | hv_library_ui.py:1733 | 컬렉션으로 복사하고 검사를 내보내는 백그라운드 스레드 (작업을 차례로, 진행·중지) |
-| `_FormDialog` | hv_library_ui.py:2350 | 폴더를 만드는 창의 공통 부분 (저장 위치, 고르는 단추, 글에 맞춘 높이) |
-| `_ExportDialog` | hv_library_ui.py:2545 | 검사 내보내기 (형식, 시리즈 이름, 저장 위치·폴더 이름, 안 되는 이유) |
-| `_SourceTree` | hv_library_ui.py:2013 | 왼쪽 트리: 스터디를 컬렉션 위에 드롭 |
-| `_NewCollectionDialog` | hv_library_ui.py:2441 | 새 컬렉션 (이름, 저장 위치, 익명화 여부·번호 앞글자·날짜 처리, 클라우드 동기화 경고) |
-| `_FieldsForm` | hv_library_ui.py:2109 | 연구·교육 컬렉션의 입력 칸 (오른쪽, 상세 아래) |
-| `_LeftOutDialog` | hv_library_ui.py:2641 | 익명화 사본이나 내보내기에서 빠진 영상, 옮기지 않은 입력 칸의 목록 |
-| `_StudyModel` / `_StudyProxy` | hv_library_ui.py:1833 / 1963 | 스터디 표 모델, 검색·기간·모달리티·보기 필터와 정렬 |
-| `LibraryPage` | hv_library_ui.py:2692 | 라이브러리 화면 (소스 트리, 검색, 스터디 표, 시리즈 썸네일, 상세) |
+| `LibraryScanner` | hv_library_ui.py:1660 | 백그라운드 스캔 스레드 (등록 폴더를 차례로 색인, Qt 시그널로 진행 보고) |
+| `CollectionCopier` | hv_library_ui.py:1747 | 컬렉션으로 복사하고 검사를 내보내는 백그라운드 스레드 (작업을 차례로, 진행·중지) |
+| `_FormDialog` | hv_library_ui.py:2364 | 폴더를 만드는 창의 공통 부분 (저장 위치, 고르는 단추, 글에 맞춘 높이) |
+| `_ExportDialog` | hv_library_ui.py:2559 | 검사 내보내기 (형식, 시리즈 이름, 저장 위치·폴더 이름, 안 되는 이유) |
+| `_SourceTree` | hv_library_ui.py:2027 | 왼쪽 트리: 스터디를 컬렉션 위에 드롭 |
+| `_NewCollectionDialog` | hv_library_ui.py:2455 | 새 컬렉션 (이름, 저장 위치, 익명화 여부·번호 앞글자·날짜 처리, 클라우드 동기화 경고) |
+| `_FieldsForm` | hv_library_ui.py:2123 | 연구·교육 컬렉션의 입력 칸 (오른쪽, 상세 아래) |
+| `_LeftOutDialog` | hv_library_ui.py:2655 | 익명화 사본이나 내보내기에서 빠진 영상, 옮기지 않은 입력 칸의 목록 |
+| `_StudyModel` / `_StudyProxy` | hv_library_ui.py:1847 / 1977 | 스터디 표 모델, 검색·기간·모달리티·보기 필터와 정렬 |
+| `LibraryPage` | hv_library_ui.py:2706 | 라이브러리 화면 (소스 트리, 검색, 스터디 표, 시리즈 썸네일, 상세) |
 
 ## 주요 함수 위치
 
@@ -174,22 +174,22 @@ v4.7.0 (2026-12-26) — 검사 내보내기(DICOMDIR, NIfTI)와 저장된 필터
 | `Library.copy_into()` / `linking_table()` | hv_library.py:1451 / 1667 | 복사 실행 (컬렉션 종류에 맞게) / 연결표 행 |
 | `Library.export_plan()` / `export_studies()` | hv_library.py:1476 / 1507 | 내보낼 파일 목록 / 내보내기 실행 (중지 파일, 워커 풀 유지) |
 | `Library.filters()` / `save_filter()` / `_filters_moved()` | hv_library.py:1248 / 1269 / 1298 | 저장된 필터 읽기 / 저장 / 폴더가 옮겨졌을 때 경로 고치기 |
-| `export()` / `copy_files()` / `write_directory()` | hv_export.py:82 / 277 / 370 | 내보내기 전체 / DICOM 워커 작업 하나 / DICOMDIR 쓰기 |
+| `export()` / `copy_files()` / `write_directory()` | hv_export.py:83 / 280 / 375 | 내보내기 전체 / DICOM 워커 작업 하나 / DICOMDIR 쓰기 |
 | `convert_series()` / `_arrange()` / `_step()` / `_volumes()` | hv_nifti.py:573 / 357 / 305 / 334 | NIfTI 워커 작업 하나 / 영상을 볼륨으로 나누기 / 간격 확인 / 같은 자리의 여러 영상 나누기 |
 | `anonymize_files()` / `anonymize_studies()` | hv_anonymize.py:891 / 908 | 워커 작업 하나 / 복사 작업 전체 |
 | `Library._carry_fields()` / `text_identifiers()` / `found_in_text()` | hv_library.py:1481 / hv_anonymize.py:495 / 564 | 적어 둔 내용을 익명화 사본으로 옮기기 / 글에서 찾을 이름·번호·날짜 / 글 검사 |
 | `why_not()` / `anonymize()` / `_passes()` | hv_anonymize.py:321 / 750 / 789 | 빼야 할 영상인지 / 데이터셋 익명화 / 쓴 파일 다시 검사 |
-| `LibraryPage.save_linking_table()` / `save_list()` / `_save_table()` | hv_library_ui.py:4508 / 4530 / 4478 | 연결표 / 검사 목록 저장 (`.xlsx` 또는 CSV) / 둘이 같이 쓰는 파일 쓰기 |
-| `LibraryPage.hide_diagnoses()` / `_cover()` / `hides_diagnosis()` | hv_library_ui.py:3415 / 3429 / 3409 | 진단 가리기 켜고 끄기 / 고른 검사의 칸 가리기 / 뷰어가 묻는 것 |
+| `LibraryPage.save_linking_table()` / `save_list()` / `_save_table()` | hv_library_ui.py:4549 / 4571 / 4519 | 연결표 / 검사 목록 저장 (`.xlsx` 또는 CSV) / 둘이 같이 쓰는 파일 쓰기 |
+| `LibraryPage.hide_diagnoses()` / `_cover()` / `hides_diagnosis()` | hv_library_ui.py:3432 / 3446 / 3426 | 진단 가리기 켜고 끄기 / 고른 검사의 칸 가리기 / 뷰어가 묻는 것 |
 | `ViewerGrid.hide_diagnosis()` | 3745 | 그 탭의 오버레이에서 검사명 빼기 |
-| `LibraryPage.add_to_collection()` / `take_out()` / `delete_collection()` | hv_library_ui.py:4223 / 4604 / 4681 | 컬렉션에 복사 / 빼기 / 삭제 |
-| `LibraryPage.export_studies_dialog()` / `_on_exported()` | hv_library_ui.py:4355 / 4408 | 내보내기 창 / 결과 알리기 |
-| `LibraryPage._set_conditions()` / `_on_conditions()` / `save_filter()` / `_count()` | hv_library_ui.py:3599 / 3624 / 3679 / 3635 | 검색란과 단추 채우기 / 사용자가 조건을 바꿨을 때 / 필터 저장 / 필터가 찾는 검사 수 |
+| `LibraryPage.add_to_collection()` / `take_out()` / `delete_collection()` | hv_library_ui.py:4256 / 4645 / 4722 | 컬렉션에 복사 / 빼기 / 삭제 |
+| `LibraryPage.export_studies_dialog()` / `_on_exported()` | hv_library_ui.py:4388 / 4441 | 내보내기 창 / 결과 알리기 |
+| `LibraryPage._set_conditions()` / `_on_conditions()` / `save_filter()` / `_count()` | hv_library_ui.py:3632 / 3657 / 3712 / 3668 | 검색란과 단추 채우기 / 사용자가 조건을 바꿨을 때 / 필터 저장 / 필터가 찾는 검사 수 |
 | `merge_fields()` | hv_collection.py:310 | 입력 칸의 3-way 병합 |
-| `LibraryPage._arrange()` / `_show_fields()` / `_save_fields()` | hv_library_ui.py:3361 / 3868 / 3889 | 보는 컬렉션에 맞게 열·오른쪽 칸 배치 / 입력 칸 채우기 / 저장 |
+| `LibraryPage._arrange()` / `_show_fields()` / `_save_fields()` | hv_library_ui.py:3377 / 3901 / 3922 | 보는 컬렉션에 맞게 열·오른쪽 칸 배치 / 입력 칸 채우기 / 저장 |
 | `DicomViewer._close_sources()` | 5831 | 휴지통으로 갈 사본을 열어 둔 탭 닫기 |
-| `_dir_tree()` / `LibraryPage._attach_dirs()` | hv_library_ui.py:1512 / 3267 | 하위 폴더 트리 만들기 / 펼칠 때만 항목 생성 |
-| `LibraryPage.reload()` / `open_selected()` / `add_folders()` | hv_library_ui.py:3156 / 4010 / 4712 | 목록 새로고침 / 선택 스터디 열기(여러 개면 탭 하나씩) / 폴더 등록 + 스캔 |
+| `_dir_tree()` / `LibraryPage._attach_dirs()` | hv_library_ui.py:1526 / 3283 | 하위 폴더 트리 만들기 / 펼칠 때만 항목 생성 |
+| `LibraryPage.reload()` / `open_selected()` / `add_folders()` | hv_library_ui.py:3172 / 4043 / 4753 | 목록 새로고침 / 선택 스터디 열기(여러 개면 탭 하나씩) / 폴더 등록 + 스캔 |
 
 ## 뷰어 탭 (여러 스터디 동시에 열기)
 
@@ -326,7 +326,7 @@ v4.7.0 (2026-12-26) — 검사 내보내기(DICOMDIR, NIfTI)와 저장된 필터
 - **우리가 만들지 않은 것은 지우지 않는다**: 시작할 때 `in_the_way`를 다시 확인하고(`error='taken'`), 다 못 만들었을 때 지우는 것은 `os.mkdir`로 우리가 만든 `DICOM` 폴더뿐이다. 이 순서를 바꾸지 말 것
 - 컬렉션 폴더 안으로는 내보내지 않는다 (그 컬렉션의 검사로 색인된다)
 - DICOMDIR (`_export_dicom`): 파일은 그대로 복사한다(`hvc.copy_file`). Implicit VR이거나 파일 헤더가 없으면 Explicit VR LE로 다시 쓰고 읽어서 확인한다(`_reencode`). 색인의 SOP UID와 다르면 실패(그 사이 다른 환자 파일로 바뀐 경우). UID가 없는 파일(`nouid`)과 제조사 전용 SOP Class(`private`)는 뺀다. 목록은 pydicom의 `FileSet`을 쓰지 않고 `write_directory`가 직접 쓴다: 파일을 다시 열지 않고 워커가 돌려준 항목만으로 만든다. 비어 있으면 안 되는 값(환자 ID, Study ID, 번호)은 목록에만 채우고 파일은 고치지 않는다
-- 일부만 된 DICOM 폴더는 지운다. 받는 사람이 전체로 알기 때문이다. NIfTI는 끝난 시리즈가 남는다(시리즈 하나는 전부 아니면 없음)
+- 일부만 된 DICOM 폴더는 지운다. 받는 사람이 전체로 알기 때문이다. NIfTI는 끝난 시리즈가 남는다(시리즈 하나는 전부 아니면 없음). 다른 프로그램이 잡고 있어 끝내 못 지운 것은 `res['left']`에 넣고 화면에서 알린다(`lib_ex_remains`): 환자 영상이 말없이 남으면 안 된다
 - NIfTI: **위치가 확실할 때만 쓴다.** 아니면 `LEFT_OUT`의 이유로 빼고 알린다. 간격이 다르거나 기울어진 것을 보정하지 않는다. 화소는 저장된 값 그대로이고 rescale은 헤더에(`scl_slope`), 슬라이스마다 다르면 float32로 계산해 넣는다. 축 방향은 dcm2niix와 같다
 - `.bvec`는 방향이 환자 좌표로 적힌 자료(표준 태그, Siemens, Philips)만. GE·Canon은 영상 좌표라 검증 없이 넣지 않았다. 가중 볼륨 중 하나라도 방향이 없으면 쓰지 않는다 (0을 채우면 텐서 계산이 조용히 틀린다)
 - Philips MR: 우리 값은 화면 표시값(dcm2niix의 `-p n`)이고 dcm2niix의 기본값(`-p y`)은 신호 자체의 배율(2005,100E)까지 적용한 값이다. 그 비를 `series.csv`의 `philips_factor`에 적는다 (`_philips_factor`; 볼륨 안에서 하나로 정해지지 않으면 비운다)
@@ -340,6 +340,7 @@ v4.7.0 (2026-12-26) — 검사 내보내기(DICOMDIR, NIfTI)와 저장된 필터
 - 왼쪽: 빠른 보기(전체/오늘/최근 7일/미확인/★) + 폴더 목록(개수, 오프라인 표시), 스캔 진행, `+ 폴더 추가…`, `⋯`(전체 재스캔, 색인 다시 만들기, 내보내기/가져오기, 라이브러리 데이터 모두 지우기, 지금 쓰는 색인 파일 경로)
 - 폴더 계층: 등록 폴더를 펼치면 스터디가 들어 있는 하위 폴더가 디스크 구조 그대로(스터디 폴더까지, 그 아래 시리즈 폴더는 제외) 자연 정렬로 나온다. 보기 키는 `('quick', key)` / `('root', id)` / `('dir', id, 'a/b')` (트리에는 `('saved', 이름)`도 있다). 하위 항목은 펼칠 때만 만든다(`_attach_dirs` → `_fill_dirs`, 노드는 `_DirNode`), 펼친 상태는 `_expanded`에 두고 목록을 다시 만들 때 복원. 하위 폴더는 등록 대상이 아니라 필터일 뿐이다(우클릭: 다시 스캔 = 등록 폴더 전체, 탐색기에서 열기)
 - 위치 열과 검색에 하위 폴더 이름이 들어간다 (`등록폴더 › 하위 › 폴더`) — 익명화돼 환자 이름이 같은 데이터도 폴더 이름으로 찾을 수 있다
+- 목록의 열: `검사명`이 남는 폭을 갖고, 창이 좁으면 메모와 위치가 먼저 줄어든다(`_fit_table`, `_GIVING_WAY`; 둘 다 상세에 나온다). 사용자가 폭을 바꾼 열은 건드리지 않는다. 연구·교육 컬렉션은 고정 폭에 가로 스크롤
 - 위: 검색(여러 단어 AND, 이름·ID·설명·메모·태그 등), 기간 칩, 모달리티 칩(있는 것만)
 - 아래: 시리즈 썸네일(더블클릭 → 그 시리즈가 활성 패널), 상세(상태, ★, 태그, 메모 700 ms 자동 저장, 위치)
 - 키: `Enter` 선택한 스터디 열기(여러 개면 탭 하나씩, 한 번에 `_OPEN_MANY_MAX`=6개까지, 포커스 행이 마지막에 열려 화면에 남음), 더블클릭 = 그 행만, `Esc` 검색 지우기, 표에서 글자 입력 → 검색 (`Backspace`는 검색어 끝 글자 지우기), `Ctrl+F`

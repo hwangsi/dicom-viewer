@@ -41,6 +41,7 @@ _DIRECTORY = 'DICOMDIR'
 _BATCH = 8                          # files per worker task
 _SPARE = 16 * 1024 * 1024           # left free on the disk
 _CLUSTER = 32 * 1024                # what a file takes at least, on a USB stick
+_CLEAR_WAITS = (0.2, 0.5, 1.0, 2.0, 3.0, 0)     # seconds between attempts to delete files in use
 
 
 def in_the_way(folder, kind):
@@ -89,6 +90,7 @@ def export(kind, folder, plans, run, is_cancelled=lambda: False, stop='', progre
 
     A file-set that was not finished is deleted again: it would look like the
     whole of the study to whoever gets it.  Volumes that are done stay.
+    'left' has what another program does not let go: the user has to know.
     Nothing is written (error 'taken') where in_the_way() finds something."""
     res = hvc.new_result()
     res.update(kind=kind, folder=folder, skipped=[], studies=len(plans))
@@ -110,6 +112,7 @@ def export(kind, folder, plans, run, is_cancelled=lambda: False, stop='', progre
                 pass
     if made:
         hvc.drop_empty_dirs(folder)
+    res['left'] = [path for path in res['left'] if os.path.lexists(path)]
     return res
 
 
@@ -321,11 +324,13 @@ def _export_dicom(folder, plans, run, is_cancelled, stop, progress, res):
         whole = _fill(folder, target, files, run, is_cancelled, progress, res)
     finally:
         if not whole:
-            for wait in (0.2, 0.5, 1.0, 0):       # a virus scanner may be reading them
+            for wait in _CLEAR_WAITS:             # a virus scanner may be reading them
                 shutil.rmtree(target, ignore_errors=True)
                 if not os.path.lexists(target):
                     break
                 time.sleep(wait)
+            else:
+                res['left'].append(target)
 
 
 def _fill(folder, target, files, run, is_cancelled, progress, res):
