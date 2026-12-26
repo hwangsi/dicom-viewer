@@ -18,8 +18,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 try:
-    from PyQt6.QtCore import Qt
-    from PyQt6.QtGui import QInputMethodEvent, QInputMethodQueryEvent
+    from PyQt6.QtCore import QEvent, QPointF, Qt
+    from PyQt6.QtGui import QInputMethodEvent, QInputMethodQueryEvent, QMouseEvent
     from PyQt6.QtTest import QTest
     from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
     import hv_library_ui
@@ -403,10 +403,15 @@ class LibraryPageTests(unittest.TestCase):
                 self.pump(0.03)
             self.assertEqual(page.table.viewport().width(), fixed + room)
             return [hh.sectionSize(c) for c in (hv_library_ui.C_DESC, hv_library_ui.C_MEMO, hv_library_ui.C_LOC)]
-        aside = page.table.horizontalScrollBar()
-        self.assertEqual((widths(392), aside.maximum()), ([240, 72, 80], 0))
-        self.assertEqual((widths(300), aside.maximum()), ([240, 72, 80], 92))
-        self.assertEqual((widths(511), aside.maximum()), ([240, 146, 125], 0))
+        aside, desc = page.table.horizontalScrollBar(), hv_library_ui._DESC_WIDTH
+        memo, loc = (page._least[c] for c in (hv_library_ui.C_MEMO, hv_library_ui.C_LOC))
+        least = desc + memo + loc
+        self.assertEqual((widths(least), aside.maximum()), ([desc, memo, loc], 0))
+        self.assertEqual((widths(least - 80), aside.maximum()), ([desc, memo, loc], 80))
+        for more in (1, 2, 3, 50, 101):                # what there is goes to the two, to the pixel
+            got = widths(least + more)
+            self.assertEqual((got[0], sum(got), aside.maximum()), (desc, least + more, 0))
+            self.assertTrue(got[1] >= memo and got[2] >= loc)
         self.assertEqual((widths(900), aside.maximum()), ([510, 220, 170], 0))
         # Back from a collection with columns of its own.
         cid = self.lib.create_collection('Cases', os.path.join(self.tmp, 'home'), purpose='teaching')
@@ -414,16 +419,109 @@ class LibraryPageTests(unittest.TestCase):
         self.choose(('root', cid))
         self.assertEqual(hh.sectionSize(hv_library_ui.C_MEMO), 220)
         self.choose(('quick', 'all'))
-        self.assertEqual(widths(392), [240, 72, 80])
+        self.assertEqual(widths(least), [desc, memo, loc])
         # A width that the user chose stays, and the others make up for it at once.
         hh.resizeSection(hv_library_ui.C_MEMO, 160)
         self.pump(0.03)
-        self.assertEqual((hh.sectionSize(hv_library_ui.C_DESC), aside.maximum()), (240, 88))
+        self.assertEqual((hh.sectionSize(hv_library_ui.C_DESC), aside.maximum()), (desc, 160 - memo))
         self.assertEqual(widths(900), [570, 160, 170])
-        self.assertEqual((widths(420), aside.maximum()), ([240, 160, 80], 60))
+        self.assertEqual((widths(desc + 160 + loc - 44), aside.maximum()), ([desc, 160, loc], 44))
         hh.resizeSection(hv_library_ui.C_DESC, 300)
-        self.assertEqual(widths(430), [300, 160, 80])
+        self.assertEqual(widths(430), [300, 160, loc])
         self.assertEqual(widths(900), [570, 160, 170])
+
+    def test_nothing_moves_that_the_mouse_does_not_drag(self):
+        """The list is painted between two moves of the mouse: with widths that fit already."""
+        page, hh = self.page, self.page.table.horizontalHeader()
+        C_DESC, C_MEMO, C_LOC = hv_library_ui.C_DESC, hv_library_ui.C_MEMO, hv_library_ui.C_LOC
+        desc = hv_library_ui._DESC_WIDTH
+        fixed = sum(hh.sectionSize(c) for c in range(hh.count()) if c not in (C_DESC, C_MEMO, C_LOC))
+        for _ in range(3):
+            page.resize(page.width() + fixed + desc + sum(page._least.values()) + 40
+                        - page.table.viewport().width(), page.height())
+            self.pump(0.03)
+        memo, loc = hh.sectionSize(C_MEMO), hh.sectionSize(C_LOC)
+        self.assertEqual(hh.sectionSize(C_DESC), desc)
+        x, y = hh.sectionViewportPosition(C_MEMO) + memo - 1, hh.height() // 2
+
+        def mouse(kind, dx, button, buttons):
+            at = QPointF(x + dx, y)
+            QApplication.sendEvent(hh.viewport(), QMouseEvent(
+                kind, at, QPointF(hh.viewport().mapToGlobal(at.toPoint())), button, buttons,
+                Qt.KeyboardModifier.NoModifier))
+        left, none = Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton
+        mouse(QEvent.Type.MouseMove, 0, none, none)
+        mouse(QEvent.Type.MouseButtonPress, 0, left, left)
+        for dx in (*range(1, 16), *range(14, 3, -1)):
+            mouse(QEvent.Type.MouseMove, dx, none, left)
+            self.assertEqual([hh.sectionSize(c) for c in (C_MEMO, C_DESC)], [memo + dx, desc])
+            if dx % 5 == 0:
+                self.pump(0.01)
+                self.assertEqual([hh.sectionSize(c) for c in (C_MEMO, C_DESC)], [memo + dx, desc])
+        mouse(QEvent.Type.MouseButtonRelease, 4, left, none)
+        self.pump(0.03)
+        self.assertEqual([hh.sectionSize(c) for c in (C_DESC, C_MEMO, C_LOC)], [desc, memo + 4, loc - 4])
+        # Dragged back past the width it had: it is still the user's.
+        x += 4
+        mouse(QEvent.Type.MouseMove, 0, none, none)
+        mouse(QEvent.Type.MouseButtonPress, 0, left, left)
+        page.resize(page.width() + 200, page.height())
+        self.pump(0.03)
+        for dx in range(-1, -8, -1):
+            mouse(QEvent.Type.MouseMove, dx, none, left)
+            self.assertEqual(hh.sectionSize(C_MEMO), memo + 4 + dx)
+        mouse(QEvent.Type.MouseButtonRelease, -7, left, none)
+        self.pump(0.03)
+        self.assertEqual(hh.sectionSize(C_MEMO), memo - 3)
+
+    def speak(self, lang):
+        strings = hv_library_ui.STRINGS[lang]
+        self.page._tr = self.page.model._tr = lambda k: strings.get(k, k)
+        self.page.retranslate()
+        self.pump(0.02)
+
+    def test_the_titles_of_the_columns_are_whole_in_every_language(self):
+        page, hh = self.page, self.page.table.horizontalHeader()
+        views = [('quick', 'all')] + [('root', self.lib.create_collection(
+            p, os.path.join(self.tmp, 'home'), purpose=p)) for p in ('research', 'teaching')]
+        page.reload()
+        for view in views:
+            self.choose(view)
+            for lang in (*hv_library_ui.STRINGS, 'en'):
+                with self.subTest(view=view, lang=lang):
+                    self.speak(lang)
+                    page.resize(page.minimumSizeHint().width(), page.height())      # the narrowest window
+                    self.pump(0.02)
+                    self.assertEqual([page.model.headerData(c, Qt.Orientation.Horizontal)
+                                      for c in range(hh.count()) if not hh.isSectionHidden(c)
+                                      and hh.sectionSize(c) < hh.title_width(c)], [])
+                    self.assertGreaterEqual(hh.sectionSize(hv_library_ui.C_DATE),
+                                            page.table.sizeHintForColumn(hv_library_ui.C_DATE))
+        # A width that the user chose stays in another language.
+        self.choose(('quick', 'all'))
+        hh.resizeSection(hv_library_ui.C_COUNTS, 90)
+        self.speak('es')
+        self.assertEqual(hh.sectionSize(hv_library_ui.C_COUNTS), 90)
+
+    def test_the_sort_arrow_is_not_on_the_title(self):
+        page, hh = self.page, self.page.table.horizontalHeader()
+        self.addCleanup(self.app.setStyle, self.app.style().name())
+        self.app.setStyle('Fusion')                    # as the program does; others put it elsewhere
+
+        def title(c, column, order):
+            """What is seen above and in the title of c when the list is sorted by the column."""
+            page.table.sortByColumn(column, order)
+            self.pump(0.02)
+            image, r = hh.grab().toImage(), hh.devicePixelRatioF()
+            x, wide = hh.sectionViewportPosition(c), hh.sectionSize(c)
+            return [image.copy(int(x * r), int(y * r), int(wide * r), int(n * r))
+                    for y, n in ((0, 7), (7, hh.height() - 7))]
+        for c in (hv_library_ui.C_SEXAGE, hv_library_ui.C_COUNTS):
+            above, plain = title(c, hv_library_ui.C_DATE, Qt.SortOrder.DescendingOrder)
+            up, text_up = title(c, c, Qt.SortOrder.AscendingOrder)
+            down, text_down = title(c, c, Qt.SortOrder.DescendingOrder)
+            self.assertTrue(text_up == plain == text_down)
+            self.assertTrue(above != up and up != down and down != above)
 
     def test_hangul_typed_on_the_list_searches_from_the_first_letter(self):
         page = self.page

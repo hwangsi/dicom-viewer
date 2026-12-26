@@ -10,6 +10,7 @@ The host passes in what this module must not import from dicom_viewer.py
 
 import csv
 import hashlib
+import math
 import os
 import re
 import sqlite3
@@ -28,7 +29,7 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import (
     QColor, QFont, QIcon, QImage, QPainter, QPixmap, QPen, QBrush,
-    QDesktopServices, QKeySequence, QShortcut,
+    QDesktopServices, QKeySequence, QShortcut, QFontMetricsF, QPolygonF,
 )
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QLabel, QHBoxLayout, QVBoxLayout, QLineEdit, QPushButton,
@@ -36,7 +37,7 @@ from PyQt6.QtWidgets import (
     QListWidget, QListWidgetItem, QListView, QPlainTextEdit, QSplitter,
     QStackedWidget, QButtonGroup, QMenu, QFileDialog, QMessageBox,
     QInputDialog, QFrame, QSizePolicy, QGridLayout, QDialog, QDialogButtonBox,
-    QComboBox, QScrollArea, QStyle,
+    QComboBox, QScrollArea, QStyle, QStyleOptionHeader,
 )
 
 from hv_dicom import _thumbnail_gray8
@@ -70,10 +71,14 @@ _FIELD_COLS = {
 _COL_FIELDS = dict(enumerate((f for cols in _FIELD_COLS.values() for f in cols), len(_COL_KEYS)))
 _COL_KEYS += tuple(f'lib_f_{f}' for f in _COL_FIELDS.values())
 _DETAIL_WIDTH = 370         # where it stands below the list
+# Width that the values of the other columns take.  Wider where the title is.
+_WIDTHS = {C_STATUS: 58, C_PATIENT: 166, C_ID: 112, C_SEXAGE: 78, C_DATE: 102, C_MOD: 72,
+           C_COUNTS: 108, **{c: cols[f] for c, f in _COL_FIELDS.items()
+                             for cols in _FIELD_COLS.values() if f in cols}}
 # (least, usual) width of the columns that make room for the description in a
 # narrow window; what is in them is in the details of the study as well.
 _GIVING_WAY = {C_MEMO: (72, 220), C_LOC: (80, 170)}
-_DESC_WIDTH = 240           # never less: then the list scrolls sideways
+_DESC_WIDTH = 252           # never less: then the list scrolls sideways
 # Fields that say the same of many studies, and are entered for all that are selected.
 _FIELDS_FOR_MANY = {'group', 'timepoint', 'decision', 'reason', 'level', 'category'}
 # What gives a teaching case away.  While diagnoses are hidden these are, and
@@ -1855,6 +1860,48 @@ def _all_text(row):
     return row['blob']
 
 
+class _Header(QHeaderView):
+    """The titles of the list.  The sorted column has its arrow above the title:
+    next to it, it covers the last letter of a title that just fits."""
+
+    dragged = pyqtSignal()       # the user is giving a column a width; before anything is painted
+
+    def __init__(self, parent=None):
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self.setSectionsClickable(True)
+
+    def title_width(self, section):
+        """The width in which the whole title is seen."""
+        self.ensurePolished()
+        font = QFont(self.font())
+        font.setPixelSize(13)                      # as in the style sheet
+        font.setWeight(QFont.Weight.DemiBold)
+        title = self.model().headerData(section, Qt.Orientation.Horizontal) or ''
+        return math.ceil(QFontMetricsF(font).horizontalAdvance(title)) + 2 * 8 + 2
+
+    def initStyleOptionForIndex(self, option, section):
+        super().initStyleOptionForIndex(option, section)
+        option.sortIndicator = QStyleOptionHeader.SortIndicator.None_
+
+    def paintSection(self, painter, rect, section):
+        super().paintSection(painter, rect, section)
+        if not self.isSortIndicatorShown() or section != self.sortIndicatorSection():
+            return
+        x, up = rect.center().x() + 0.5, self.sortIndicatorOrder() == Qt.SortOrder.AscendingOrder
+        tip, base = (rect.top() + y for y in ((2, 6) if up else (6, 2)))
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor('#cfcfcf'))
+        painter.drawPolygon(QPolygonF([QPointF(x - 5, base), QPointF(x + 5, base), QPointF(x, tip)]))
+        painter.restore()
+
+    def mouseMoveEvent(self, ev):
+        super().mouseMoveEvent(ev)
+        if ev.buttons() & Qt.MouseButton.LeftButton:
+            self.dragged.emit()
+
+
 class _StudyModel(QAbstractTableModel):
     def __init__(self, tr, parent=None):
         super().__init__(parent)
@@ -2881,6 +2928,7 @@ class LibraryPage(QWidget):
         self.proxy = _StudyProxy(self)
         self.proxy.setSourceModel(self.model)
         self.table = QTableView()
+        self.table.setHorizontalHeader(_Header(self.table))
         self.table.setModel(self.proxy)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -2898,20 +2946,23 @@ class LibraryPage(QWidget):
         hh.setHighlightSections(False)
         hh.setStretchLastSection(False)
         hh.setMinimumSectionSize(40)
-        for col, width in ((C_STATUS, 58), (C_PATIENT, 170), (C_ID, 112), (C_SEXAGE, 88),
-                           (C_DATE, 108), (C_MOD, 72), (C_COUNTS, 118),
-                           *((c, usual) for c, (_least, usual) in _GIVING_WAY.items()), *((c, _FIELD_COLS[p][f]) for c, f in _COL_FIELDS.items()
-                                           for p in _FIELD_COLS if f in _FIELD_COLS[p])):
+        # What the columns were given here.  One that is not as wide any more
+        # has its width from the user, and keeps it: also when that happens to
+        # be, while it is dragged, what it was given before.
+        self._given = {**_WIDTHS, **{c: usual for c, (_least, usual) in _GIVING_WAY.items()}}
+        self._by_user = set()
+        self._least = {c: least for c, (least, _usual) in _GIVING_WAY.items()}
+        for col, width in self._given.items():
             hh.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self.table.setColumnWidth(col, width)
         for n, col in enumerate(_COL_FIELDS):         # next to the patient
             hh.moveSection(hh.visualIndex(col), C_PATIENT + 1 + n)
             hh.setSectionHidden(col, True)
         hh.setSectionResizeMode(C_DESC, QHeaderView.ResizeMode.Stretch)
-        self._given = {c: usual for c, (_least, usual) in _GIVING_WAY.items()}
         self._fit_timer = QTimer(self, singleShot=True, interval=0)
         self._fit_timer.timeout.connect(self._fit_table)
         hh.sectionResized.connect(lambda *_: self._fit_timer.start())     # by the user
+        hh.dragged.connect(self._fit_table)
         self.table.viewport().installEventFilter(self)
         self.table.sortByColumn(C_DATE, Qt.SortOrder.DescendingOrder)
         self.table.setDragEnabled(True)            # onto a collection
@@ -3417,6 +3468,7 @@ class LibraryPage(QWidget):
                                 else QHeaderView.ResizeMode.Stretch)
         if purpose:
             self.table.setColumnWidth(C_DESC, _DESC_WIDTH)
+        self._fit_titles()
         self._fit_table()
         if hh.isSectionHidden(hh.sortIndicatorSection()):
             self.table.sortByColumn(C_DATE, Qt.SortOrder.DescendingOrder)
@@ -3511,21 +3563,44 @@ class LibraryPage(QWidget):
             if w.minimumWidth() != width or w.maximumWidth() != width:
                 w.setFixedWidth(width)
 
+    def _is_ours(self, column):
+        """True for a column that is shown and has not been given a width by the user."""
+        hh = self.table.horizontalHeader()
+        if hh.isSectionHidden(column):
+            return False
+        if hh.sectionSize(column) != self._given[column]:
+            self._by_user.add(column)
+        return column not in self._by_user
+
+    def _fit_titles(self):
+        """Room for the titles of the columns, in the language they are in now,
+        and for the date, which says nothing when its end is missing."""
+        hh = self.table.horizontalHeader()
+        self.table.ensurePolished()
+        day = math.ceil(QFontMetricsF(self.table.font()).horizontalAdvance('2026-12-28')) + 2 * 11
+        for c, width in _WIDTHS.items():
+            if self._is_ours(c):
+                self._given[c] = max(width, hh.title_width(c), day if c == C_DATE else 0)
+                hh.resizeSection(c, self._given[c])
+        for c, (least, usual) in _GIVING_WAY.items():
+            self._least[c] = min(usual, max(least, hh.title_width(c)))
+
     def _fit_table(self):
         """The memo and the location make room for the description, which gets
         what the other columns leave.  Not those the user has given a width."""
         hh = self.table.horizontalHeader()
         plain = not (self._arranged and self._arranged[0])       # all columns, no fields
-        ours = [c for c in _GIVING_WAY
-                if not hh.isSectionHidden(c) and hh.sectionSize(c) == self._given[c]]
+        ours = [c for c in _GIVING_WAY if self._is_ours(c)]
         room = self.table.viewport().width() - sum(
             hh.sectionSize(c) for c in range(hh.count()) if c != C_DESC and c not in ours)
-        least, usual = (sum(_GIVING_WAY[c][n] for c in ours) for n in (0, 1))
-        part = 1.0
-        if plain and ours:
-            part = min(1.0, max(0.0, (room - _DESC_WIDTH - least) / (usual - least)))
-        for c in ours:
-            self._given[c] = int(_GIVING_WAY[c][0] + part * (_GIVING_WAY[c][1] - _GIVING_WAY[c][0]))
+        spare = [_GIVING_WAY[c][1] - self._least[c] for c in ours]       # above the least
+        given = sum(spare)
+        if plain:
+            given = min(given, max(0, room - _DESC_WIDTH - sum(self._least[c] for c in ours)))
+        for n, c in enumerate(ours):         # exactly that much, or the description is a pixel off
+            more = round(given * spare[n] / (sum(spare[n:]) or 1))
+            given -= more
+            self._given[c] = self._least[c] + more
             hh.resizeSection(c, self._given[c])
             room -= self._given[c]
         if plain:

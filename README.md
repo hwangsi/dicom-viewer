@@ -443,6 +443,8 @@ README.md          — 본 문서
 
 - **영상이 아주 많은 폴더에서 느리던 문제** — 스터디를 고르거나 열 때, 컬렉션에 넣을 때마다 폴더의 파일 목록 전체를 훑었습니다. 영상 50만 장이 든 폴더라면 스터디 하나에 0.1초쯤 걸려, 한꺼번에 수백 개를 컬렉션에 넣으면 창이 오래 멈췄습니다.
 - **`검사명`이 거의 안 보이던 문제** — 노트북처럼 화면이 좁으면 검사명 열이 가장 먼저 줄어들었습니다. 이제 메모와 위치 열이 자리를 내줍니다. 열의 폭을 직접 바꾸면 그대로 둡니다.
+- **정렬 화살표가 열 제목의 끝 글자를 가리던 문제** — 화살표를 제목 위로 옮겼습니다.
+- **강제로 끝낸 뒤 프로그램 일부가 남던 문제** — 작업 관리자 등으로 끝내면 보조 프로세스가 계속 남아 메모리를 차지하고, EXE 파일을 바꾸거나 지울 수 없었습니다. 이제 함께 끝납니다.
 - **소스로 실행할 때** — Python 3.10과 3.11에서 시작하지 못하던 문제를 고쳤습니다. EXE와는 관계없습니다. pydicom은 3.0 이상이 필요합니다.
 
 ### 알아둘 점
@@ -454,11 +456,12 @@ README.md          — 본 문서
 ### 내부
 
 - `hv_export.py`(내보내기)와 `hv_nifti.py`(NIfTI 변환)를 추가했습니다. 새로 설치할 패키지는 없습니다.
-- **자동 테스트** — `tests/` 343개. 합성 DICOM만 씁니다: `python -m unittest discover -s tests`
+- **자동 테스트** — `tests/` 347개. 합성 DICOM만 씁니다: `python -m unittest discover -s tests`
 
 ### 확인한 범위
 
-- 자동 테스트는 macOS(Python 3.12, 3.10)에서 통과했습니다.
+- 자동 테스트는 macOS(Python 3.12, 3.10)와 Windows(Python 3.12)에서 통과했습니다.
+- Windows에서 one-file EXE로 확인: 폴더 등록, 컬렉션, 저장된 필터, DICOM과 NIfTI 내보내기, 중지, 내보내는 중에 닫기와 강제 종료, 다시 실행. 합성 데이터로 했습니다.
 - 공개 팬텀 자료 17종([dcm2niix 시험용](https://github.com/neurolabusc/dcm_qa); Siemens, Philips, GE, Canon, Toshiba, UIH의 CT·MR)에서 NIfTI의 화소, 위치, b-value, 확산 방향을 dcm2niix와 비교했습니다. 화소는 화면에 보이는 값 기준(dcm2niix의 `-p n`)이고, Philips는 `philips_factor`를 곱한 값이 dcm2niix의 기본 설정과 같은 것을 확인했습니다.
 - DICOMDIR은 pydicom과 dcmtk로 읽어 확인했습니다. 병원의 CD 뷰어나 PACS에서는 확인하지 못했습니다.
 
